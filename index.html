@@ -71,7 +71,7 @@
 
         <h1 class="hero-title">
           One name.<br>
-          <span class="hero-title-highlight">Your Genesis identity.</span>
+          <span class="hero-title-highlight">Your Genesis L1 identity.</span>
         </h1>
 
         <p class="hero-description">
@@ -112,7 +112,7 @@
 
           <!-- Quick Suggestion Pills -->
           <div class="quick-suggestions">
-            <span>Try demo names:</span>
+            <span>Try names:</span>
             <button type="button" class="pill-suggestion" data-name="lucas">lucas.gl1</button>
             <button type="button" class="pill-suggestion" data-name="validadorx">validadorx.gl1</button>
             <button type="button" class="pill-suggestion" data-name="wallet">wallet.gl1</button>
@@ -121,53 +121,9 @@
         </div>
 
         <!-- Dynamic Search Result Area -->
-        <div class="search-result-area" id="search-result-area">
+        <div class="search-result-area" id="search-result-area" role="status" aria-live="polite">
           <div class="search-result-card">
-            <div class="result-card-header">
-              <div class="result-name-wrap">
-                <span class="result-name">lucas</span>
-                <span class="result-tld">.gl1</span>
-              </div>
-              <span class="status-badge status-registered">
-                <span style="width: 6px; height: 6px; border-radius: 50%; background: currentColor;"></span>
-                Registered (demo)
-              </span>
-            </div>
-
-            <div class="demo-disclaimer-banner">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink: 0;">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="12" y1="16" x2="12" y2="12"></line>
-                <line x1="12" y1="8" x2="12.01" y2="8"></line>
-              </svg>
-              <span><strong>Demonstration Mode:</strong> Simulated data for visual preview. No real on-chain query or transaction executed.</span>
-            </div>
-
-            <div class="address-mappings">
-              <div class="address-row">
-                <div class="address-label-wrap">
-                  <span class="address-type-tag">
-                    <span class="tag-badge">EVM Hex</span>
-                    Genesis EVM Address
-                  </span>
-                </div>
-                <div class="address-value-wrap">
-                  <span class="address-val" id="evm-addr-val">0x4381dC2aB14285160C808659E19cC037B561c479</span>
-                  <button class="btn-copy" data-target="evm-addr-val" title="Copy demonstrative address">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                    </svg>
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div class="result-card-footer">
-              <span class="result-meta-note">Illustrative EVM profile for Lucas.</span>
-              <span class="result-meta-note" style="font-family: var(--font-mono);">Chain ID: 29 (EVM)</span>
-            </div>
+            <p class="demo-disclaimer-banner">Local Anvil · Configure a local registry to search .gl1 names.</p>
           </div>
         </div>
       </div>
@@ -214,7 +170,7 @@
               The MVP associates .gl1 names with EVM addresses (<code style="color: var(--accent-cyan);">0x...</code>) for applications integrating Genesis L1 naming.
             </p>
             <div class="step-note">
-              Search results currently use illustrative data. Live name resolution is planned.
+              Search reads the configured Local Anvil registry (chain ID 31337).
             </div>
           </div>
         </div>
@@ -344,7 +300,7 @@
               Helyx Names uses the Genesis L1 EVM (chain ID 29) for .gl1 ownership and EVM address resolution. Cosmos compatibility remains a possible future extension.
             </p>
             <p style="font-size: 0.88rem; color: var(--text-muted);">
-              Current frontend supports EVM wallet connection and network selection. Name searches use demo data while contract integration is in development.
+              Current frontend supports EVM wallet connection and network selection. Name searches read a separately configured Local Anvil registry (chain ID 31337).
             </p>
           </div>
 
@@ -367,7 +323,7 @@
             </div>
             <div class="arch-tree-line">
               <span class="tag">Status:</span>
-              <span class="val" style="color: var(--accent-amber);">Wallet Connection · Demo Search</span>
+              <span class="val" style="color: var(--accent-amber);">Wallet Connection · Local Anvil Search</span>
             </div>
           </div>
         </div>
@@ -451,6 +407,6 @@
   </footer>
 
   <script src="./src/js/wallet.js"></script>
-  <script src="./src/js/app.js"></script>
+  <script type="module" src="./src/js/app.js"></script>
 </body>
 </html>

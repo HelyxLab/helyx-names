@@ -610,6 +610,11 @@ body {
   color: var(--text-muted);
 }
 
+.registry-address {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
 /* -------------------------------------------------------------------
    How It Works Section
    ------------------------------------------------------------------- */
