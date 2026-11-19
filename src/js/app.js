@@ -46,17 +46,41 @@ document.addEventListener('DOMContentLoaded', () => {
     return (wei / unit).toString() + (fraction ? '.' + fraction : '') + ' L1';
   }
 
+  function formatDate(timestamp) {
+    const milliseconds = timestamp * 1000n;
+    if (milliseconds > 8640000000000000n) return 'Outside supported date range';
+    return new Date(Number(milliseconds)).toISOString().replace('T', ' ').replace('.000Z', ' UTC');
+  }
+
+  function formatRemaining(seconds) {
+    if (seconds === 0n) return 'Ends at this block timestamp';
+    const years = seconds / (365n * 86400n);
+    const days = seconds % (365n * 86400n) / 86400n;
+    const hours = seconds % 86400n / 3600n;
+    const parts = [[years, 'year'], [days, 'day'], [hours, 'hour']]
+      .filter(([value]) => value > 0n)
+      .map(([value, unit]) => value + ' ' + unit + (value === 1n ? '' : 's'));
+    return parts.length ? parts.join(', ') + ' remaining' : 'Less than 1 hour remaining';
+  }
+
   function renderResult(label, state) {
     const expired = state.owner !== null && state.timestamp > state.expiry;
-    let availability = state.available ? 'Available' : 'Registered';
-    if (expired) availability = state.available ? 'Expired · Available' : 'Expired · In grace period';
+    const inGrace = expired && !state.available;
+    const availability = state.available ? 'Available' : inGrace ? 'Expired · Grace Period' : 'Active';
+    // Match GL1Names.GRACE_PERIOD. The exact final grace timestamp is still renewable.
+    const graceEnd = state.expiry + 30n * 86400n;
     const card = resultCard(label, availability + ' · Read from the local registry');
     const rows = element('div', 'address-mappings', '');
     const fields = [
       ['Annual price', formatL1(state.price)],
       ['Owner', state.owner || 'No token exists'],
       ['EVM resolution', state.resolved === zeroAddress ? 'No active EVM resolution (zero address)' : state.resolved],
-      ['Expiry', state.owner === null ? 'No registration' : state.expiry.toString() + ' (Unix seconds)' + (expired ? ' · Expired' : ' · Active')],
+      ['Expiry', state.owner === null ? 'No registration' : formatDate(state.expiry)],
+      ...(state.owner === null ? [] : inGrace
+        ? [['Grace period ends', formatDate(graceEnd)],
+          ['Renewal window', formatRemaining(graceEnd - state.timestamp)]]
+        : expired ? [['Registration', 'Expired · Available for re-registration']]
+          : [['Time remaining', formatRemaining(state.expiry - state.timestamp)]]),
       ['Block', state.blockNumber.toString()]
     ];
     for (const [title, value] of fields) {
