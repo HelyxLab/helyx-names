@@ -1,4 +1,17 @@
 /* EIP-6963 discovery and EIP-1193 account/network access. */
+let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
+const sessionEvents = new EventTarget();
+
+export function getWalletSession() {
+  return walletSession;
+}
+
+export function onWalletSessionChange(listener) {
+  const handler = () => listener(walletSession);
+  sessionEvents.addEventListener('change', handler);
+  return () => sessionEvents.removeEventListener('change', handler);
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   const modal = document.getElementById('wallet-modal');
   const options = document.getElementById('wallet-options');
@@ -36,6 +49,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function render() {
+    if (walletSession.provider !== selected || walletSession.account !== account || walletSession.chainId !== chain) {
+      walletSession = Object.freeze({ provider: selected, account, chainId: chain, version: walletSession.version + 1 });
+      sessionEvents.dispatchEvent(new Event('change'));
+    }
     label.textContent = account ? account.slice(0, 6) + '…' + account.slice(-4) : 'Connect Wallet';
     label.parentElement.title = account || 'Connect Wallet';
     network.textContent = account
