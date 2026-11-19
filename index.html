@@ -41,8 +41,10 @@
         <div class="header-actions">
           <button class="btn btn-outline btn-wallet btn-connect-wallet" type="button">
             <span class="status-dot"></span>
-            <span>Connect Wallet</span>
+            <span id="wallet-label">Connect Wallet</span>
           </button>
+
+          <span id="wallet-network" class="wallet-network" role="status" aria-live="polite"></span>
 
           <button class="mobile-toggle" id="mobile-toggle" aria-label="Toggle navigation menu">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -396,8 +398,8 @@
     </section>
   </main>
 
-  <!-- Connect Wallet Modal (Simulation) -->
-  <div class="modal-overlay" id="wallet-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <!-- EVM wallet selection -->
+  <div class="modal-overlay" id="wallet-modal" inert role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-card">
       <button class="modal-close-btn" id="modal-close-btn" aria-label="Close modal">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -407,28 +409,11 @@
       </button>
 
       <h3 class="modal-title" id="modal-title">Connect Wallet</h3>
-      <p class="modal-desc">
-        Wallet integration will be enabled in Phase 4 of the roadmap. The following providers are scheduled for support:
-      </p>
+      <p class="modal-desc">Choose an installed EVM wallet.</p>
+      <div class="wallet-options-list" id="wallet-options"></div>
+      <p id="wallet-status" class="wallet-status" role="status" aria-live="polite"></p>
+      <button type="button" id="wallet-switch" class="btn btn-outline" hidden>Switch to Genesis L1</button>
 
-      <div class="wallet-options-list">
-        <div class="wallet-option-item">
-          <span>MetaMask (EVM)</span>
-          <span class="wallet-tag-status">Phase 4</span>
-        </div>
-        <div class="wallet-option-item">
-          <span>Keplr (Cosmos / EVM)</span>
-          <span class="wallet-tag-status">Phase 4</span>
-        </div>
-        <div class="wallet-option-item">
-          <span>Rabby Wallet</span>
-          <span class="wallet-tag-status">Planned</span>
-        </div>
-      </div>
-
-      <p style="margin-top: 20px; font-size: 0.8rem; color: var(--text-muted); text-align: center;">
-        Currently in demonstration mode. No wallet connection executed.
-      </p>
     </div>
   </div>
 
@@ -488,6 +473,7 @@
     </div>
   </footer>
 
+  <script src="./src/js/wallet.js"></script>
   <script src="./src/js/app.js"></script>
 </body>
 </html>

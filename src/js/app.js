@@ -10,9 +10,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchInput = document.getElementById('search-input');
   const searchResultArea = document.getElementById('search-result-area');
   const suggestionPills = document.querySelectorAll('.pill-suggestion');
-  const connectWalletBtns = document.querySelectorAll('.btn-connect-wallet');
-  const walletModal = document.getElementById('wallet-modal');
-  const closeModalBtn = document.getElementById('modal-close-btn');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
 
@@ -279,11 +276,7 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     });
 
-    // Re-bind modal triggers for buttons created inside card
-    const innerRegisterBtns = searchResultArea.querySelectorAll('.btn-connect-wallet');
-    innerRegisterBtns.forEach(b => {
-      b.addEventListener('click', openWalletModal);
-    });
+
   }
 
   // --- Search Form Submit Handler ---
@@ -311,43 +304,6 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSearchResult(result, clean);
       }
     });
-  });
-
-  // --- Wallet Connection Modal Simulation ---
-  function openWalletModal(e) {
-    if (e) e.preventDefault();
-    if (walletModal) {
-      walletModal.classList.add('active');
-    }
-  }
-
-  function closeWalletModal() {
-    if (walletModal) {
-      walletModal.classList.remove('active');
-    }
-  }
-
-  connectWalletBtns.forEach(btn => {
-    btn.addEventListener('click', openWalletModal);
-  });
-
-  if (closeModalBtn) {
-    closeModalBtn.addEventListener('click', closeWalletModal);
-  }
-
-  if (walletModal) {
-    walletModal.addEventListener('click', (e) => {
-      if (e.target === walletModal) {
-        closeWalletModal();
-      }
-    });
-  }
-
-  // Close on Escape key
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeWalletModal();
-    }
   });
 
   // --- Mobile Navigation Toggle ---

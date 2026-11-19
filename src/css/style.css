@@ -935,6 +935,47 @@ body {
   border-radius: var(--radius-full);
 }
 
+.wallet-network {
+  max-width: 110px;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.wallet-network-warning {
+  color: var(--accent-amber);
+}
+
+.wallet-status {
+  margin: 16px 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+button.wallet-option-item {
+  width: 100%;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.wallet-option-item:disabled,
+#wallet-switch:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+#wallet-modal [hidden] {
+  display: none;
+}
+
+.wallet-option-item:focus-visible,
+#wallet-switch:focus-visible {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 3px;
+}
+
 /* -------------------------------------------------------------------
    Footer Section
    ------------------------------------------------------------------- */
@@ -1043,7 +1084,17 @@ body {
   }
 
   .header-actions .btn-wallet {
-    display: none;
+    display: inline-flex;
+    padding: 8px 10px;
+    font-size: 0.75rem;
+  }
+
+  .header-actions {
+    gap: 8px;
+  }
+
+  .wallet-network {
+    max-width: 64px;
   }
 
   .steps-grid, .features-grid {
