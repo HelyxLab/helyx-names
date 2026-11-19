@@ -130,7 +130,7 @@
               </div>
               <span class="status-badge status-registered">
                 <span style="width: 6px; height: 6px; border-radius: 50%; background: currentColor;"></span>
-                Registered
+                Registered (demo)
               </span>
             </div>
 
@@ -144,25 +144,6 @@
             </div>
 
             <div class="address-mappings">
-              <div class="address-row">
-                <div class="address-label-wrap">
-                  <span class="address-type-tag">
-                    <span class="tag-badge">Cosmos Bech32</span>
-                    Genesis Account
-                  </span>
-                </div>
-                <div class="address-value-wrap">
-                  <span class="address-val" id="cosmos-addr-val">genesis1gwqac243g2z3vryqsev7r8xqx76kr3re2q3fvr</span>
-                  <button class="btn-copy" data-target="cosmos-addr-val" title="Copy demonstrative address">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                    </svg>
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-
               <div class="address-row">
                 <div class="address-label-wrap">
                   <span class="address-type-tag">
@@ -184,8 +165,8 @@
             </div>
 
             <div class="result-card-footer">
-              <span class="result-meta-note">Verified demo profile for Lucas on Genesis L1.</span>
-              <span class="result-meta-note" style="font-family: var(--font-mono);">Chain ID: 29 (EVM) · genesis_29-2</span>
+              <span class="result-meta-note">Illustrative EVM profile for Lucas.</span>
+              <span class="result-meta-note" style="font-family: var(--font-mono);">Chain ID: 29 (EVM)</span>
             </div>
           </div>
         </div>
@@ -217,12 +198,12 @@
 
           <div class="step-card">
             <div class="step-number">02</div>
-            <h3 class="step-title">Link your wallets</h3>
+            <h3 class="step-title">Connect your EVM wallet</h3>
             <p class="step-text">
-              Bind your active Genesis accounts to your name. Configure both your Cosmos format (<code style="color: var(--accent-cyan);">genesis1...</code>) and EVM format (<code style="color: var(--accent-cyan);">0x...</code>) records.
+              Connect MetaMask, Rabby, or another injected EVM wallet and select Genesis L1 (chain ID 29).
             </p>
             <div class="step-note">
-              Note: Key derivation and account architectures may vary across different wallet providers and network configs.
+              Wallet connection and network selection are available in this preview.
             </div>
           </div>
 
@@ -230,10 +211,10 @@
             <div class="step-number">03</div>
             <h3 class="step-title">Use across Genesis</h3>
             <p class="step-text">
-              Integrate with block explorers like GL1X, DeFi interfaces, validator dashboards, and cross-chain tools. Receive funds and authenticate using a readable name.
+              The MVP associates .gl1 names with EVM addresses (<code style="color: var(--accent-cyan);">0x...</code>) for applications integrating Genesis L1 naming.
             </p>
             <div class="step-note">
-              Public SDK allows external applications to resolve names with zero overhead.
+              Search results currently use illustrative data. Live name resolution is planned.
             </div>
           </div>
         </div>
@@ -276,11 +257,11 @@
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">Cosmos & EVM Association</h3>
+              <h3 class="feature-title">EVM Address Association</h3>
               <span class="feature-badge-dev">Planned</span>
             </div>
             <p class="feature-desc">
-              Native dual-environment support. Map both Cosmos SDK addresses and Ethereum Virtual Machine addresses to a single identity record.
+              Associate a .gl1 name with an EVM address on Genesis L1. The MVP focuses on the EVM address format.
             </p>
           </div>
 
@@ -358,19 +339,19 @@
         <div class="architecture-callout" id="architecture">
           <div class="arch-info">
             <span class="section-label">Architecture Preview</span>
-            <h3>Dual-Environment Compatibility</h3>
+            <h3>EVM-First Architecture</h3>
             <p>
-              Genesis L1 integrates a Cosmos SDK application layer with an Ethereum Virtual Machine (Chain ID 29). Helyx Names is architected to leverage this duality, enabling seamless resolution whether querying via EVM JSON-RPC or Cosmos native endpoints.
+              Helyx Names uses the Genesis L1 EVM (chain ID 29) for .gl1 ownership and EVM address resolution. Cosmos compatibility remains a possible future extension.
             </p>
             <p style="font-size: 0.88rem; color: var(--text-muted);">
-              Current phase: Frontend prototype and technical validation. Smart contract implementation scheduled for upcoming phases.
+              Current frontend supports EVM wallet connection and network selection. Name searches use demo data while contract integration is in development.
             </p>
           </div>
 
           <div class="arch-visual-box">
             <div class="arch-tree-line">
               <span class="tag">Network:</span>
-              <span class="val">Genesis L1 (genesis_29-2)</span>
+              <span class="val">Genesis L1</span>
             </div>
             <div class="arch-tree-line">
               <span class="tag">EVM Chain ID:</span>
@@ -381,16 +362,12 @@
               <span class="val">*.gl1</span>
             </div>
             <div class="arch-tree-line">
-              <span class="tag">Cosmos Prefix:</span>
-              <span class="val">genesis1...</span>
-            </div>
-            <div class="arch-tree-line">
-              <span class="tag">Validator Prefix:</span>
-              <span class="val">genesisvaloper1...</span>
+              <span class="tag">Address Format:</span>
+              <span class="val">EVM (0x...)</span>
             </div>
             <div class="arch-tree-line">
               <span class="tag">Status:</span>
-              <span class="val" style="color: var(--accent-amber);">Phase 1 · Visual Prototype</span>
+              <span class="val" style="color: var(--accent-amber);">Wallet Connection · Demo Search</span>
             </div>
           </div>
         </div>

@@ -18,42 +18,34 @@ document.addEventListener('DOMContentLoaded', () => {
     'lucas': {
       name: 'lucas.gl1',
       status: 'registered',
-      statusLabel: 'Registered',
-      cosmosAddress: 'genesis1gwqac243g2z3vryqsev7r8xqx76kr3re2q3fvr',
+      statusLabel: 'Registered (demo)',
       evmAddress: '0x4381dC2aB14285160C808659E19cC037B561c479',
-      valoperAddress: null,
       type: 'Personal Account',
-      note: 'Verified demo profile for Lucas on Genesis L1.'
+      note: 'Illustrative EVM profile for Lucas.'
     },
     'validadorx': {
       name: 'validadorx.gl1',
       status: 'registered',
-      statusLabel: 'Registered',
-      cosmosAddress: 'genesis197j4r742r8w98w4l795w035y0q47s5j798v6l3',
+      statusLabel: 'Registered (demo)',
       evmAddress: '0x97c55A2228498f8287B9590B0295F87216c5264b',
-      valoperAddress: 'genesisvaloper197j4r742r8w98w4l795w035y0q47s5j798v6l3',
       type: 'Validator Operator',
-      note: 'Active Genesis validator node identity.'
+      note: 'Illustrative EVM profile for a validator.'
     },
     'wallet': {
       name: 'wallet.gl1',
       status: 'registered',
-      statusLabel: 'Registered',
-      cosmosAddress: 'genesis1k8m279z9q6z8k32j07w95q39s0v58q3948s9z2',
+      statusLabel: 'Registered (demo)',
       evmAddress: '0x71C83648602b896F89e81b67f10b78A869a2B428',
-      valoperAddress: null,
       type: 'Multi-sig Account',
-      note: 'Ecosystem treasury reserve.'
+      note: 'Illustrative EVM treasury profile.'
     },
     'genesis': {
       name: 'genesis.gl1',
       status: 'reserved',
-      statusLabel: 'Protocol Reserved',
-      cosmosAddress: 'genesis1000000000000000000000000000000000000000',
-      evmAddress: '0x000000000000000000000000000000000000Genesis',
-      valoperAddress: null,
+      statusLabel: 'Reserved (demo)',
+      evmAddress: '0x0000000000000000000000000000000000000000',
       type: 'Protocol Core',
-      note: 'Reserved domain for core Genesis L1 governance.'
+      note: 'Illustrative reserved label in the demo catalog.'
     }
   };
 
@@ -74,14 +66,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (isOdd) {
       // Mock Registered
-      const hexSuffix = Array.from(cleanName).map(c => c.charCodeAt(0).toString(16)).join('').padEnd(20, 'a').slice(0, 20);
+      const hexSuffix = Array.from(cleanName).map(c => c.charCodeAt(0).toString(16)).join('').padEnd(40, 'a').slice(0, 40);
       return {
         name: `${cleanName}.gl1`,
         status: 'registered',
-        statusLabel: 'Registered',
-        cosmosAddress: `genesis1${cleanName.slice(0, 4)}qsev7r8xqx76kr3re${cleanName.length}q3fvr`,
-        evmAddress: `0x${hexSuffix}4381dC2aB14285160C808659E`,
-        valoperAddress: null,
+        statusLabel: 'Registered (demo)',
+        evmAddress: `0x${hexSuffix}`,
         type: 'Demonstrative Account',
         note: 'Mock record generated for visual and layout preview.'
       };
@@ -90,10 +80,8 @@ document.addEventListener('DOMContentLoaded', () => {
       return {
         name: `${cleanName}.gl1`,
         status: 'available',
-        statusLabel: 'Available for Registration',
-        cosmosAddress: null,
+        statusLabel: 'Available (demo)',
         evmAddress: null,
-        valoperAddress: null,
         type: 'Unclaimed Domain',
         note: 'This name has not been registered in the demonstrative catalog.'
       };
@@ -131,25 +119,6 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="address-row">
             <div class="address-label-wrap">
               <span class="address-type-tag">
-                <span class="tag-badge">Cosmos Bech32</span>
-                Genesis Account
-              </span>
-            </div>
-            <div class="address-value-wrap">
-              <span class="address-val" id="cosmos-addr-val">${data.cosmosAddress}</span>
-              <button class="btn-copy" data-target="cosmos-addr-val" title="Copy demonstrative address">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                </svg>
-                <span>Copy</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="address-row">
-            <div class="address-label-wrap">
-              <span class="address-type-tag">
                 <span class="tag-badge">EVM Hex</span>
                 Genesis EVM Address
               </span>
@@ -166,33 +135,13 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
           </div>
 
-          ${data.valoperAddress ? `
-          <div class="address-row">
-            <div class="address-label-wrap">
-              <span class="address-type-tag">
-                <span class="tag-badge">Validator Operator</span>
-                Cosmos Valoper
-              </span>
-            </div>
-            <div class="address-value-wrap">
-              <span class="address-val" id="valoper-addr-val">${data.valoperAddress}</span>
-              <button class="btn-copy" data-target="valoper-addr-val" title="Copy demonstrative address">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                </svg>
-                <span>Copy</span>
-              </button>
-            </div>
-          </div>
-          ` : ''}
         </div>
       `;
     } else {
       addressesHtml = `
         <div class="address-row" style="text-align: center; padding: 28px 16px;">
           <p style="color: var(--text-secondary); margin-bottom: 16px;">
-            The name <strong style="color: #ffffff;">${data.name}</strong> is available to register.
+            The name <strong style="color: #ffffff;">${data.name}</strong> is available in this demo. Live availability has not been checked.
           </p>
           <div style="display: flex; justify-content: center; gap: 12px;">
             <button class="btn btn-primary btn-connect-wallet" style="pointer-events: auto;">
@@ -229,7 +178,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         <div class="result-card-footer">
           <span class="result-meta-note">${data.note}</span>
-          <span class="result-meta-note" style="font-family: var(--font-mono);">Chain ID: 29 (EVM) · genesis_29-2</span>
+          <span class="result-meta-note" style="font-family: var(--font-mono);">Chain ID: 29 (EVM)</span>
         </div>
       </div>
     `;
