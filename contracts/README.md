@@ -11,12 +11,81 @@ forge build
 forge test -vv
 ```
 
-## Deploy (rede real)
+## Preparação segura do deploy
+
+Execute os comandos a partir de `contracts/`, com as dependências fixadas em
+`foundry.lock`. Use um keystore já criptografado ou uma carteira de hardware.
+Mantenha a senha no prompt interativo e confirme o endereço público do assinante.
+A chave privada deve permanecer no keystore ou no dispositivo.
+
+Defina explicitamente a configuração revisada. Os preços iniciais propostos por
+ano são 750 L1 para 3 caracteres, 150 L1 para 4 e 15 L1 para 5 ou mais.
+Cada L1 corresponde a 10^18 wei da moeda nativa. O sufixo externo é `.gl1`;
+o construtor recebe `gl1`, pois o contrato adiciona o ponto nos metadados.
+
+```bash
+export TLD=.gl1
+export PRICE_3=750000000000000000000
+export PRICE_4=150000000000000000000
+export PRICE_5=15000000000000000000
+export DEPLOYER='<endereço público do assinante aprovado>'
+export RPC_URL='<RPC Genesis L1 aprovado, chain ID 29>'
+export KEYSTORE_ACCOUNT='<nome do keystore criptografado existente>'
 ```
-export TLD=gl1 PRICE_3=750000000000000000000 PRICE_4=150000000000000000000 PRICE_5=15000000000000000000
-forge script script/Deploy.s.sol --rpc-url https://rpc.genesisl1.org --private-key $PRIVATE_KEY --broadcast
+
+Substitua os campos entre `<...>` antes de executar. O script exige todas essas
+configurações de contrato, rejeita chain ID diferente de 29, outro sufixo,
+preços zero, preços que excedam a multiplicação por 10 e divergência entre
+`DEPLOYER` e `--sender`. Variáveis ausentes ou malformadas causam erro do Foundry.
+O script aceita valores positivos diferentes dos propostos, portanto confira
+os três preços antes de autorizar o deploy.
+
+### Simulação e assinatura
+
+Revise o código e execute `forge build` e `forge test` localmente. Após aprovar
+o RPC, simule com o assinante escolhido. Estes comandos apenas simulam.
+
+Keystore criptografado, com senha solicitada interativamente
+
+```bash
+forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --sender "$DEPLOYER" --account "$KEYSTORE_ACCOUNT"
 ```
-Teste antes na testnet (tgenesis_290-1). Se der erro de gas/tipo de transação, tente `--legacy`.
+
+Ledger, com a conta e o caminho de derivação previamente conferidos
+
+```bash
+forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --sender "$DEPLOYER" --ledger
+```
+
+Confira o chain ID, sufixo, preços, administrador inicial e transação de criação
+na saída da simulação. Confirme a identidade da rede por uma fonte independente
+do RPC. A proteção fixa em 29 também rejeita testnets com outro chain ID.
+Valide compatibilidade EVM Paris, estimativa de gas e tipo de transação em um
+ambiente de ensaio antes da autorização de mainnet.
+
+A transmissão é uma etapa posterior e exige aprovação explícita dos parâmetros
+e do assinante. Somente nessa etapa, o operador adiciona `--broadcast` ao comando
+de simulação aprovado e confirma a assinatura. Se houver falha ou timeout,
+consulte o recibo e o nonce antes de repetir para evitar uma segunda criação.
+
+### Administrador e transferência em duas etapas
+
+O endereço `DEPLOYER` será o administrador inicial, pois o construtor usa o
+remetente da criação como `owner()`. Ele pode alterar preços e retirar toda a
+receita. Registre o endereço do contrato e o recibo, confira o bytecode com o
+build aprovado e consulte `owner()`, `tld()`, `price3()`, `price4()` e `price5()`
+antes de liberar o serviço.
+
+Se o administrador definitivo for outro endereço, o administrador inicial chama
+`transferOwnership(endereçoDefinitivo)`. Confira `pendingOwner()`, então o
+administrador definitivo chama `acceptOwnership()`. Confira `owner()` e
+`pendingOwner()` após a confirmação. A primeira chamada mantém os privilégios
+com o administrador inicial até a aceitação.
+
+Aprove o endereço definitivo e verifique previamente que ele consegue executar
+a aceitação e receber L1 nativo enviado por `withdraw()`. A renúncia está
+desativada. Alterações futuras via `setPrices` precisam repetir a revisão dos
+limites, pois essas validações pertencem ao script de deploy.
 
 ## Regras
 - Nomes: a-z, 0-9 e hífen; 3 a 63 caracteres; sem hífen no início ou fim (só ASCII, evita nomes parecidos).

@@ -4,18 +4,39 @@ pragma solidity ^0.8.24;
 import {Script, console} from "forge-std/Script.sol";
 import {GL1Names} from "../src/GL1Names.sol";
 
-/// Preços padrão por ano (em L1): 3 letras = 750, 4 letras = 150, 5+ letras = 15. Ajuste via variáveis de ambiente (em wei).
+/// Preços anuais e remetente devem ser configurados explicitamente antes da simulação.
 contract Deploy is Script {
     function run() external {
-        string memory tld = vm.envOr("TLD", string("gl1"));
-        uint256 p3 = vm.envOr("PRICE_3", uint256(750 ether));
-        uint256 p4 = vm.envOr("PRICE_4", uint256(150 ether));
-        uint256 p5 = vm.envOr("PRICE_5", uint256(15 ether));
+        require(block.chainid == 29, "Deploy: expected Genesis L1 chain ID 29");
+        string memory namespace = vm.envString("TLD");
+        require(keccak256(bytes(namespace)) == keccak256(bytes(".gl1")), "Deploy: TLD must be .gl1");
 
-        vm.startBroadcast();
-        GL1Names registry = new GL1Names(tld, p3, p4, p5);
+        uint256 p3 = vm.envUint("PRICE_3");
+        uint256 p4 = vm.envUint("PRICE_4");
+        uint256 p5 = vm.envUint("PRICE_5");
+        require(p3 > 0 && p4 > 0 && p5 > 0, "Deploy: annual prices must be positive native L1 wei");
+        require(
+            p3 <= type(uint256).max / 10 && p4 <= type(uint256).max / 10 && p5 <= type(uint256).max / 10,
+            "Deploy: prices overflow the maximum 10-year purchase"
+        );
+
+        address deployer = vm.envAddress("DEPLOYER");
+        require(deployer != address(0), "Deploy: DEPLOYER must be nonzero");
+        require(msg.sender == deployer, "Deploy: --sender must match DEPLOYER");
+
+        console.log("Chain ID:", block.chainid);
+        console.log("Namespace:", namespace);
+        console.log("Initial administrator:", deployer);
+        console.log("3-character annual price (native L1 wei):", p3);
+        console.log("4-character annual price (native L1 wei):", p4);
+        console.log("5+-character annual price (native L1 wei):", p5);
+
+        vm.startBroadcast(deployer);
+        // O contrato adiciona o ponto ao gerar metadados.
+        GL1Names registry = new GL1Names("gl1", p3, p4, p5);
         vm.stopBroadcast();
 
+        require(registry.owner() == deployer, "Deploy: unexpected initial administrator");
         console.log("GL1Names:", address(registry));
     }
 }
