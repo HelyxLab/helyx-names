@@ -466,5 +466,6 @@
     "NameNotAvailable()": "0xa18ea0b6",
     "ReentrancyGuardReentrantCall()": "0x3ee5aeb5",
     "TransferFailed()": "0x90b8ec18"
-  }
+  },
+  "runtimeCodeSha256": "0x1351ae8f706194c62d69ac1cab77634752e8a947260f689ce9ef6ba1147dea58"
 }

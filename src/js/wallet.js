@@ -1,4 +1,5 @@
 /* EIP-6963 discovery and EIP-1193 account/network access. */
+import { walletNetworkMode } from './registry.local.js';
 let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
 const sessionEvents = new EventTarget();
 
@@ -28,6 +29,18 @@ document.addEventListener('DOMContentLoaded', () => {
     rpcUrls: ['https://rpc.genesisl1.org'],
     blockExplorerUrls: ['https://explorer.genesisl1.org']
   };
+  if (!['local', 'production'].includes(walletNetworkMode)) {
+    throw new Error('Select an explicit local or production wallet network mode.');
+  }
+  const local = walletNetworkMode === 'local';
+  const target = local ? {
+    chainId: '0x7a69',
+    chainName: 'Local Anvil',
+    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    rpcUrls: ['http://127.0.0.1:8545']
+  } : genesis;
+  const networkName = local ? 'Local Anvil (development)' : 'Genesis L1';
+  const networkRequirement = local ? 'Local Anvil (chain ID 31337)' : 'Genesis L1 (chain ID 29)';
   const wallets = new Map();
   let selected = null;
   let account = '';
@@ -37,10 +50,26 @@ document.addEventListener('DOMContentLoaded', () => {
   let revision = 0;
   let listeners = [];
   let opener = null;
+  const selectionKey = 'helyx.wallet.selection';
+  let remembered = null;
+  let identity = null;
+  let restoring = false;
+  try {
+    const stored = JSON.parse(localStorage.getItem(selectionKey));
+    if (stored && typeof stored.rdns === 'string' && typeof stored.name === 'string') remembered = stored;
+  } catch { /* Connection still works when storage is unavailable. */ }
+
+  function remember(value) {
+    remembered = value;
+    try {
+      if (value) localStorage.setItem(selectionKey, JSON.stringify(value));
+      else localStorage.removeItem(selectionKey);
+    } catch { /* Persistence is optional for wallet access. */ }
+  }
 
   function parseChain(value) {
     if (typeof value !== 'string' || !/^0x[0-9a-f]+$/i.test(value)) return null;
-    return BigInt(value) === 29n ? '0x1d' : value.toLowerCase();
+    return '0x' + BigInt(value).toString(16);
   }
 
   function setAccounts(accounts) {
@@ -56,12 +85,12 @@ document.addEventListener('DOMContentLoaded', () => {
     label.textContent = account ? account.slice(0, 6) + '…' + account.slice(-4) : 'Connect Wallet';
     label.parentElement.title = account || 'Connect Wallet';
     network.textContent = account
-      ? (chain === '0x1d' ? 'Genesis L1' : chain ? 'Wrong network' : 'Network unavailable') : '';
-    network.classList.toggle('wallet-network-warning', Boolean(account && chain !== '0x1d'));
-    network.title = account && chain !== '0x1d' ? 'Open wallet controls to switch to Genesis L1 (29).' : '';
-    switchButton.hidden = !account || chain === '0x1d';
+      ? (chain === target.chainId ? networkName : chain ? 'Wrong network' : 'Network unavailable') : '';
+    network.classList.toggle('wallet-network-warning', Boolean(account && chain !== target.chainId));
+    network.title = account && chain !== target.chainId ? 'Required network: ' + networkRequirement + '. Open wallet controls to switch.' : '';
+    switchButton.hidden = !account || chain === target.chainId;
     switchButton.disabled = busy;
-    switchButton.textContent = needsAdd ? 'Add Genesis L1' : 'Switch to Genesis L1';
+    switchButton.textContent = needsAdd ? 'Add ' + target.chainName : 'Switch to ' + target.chainName;
     options.replaceChildren();
     const choices = [...wallets.values()];
     if (!choices.length && window.ethereum && typeof window.ethereum.request === 'function') {
@@ -73,8 +102,20 @@ document.addEventListener('DOMContentLoaded', () => {
       button.className = 'wallet-option-item';
       button.textContent = wallet.name + (wallet.provider === selected && account ? ' · Connected' : '');
       button.disabled = busy;
-      button.addEventListener('click', () => connect(wallet.provider));
+      button.addEventListener('click', () => connect(wallet.provider, wallet.identity || { rdns: 'legacy', name: wallet.name }));
       options.append(button);
+    }
+    if (account) {
+      const disconnect = document.createElement('button');
+      disconnect.type = 'button';
+      disconnect.className = 'wallet-option-item';
+      disconnect.textContent = 'Disconnect';
+      disconnect.addEventListener('click', () => {
+        remember(null);
+        selectProvider(null);
+        showSession();
+      });
+      options.append(disconnect);
     }
     if (!choices.length) {
       const message = document.createElement('p');
@@ -86,8 +127,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function showSession() {
     status.textContent = account
-      ? (chain === '0x1d' ? 'Connected to Genesis L1.'
-        : 'Select Genesis L1 (chain ID 29) to use this wallet here.')
+      ? (chain === target.chainId ? 'Connected to ' + networkName + '.'
+        : 'Select ' + networkRequirement + ' to use this wallet here.')
       : 'Wallet disconnected. Select a wallet to connect.';
     render();
   }
@@ -106,6 +147,7 @@ document.addEventListener('DOMContentLoaded', () => {
       accountsChanged(accounts) {
         revision++;
         setAccounts(accounts);
+        if (!account) remember(null);
         showSession();
       },
       chainChanged(value) {
@@ -122,7 +164,7 @@ document.addEventListener('DOMContentLoaded', () => {
         showSession();
       }
     };
-    if (typeof provider.on === 'function' && typeof provider.removeListener === 'function') {
+    if (provider && typeof provider.on === 'function' && typeof provider.removeListener === 'function') {
       for (const [event, handler] of Object.entries(handlers)) {
         provider.on(event, handler);
         listeners.push([event, handler]);
@@ -142,6 +184,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (codes.includes(4100) || codes.includes(4900)) {
       account = '';
       chain = null;
+      if (codes.includes(4100)) remember(null);
     }
     let message = 'Check your wallet connection and retry.';
     if (codes.includes(4001)) message = 'Request declined. You can try again.';
@@ -150,7 +193,7 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (codes.includes(4900) || codes.includes(4901)) message = 'Wallet network connection unavailable. Check your wallet and retry.';
     else if (codes.includes(-32602)) message = 'The wallet rejected the network parameters. Check wallet support for custom networks.';
     else if (codes.includes(4200) || codes.includes(-32601)) message = 'This wallet does not support the requested method.';
-    else if (codes.includes(4902)) message = 'The wallet still does not recognize Genesis L1. Check its custom network settings.';
+    else if (codes.includes(4902)) message = 'The wallet still does not recognize ' + target.chainName + '. Check its custom network settings.';
     // Display only numeric codes and our own messages, excluding arbitrary provider data.
     const detail = codes.length ? ' (code ' + [...new Set(codes)].join(', ') + ')' : '';
     status.textContent = operation + ' failed' + detail + '. ' + message;
@@ -175,15 +218,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function connect(provider) {
+  async function connect(provider, walletIdentity) {
     if (busy) return;
     busy = true;
+    identity = walletIdentity;
     selectProvider(provider);
     status.textContent = 'Confirm account access in your wallet.';
     render();
     try {
       await provider.request({ method: 'eth_requestAccounts' });
       await refresh(provider);
+      if (account) remember(identity);
     } catch (error) {
       account = '';
       chain = null;
@@ -194,26 +239,49 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function restore(wallet) {
+    if (restoring || busy || selected || !remembered
+      || wallet.identity?.rdns !== remembered.rdns || wallet.identity?.name !== remembered.name) return;
+    restoring = true;
+    busy = true;
+    identity = wallet.identity;
+    selectProvider(wallet.provider);
+    render();
+    try {
+      // Silent permission check only. Never request account access during startup.
+      await refresh(wallet.provider);
+      if (!account) remember(null);
+    } catch (error) {
+      account = '';
+      chain = null;
+      showError(error);
+    } finally {
+      restoring = false;
+      busy = false;
+      render();
+    }
+  }
+
   switchButton.addEventListener('click', async () => {
     if (busy || !selected || !account) return;
     const provider = selected;
     const adding = needsAdd;
     busy = true;
-    status.textContent = adding ? 'Confirm adding Genesis L1 in your wallet.' : 'Confirm the network switch in your wallet.';
+    status.textContent = adding ? 'Confirm adding ' + networkRequirement + ' in your wallet.' : 'Confirm switching to ' + networkRequirement + ' in your wallet.';
     render();
     try {
       await provider.request(adding
-        ? { method: 'wallet_addEthereumChain', params: [genesis] }
-        : { method: 'wallet_switchEthereumChain', params: [{ chainId: genesis.chainId }] });
+        ? { method: 'wallet_addEthereumChain', params: [target] }
+        : { method: 'wallet_switchEthereumChain', params: [{ chainId: target.chainId }] });
       needsAdd = false;
       await refresh(provider);
     } catch (error) {
       if (!adding && errorCodes(error).includes(4902)) {
         needsAdd = true;
-        status.textContent = 'Genesis L1 is missing. Select Add Genesis L1 to request it.';
+        status.textContent = target.chainName + ' is missing. Select Add ' + target.chainName + ' to request it.';
       } else {
         chain = null;
-        showError(error, adding ? 'Adding Genesis L1' : 'Switching to Genesis L1');
+        showError(error, adding ? 'Adding ' + target.chainName : 'Switching to ' + target.chainName);
       }
     } finally {
       busy = false;
@@ -261,9 +329,18 @@ document.addEventListener('DOMContentLoaded', () => {
       || typeof detail.info.name !== 'string' || typeof detail.provider?.request !== 'function') return;
     if (wallets.has(detail.info.uuid)) return;
     // Treat names as untrusted text. Wallet-supplied icons are deliberately unused.
-    wallets.set(detail.info.uuid, { name: detail.info.name.slice(0, 80), provider: detail.provider });
+    const wallet = { name: detail.info.name.slice(0, 80), provider: detail.provider,
+      identity: typeof detail.info.rdns === 'string' && detail.info.rdns.length <= 255
+        ? { rdns: detail.info.rdns, name: detail.info.name.slice(0, 80) } : null };
+    wallets.set(detail.info.uuid, wallet);
     render();
+    restore(wallet);
   });
   window.dispatchEvent(new Event('eip6963:requestProvider'));
   render();
+  setTimeout(() => {
+    if (!wallets.size && window.ethereum && typeof window.ethereum.request === 'function') {
+      restore({ provider: window.ethereum, identity: { rdns: 'legacy', name: 'Browser EVM wallet' } });
+    }
+  }, 300);
 });
