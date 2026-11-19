@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+
+/// @title GL1Names
+/// @notice Registro de nomes como NFTs (ERC-721) na GenesisL1 (EVM).
+///         Preço por tamanho do nome, registro anual renovável, resolução nome -> endereço.
+contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
+    using Strings for uint256;
+
+    // ---------------------------------------------------------------- constantes
+    uint256 public constant MIN_LENGTH = 3;
+    uint256 public constant MAX_LENGTH = 63;
+    uint256 public constant MAX_YEARS = 10; // limite por compra/renovação e de expiração total
+    uint256 public constant YEAR = 365 days;
+    uint256 public constant GRACE_PERIOD = 30 days; // só renovação, ninguém mais pode registrar
+
+    // ---------------------------------------------------------------- estado
+    string public tld;
+
+    /// @notice preço por ano, em wei da moeda nativa (L1)
+    uint256 public price3; // nomes de 3 letras
+    uint256 public price4; // nomes de 4 letras
+    uint256 public price5; // nomes de 5+ letras
+
+    mapping(uint256 => string) private _names;
+    mapping(uint256 => uint64) public expiries;
+    mapping(uint256 => address) private _resolved;
+
+    // ---------------------------------------------------------------- eventos
+    event NameRegistered(uint256 indexed id, string name, address indexed owner, uint256 expires);
+    event NameRenewed(uint256 indexed id, string name, uint256 expires);
+    event AddrChanged(uint256 indexed id, address addr);
+    event PricesChanged(uint256 price3, uint256 price4, uint256 price5);
+
+    // ---------------------------------------------------------------- erros
+    error InvalidName();
+    error InvalidDuration();
+    error NameNotAvailable();
+    error NameNotRenewable();
+    error NameExpired();
+    error NotAuthorized();
+    error InsufficientPayment();
+    error TransferFailed();
+    error RenounceDisabled();
+
+    constructor(string memory tld_, uint256 p3, uint256 p4, uint256 p5)
+        ERC721("GenesisL1 Names", "GL1N")
+        Ownable(msg.sender)
+    {
+        tld = tld_;
+        price3 = p3;
+        price4 = p4;
+        price5 = p5;
+        emit PricesChanged(p3, p4, p5);
+    }
+
+    // ---------------------------------------------------------------- consultas
+    /// @notice id do NFT de um nome (hash keccak256 do nome em minúsculas, sem o TLD)
+    function idOf(string memory name) public pure returns (uint256) {
+        return uint256(keccak256(bytes(name)));
+    }
+
+    /// @notice nome válido? (a-z, 0-9 e hífen; 3 a 63 caracteres; sem hífen no início/fim)
+    function isValid(string calldata name) external pure returns (bool) {
+        return _check(bytes(name));
+    }
+
+    /// @notice o nome pode ser registrado agora?
+    function available(string calldata name) external view returns (bool) {
+        return _check(bytes(name)) && _isAvailable(idOf(name));
+    }
+
+    /// @notice preço total em wei para registrar/renovar `name` por `numYears` anos
+    function rentPrice(string calldata name, uint256 numYears) external view returns (uint256) {
+        return _price(_validate(name), numYears);
+    }
+
+    /// @notice endereço para o qual o nome aponta (0x0 se não existe ou expirou)
+    function resolve(string calldata name) external view returns (address) {
+        uint256 id = idOf(name);
+        if (_ownerOf(id) == address(0) || block.timestamp > expiries[id]) return address(0);
+        return _resolved[id];
+    }
+
+    function nameOf(uint256 id) external view returns (string memory) {
+        _requireOwned(id);
+        return _names[id];
+    }
+
+    function tokenURI(uint256 id) public view override returns (string memory) {
+        _requireOwned(id);
+        bytes memory json = abi.encodePacked(
+            '{"name":"', _names[id], ".", tld,
+            '","description":"GenesisL1 name","attributes":[{"trait_type":"expires","display_type":"date","value":',
+            uint256(expiries[id]).toString(),
+            "}]}"
+        );
+        return string.concat("data:application/json;base64,", Base64.encode(json));
+    }
+
+    // ---------------------------------------------------------------- registro
+    function register(string calldata name, uint256 numYears) external payable nonReentrant returns (uint256 id) {
+        if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
+        uint256 len = _validate(name);
+        id = idOf(name);
+        if (!_isAvailable(id)) revert NameNotAvailable();
+
+        uint256 cost = _price(len, numYears);
+        if (msg.value < cost) revert InsufficientPayment();
+
+        // nome expirado além da carência: queima o NFT antigo antes de emitir o novo
+        if (_ownerOf(id) != address(0)) _burn(id);
+
+        uint64 exp = uint64(block.timestamp + numYears * YEAR);
+        expiries[id] = exp;
+        _names[id] = name;
+        _mint(msg.sender, id); // _update define a resolução para o dono
+
+        emit NameRegistered(id, name, msg.sender, exp);
+        _refund(msg.value - cost);
+    }
+
+    function renew(string calldata name, uint256 numYears) external payable nonReentrant {
+        if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
+        uint256 len = _validate(name);
+        uint256 id = idOf(name);
+        if (_ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD) {
+            revert NameNotRenewable();
+        }
+
+        uint256 newExp = uint256(expiries[id]) + numYears * YEAR;
+        if (newExp > block.timestamp + MAX_YEARS * YEAR) revert InvalidDuration();
+
+        uint256 cost = _price(len, numYears);
+        if (msg.value < cost) revert InsufficientPayment();
+
+        expiries[id] = uint64(newExp);
+        emit NameRenewed(id, name, newExp);
+        _refund(msg.value - cost);
+    }
+
+    /// @notice define para qual endereço o nome aponta (somente dono/aprovado, nome não expirado)
+    function setAddr(string calldata name, address addr) external {
+        uint256 id = idOf(name);
+        address nameOwner = _requireOwned(id);
+        if (block.timestamp > expiries[id]) revert NameExpired();
+        if (!_isAuthorized(nameOwner, msg.sender, id)) revert NotAuthorized();
+        _resolved[id] = addr;
+        emit AddrChanged(id, addr);
+    }
+
+    // ---------------------------------------------------------------- admin
+    function setPrices(uint256 p3, uint256 p4, uint256 p5) external onlyOwner {
+        price3 = p3;
+        price4 = p4;
+        price5 = p5;
+        emit PricesChanged(p3, p4, p5);
+    }
+
+    function withdraw() external onlyOwner {
+        (bool ok,) = payable(owner()).call{value: address(this).balance}("");
+        if (!ok) revert TransferFailed();
+    }
+
+    /// @dev desativada: renunciar deixaria os fundos e os preços sem dono. Use transferOwnership (2 etapas).
+    function renounceOwnership() public view override onlyOwner {
+        revert RenounceDisabled();
+    }
+
+    // ---------------------------------------------------------------- internos
+    /// @dev em qualquer mint/transferência a resolução volta para o novo dono (evita herdar o
+    ///      apontamento do dono anterior); na queima (to == 0) ela é limpa.
+    function _update(address to, uint256 tokenId, address auth) internal override returns (address from) {
+        // transferência de NFT existente (não é mint nem queima): bloqueada se o nome expirou,
+        // para ninguém comprar um NFT que já perdeu a validade
+        if (to != address(0) && _ownerOf(tokenId) != address(0) && block.timestamp > expiries[tokenId]) {
+            revert NameExpired();
+        }
+        from = super._update(to, tokenId, auth);
+        _resolved[tokenId] = to;
+    }
+
+    function _isAvailable(uint256 id) internal view returns (bool) {
+        return _ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD;
+    }
+
+    function _price(uint256 length, uint256 numYears) internal view returns (uint256) {
+        uint256 perYear = length == 3 ? price3 : (length == 4 ? price4 : price5);
+        return perYear * numYears;
+    }
+
+    function _validate(string memory name) internal pure returns (uint256) {
+        bytes memory b = bytes(name);
+        if (!_check(b)) revert InvalidName();
+        return b.length;
+    }
+
+    function _check(bytes memory b) internal pure returns (bool) {
+        uint256 len = b.length;
+        if (len < MIN_LENGTH || len > MAX_LENGTH) return false;
+        if (b[0] == 0x2d || b[len - 1] == 0x2d) return false; // hífen no início/fim
+        for (uint256 i = 0; i < len; ++i) {
+            bytes1 c = b[i];
+            bool ok = (c >= 0x61 && c <= 0x7a) // a-z
+                || (c >= 0x30 && c <= 0x39) // 0-9
+                || c == 0x2d; // -
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    function _refund(uint256 amount) internal {
+        if (amount == 0) return;
+        (bool ok,) = payable(msg.sender).call{value: amount}("");
+        if (!ok) revert TransferFailed();
+    }
+}
