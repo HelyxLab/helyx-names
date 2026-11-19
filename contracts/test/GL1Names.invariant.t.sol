@@ -9,6 +9,7 @@ contract Handler is Test {
     GL1Names public names;
     uint256 public ghostPaid; // soma do que o contrato deveria ter recebido
     bool public ghostResolveBroken;
+    uint256 private _commitNonce;
 
     string[] internal pool;
     address[3] internal actors = [address(0xA1), address(0xB2), address(0xC3)];
@@ -39,11 +40,20 @@ contract Handler is Test {
         extra = bound(extra, 0, 5 ether);
         address a = actors[who % actors.length];
         uint256 cost = names.rentPrice(n, yrs);
+        bytes32 secret = bytes32(++_commitNonce);
+        bytes32 commitment = names.makeCommitment(a, n, yrs, secret);
+        vm.prank(a);
+        names.commit(commitment);
+        vm.warp(block.timestamp + names.MIN_COMMITMENT_AGE());
+
         vm.deal(a, cost + extra);
         vm.prank(a);
-        try names.register{value: cost + extra}(n, yrs) {
+        try names.register{value: cost + extra}(n, yrs, secret) {
             ghostPaid += cost;
-        } catch {}
+        } catch {
+            vm.prank(a);
+            names.cancelCommitment(commitment);
+        }
     }
 
     function renew(uint256 idx, uint256 yrs, uint256 extra, uint256 who) external {
@@ -52,9 +62,10 @@ contract Handler is Test {
         extra = bound(extra, 0, 5 ether);
         address a = actors[who % actors.length];
         uint256 cost = names.rentPrice(n, yrs);
+        uint256 version = names.registrationVersions(names.idOf(n));
         vm.deal(a, cost + extra);
         vm.prank(a);
-        try names.renew{value: cost + extra}(n, yrs) {
+        try names.renew{value: cost + extra}(n, yrs, version) {
             ghostPaid += cost;
         } catch {}
     }

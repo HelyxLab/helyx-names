@@ -15,11 +15,19 @@ contract GL1NamesFuzzTest is Test {
     uint256 constant P5 = 15 ether;
     uint256 constant YEAR = 365 days;
     uint256 constant GRACE = 30 days;
+    bytes32 constant SECRET = bytes32(uint256(1));
 
     function setUp() public {
         vm.prank(owner);
         names = new GL1Names("gl1", P3, P4, P5);
         vm.deal(alice, 1_000_000 ether);
+    }
+
+    function _matureCommitment(address registrant, string memory label, uint256 years_) internal {
+        bytes32 commitment = names.makeCommitment(registrant, label, years_, SECRET);
+        vm.prank(registrant);
+        names.commit(commitment);
+        vm.warp(block.timestamp + names.MIN_COMMITMENT_AGE());
     }
 
     // gera um nome válido (a-z, 0-9 e hífen no meio) com `len` caracteres a partir de uma semente
@@ -49,8 +57,9 @@ contract GL1NamesFuzzTest is Test {
         assertEq(names.rentPrice(n, yrs), cost);
         assertTrue(names.available(n));
 
+        _matureCommitment(alice, n, yrs);
         vm.prank(alice);
-        uint256 id = names.register{value: cost}(n, yrs);
+        uint256 id = names.register{value: cost}(n, yrs, SECRET);
 
         assertEq(id, names.idOf(n));
         assertEq(names.ownerOf(id), alice);
@@ -69,7 +78,7 @@ contract GL1NamesFuzzTest is Test {
         assertFalse(names.isValid(string(b)));
         vm.prank(alice);
         vm.expectRevert(GL1Names.InvalidName.selector);
-        names.register{value: P5}(string(b), 1);
+        names.register{value: P5}(string(b), 1, SECRET);
     }
 
     function testFuzz_BadLengthRejected(uint256 len, bool tooLong) public {
@@ -80,21 +89,22 @@ contract GL1NamesFuzzTest is Test {
         assertFalse(names.isValid(string(b)));
         vm.prank(alice);
         vm.expectRevert(GL1Names.InvalidName.selector);
-        names.register{value: P3}(string(b), 1);
+        names.register{value: P3}(string(b), 1, SECRET);
     }
 
     // ------------------------------------------------------------ pagamento
     function testFuzz_PaymentHandling(uint256 paid) public {
         paid = bound(paid, 0, 100 ether);
+        _matureCommitment(alice, "helyx", 1);
         uint256 before = alice.balance;
 
         vm.prank(alice);
         if (paid < P5) {
             vm.expectRevert(GL1Names.InsufficientPayment.selector);
-            names.register{value: paid}("helyx", 1);
+            names.register{value: paid}("helyx", 1, SECRET);
             assertEq(alice.balance, before);
         } else {
-            names.register{value: paid}("helyx", 1);
+            names.register{value: paid}("helyx", 1, SECRET);
             assertEq(alice.balance, before - P5); // excesso devolvido
             assertEq(address(names).balance, P5);
         }
@@ -105,14 +115,16 @@ contract GL1NamesFuzzTest is Test {
         y1 = bound(y1, 1, 10);
         y2 = bound(y2, 1, 10);
 
+        _matureCommitment(alice, "helyx", y1);
         vm.startPrank(alice);
-        uint256 id = names.register{value: P5 * y1}("helyx", y1);
+        uint256 id = names.register{value: P5 * y1}("helyx", y1, SECRET);
         uint256 start = block.timestamp;
+        uint256 version = names.registrationVersions(id);
         if (y1 + y2 > 10) {
             vm.expectRevert(GL1Names.InvalidDuration.selector);
-            names.renew{value: P5 * y2}("helyx", y2);
+            names.renew{value: P5 * y2}("helyx", y2, version);
         } else {
-            names.renew{value: P5 * y2}("helyx", y2);
+            names.renew{value: P5 * y2}("helyx", y2, version);
             assertEq(uint256(names.expiries(id)), start + (y1 + y2) * YEAR);
         }
         vm.stopPrank();
@@ -120,8 +132,9 @@ contract GL1NamesFuzzTest is Test {
 
     function testFuzz_Timeline(uint256 dt) public {
         dt = bound(dt, 0, 3 * YEAR);
+        _matureCommitment(alice, "helyx", 1);
         vm.prank(alice);
-        names.register{value: P5}("helyx", 1);
+        names.register{value: P5}("helyx", 1, SECRET);
         uint256 t0 = block.timestamp;
 
         vm.warp(t0 + dt);
@@ -131,30 +144,34 @@ contract GL1NamesFuzzTest is Test {
 
     function testFuzz_ReRegisterOnlyAfterGrace(uint256 dt, address buyer) public {
         vm.assume(uint160(buyer) > 0xffff && buyer != alice && buyer.code.length == 0);
-        dt = bound(dt, 0, 3 * YEAR);
+        uint256 minAge = names.MIN_COMMITMENT_AGE();
+        dt = bound(dt, minAge, 3 * YEAR);
         vm.deal(buyer, 100 ether);
 
+        _matureCommitment(alice, "helyx", 1);
         vm.prank(alice);
-        uint256 id = names.register{value: P5}("helyx", 1);
-        uint256 t0 = block.timestamp;
-        vm.warp(t0 + dt);
+        uint256 id = names.register{value: P5}("helyx", 1, SECRET);
+        uint256 t0 = vm.getBlockTimestamp();
+        vm.warp(t0 + dt - minAge);
+        _matureCommitment(buyer, "helyx", 1);
 
         vm.prank(buyer);
         if (dt > YEAR + GRACE) {
-            names.register{value: P5}("helyx", 1);
+            names.register{value: P5}("helyx", 1, SECRET);
             assertEq(names.ownerOf(id), buyer);
             assertEq(names.resolve("helyx"), buyer);
         } else {
             vm.expectRevert(GL1Names.NameNotAvailable.selector);
-            names.register{value: P5}("helyx", 1);
+            names.register{value: P5}("helyx", 1, SECRET);
         }
     }
 
     // ------------------------------------------------------------ resolução e transferência
     function testFuzz_TransferResetsResolution(address to, address target) public {
         vm.assume(to != address(0) && to != alice);
+        _matureCommitment(alice, "helyx", 1);
         vm.prank(alice);
-        uint256 id = names.register{value: P5}("helyx", 1);
+        uint256 id = names.register{value: P5}("helyx", 1, SECRET);
         vm.prank(alice);
         names.setAddr("helyx", target);
         assertEq(names.resolve("helyx"), target);
@@ -167,8 +184,9 @@ contract GL1NamesFuzzTest is Test {
 
     function testFuzz_OnlyOwnerSetsAddr(address caller, address target) public {
         vm.assume(caller != alice);
+        _matureCommitment(alice, "helyx", 1);
         vm.prank(alice);
-        names.register{value: P5}("helyx", 1);
+        names.register{value: P5}("helyx", 1, SECRET);
 
         vm.prank(caller);
         vm.expectRevert(GL1Names.NotAuthorized.selector);
@@ -178,8 +196,9 @@ contract GL1NamesFuzzTest is Test {
     function testFuzz_NoTransferAfterExpiry(uint256 dt, address to) public {
         vm.assume(to != address(0));
         dt = bound(dt, 1, 5 * YEAR);
+        _matureCommitment(alice, "helyx", 1);
         vm.prank(alice);
-        uint256 id = names.register{value: P5}("helyx", 1);
+        uint256 id = names.register{value: P5}("helyx", 1, SECRET);
         uint256 t0 = block.timestamp;
 
         vm.warp(t0 + YEAR + dt);

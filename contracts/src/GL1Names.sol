@@ -20,6 +20,10 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_YEARS = 10; // limite por compra/renovação e de expiração total
     uint256 public constant YEAR = 365 days;
     uint256 public constant GRACE_PERIOD = 30 days; // só renovação, ninguém mais pode registrar
+    uint256 public constant MIN_COMMITMENT_AGE = 1 minutes;
+    uint256 public constant MAX_COMMITMENT_AGE = 1 days;
+    // Reserva o hash após um reveal bem-sucedido para impedir que seja publicado novamente.
+    uint256 private constant CONSUMED_COMMITMENT = type(uint256).max;
 
     // ---------------------------------------------------------------- estado
     string public tld;
@@ -32,12 +36,16 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     mapping(uint256 => string) private _names;
     mapping(uint256 => uint64) public expiries;
     mapping(uint256 => address) private _resolved;
+    mapping(uint256 => uint256) public registrationVersions;
+    mapping(address => mapping(bytes32 => uint256)) private _commitmentExpiries;
 
     // ---------------------------------------------------------------- eventos
     event NameRegistered(uint256 indexed id, string name, address indexed owner, uint256 expires);
     event NameRenewed(uint256 indexed id, string name, uint256 expires);
     event AddrChanged(uint256 indexed id, address addr);
     event PricesChanged(uint256 price3, uint256 price4, uint256 price5);
+    event NameCommitted(address indexed registrant, bytes32 indexed commitment, uint256 expires);
+    event CommitmentCancelled(address indexed registrant, bytes32 indexed commitment);
 
     // ---------------------------------------------------------------- erros
     error InvalidName();
@@ -49,6 +57,11 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     error InsufficientPayment();
     error TransferFailed();
     error RenounceDisabled();
+    error CommitmentAlreadyExists();
+    error InvalidCommitment();
+    error CommitmentTooNew();
+    error CommitmentExpired();
+    error RegistrationChanged();
 
     constructor(string memory tld_, uint256 p3, uint256 p4, uint256 p5)
         ERC721("GenesisL1 Names", "GL1N")
@@ -106,20 +119,56 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     }
 
     // ---------------------------------------------------------------- registro
-    function register(string calldata name, uint256 numYears) external payable nonReentrant returns (uint256 id) {
+    /// @notice Calcule localmente com um segredo aleatório novo. Mantenha o segredo privado até o registro.
+    function makeCommitment(address registrant, string calldata name, uint256 numYears, bytes32 secret)
+        public view returns (bytes32)
+    {
+        return keccak256(abi.encode(address(this), block.chainid, registrant, name, numYears, secret));
+    }
+
+    function commit(bytes32 commitment) external {
+        uint256 expires = _commitmentExpiries[msg.sender][commitment];
+        if (expires != 0 && block.timestamp <= expires) revert CommitmentAlreadyExists();
+
+        expires = block.timestamp + MAX_COMMITMENT_AGE;
+        _commitmentExpiries[msg.sender][commitment] = expires;
+        emit NameCommitted(msg.sender, commitment, expires);
+    }
+
+    /// @notice Remove um compromisso do remetente que ainda não foi consumido, mesmo se já expirou.
+    function cancelCommitment(bytes32 commitment) external {
+        uint256 expires = _commitmentExpiries[msg.sender][commitment];
+        if (expires == 0 || expires == CONSUMED_COMMITMENT) revert InvalidCommitment();
+
+        delete _commitmentExpiries[msg.sender][commitment];
+        emit CommitmentCancelled(msg.sender, commitment);
+    }
+
+    function register(string calldata name, uint256 numYears, bytes32 secret)
+        external payable nonReentrant returns (uint256 id)
+    {
         if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
         uint256 len = _validate(name);
+        bytes32 commitment = makeCommitment(msg.sender, name, numYears, secret);
+        uint256 expires = _commitmentExpiries[msg.sender][commitment];
+        if (expires == 0 || expires == CONSUMED_COMMITMENT) revert InvalidCommitment();
+        if (block.timestamp > expires) revert CommitmentExpired();
+        if (block.timestamp < expires - MAX_COMMITMENT_AGE + MIN_COMMITMENT_AGE) revert CommitmentTooNew();
+
         id = idOf(name);
         if (!_isAvailable(id)) revert NameNotAvailable();
 
         uint256 cost = _price(len, numYears);
         if (msg.value < cost) revert InsufficientPayment();
 
+        _commitmentExpiries[msg.sender][commitment] = CONSUMED_COMMITMENT;
+
         // nome expirado além da carência: queima o NFT antigo antes de emitir o novo
         if (_ownerOf(id) != address(0)) _burn(id);
 
         uint64 exp = uint64(block.timestamp + numYears * YEAR);
         expiries[id] = exp;
+        ++registrationVersions[id];
         _names[id] = name;
         _mint(msg.sender, id); // _update define a resolução para o dono
 
@@ -127,13 +176,15 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         _refund(msg.value - cost);
     }
 
-    function renew(string calldata name, uint256 numYears) external payable nonReentrant {
+    /// @notice Qualquer pessoa pode renovar. A versão só muda quando o nome é registrado novamente.
+    function renew(string calldata name, uint256 numYears, uint256 expectedVersion) external payable nonReentrant {
         if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
         uint256 len = _validate(name);
         uint256 id = idOf(name);
         if (_ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD) {
             revert NameNotRenewable();
         }
+        if (registrationVersions[id] != expectedVersion) revert RegistrationChanged();
 
         uint256 newExp = uint256(expiries[id]) + numYears * YEAR;
         if (newExp > block.timestamp + MAX_YEARS * YEAR) revert InvalidDuration();
