@@ -62,7 +62,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (progress.state === 'registered') {
       searchInput.value = progress.label + '.gl1';
-      search();
+      search('replace');
     }
   }
 
@@ -263,7 +263,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function search() {
+  async function search(historyMode = 'push') {
     const version = ++searchVersion;
     searchResultArea.removeAttribute('aria-busy');
     const label = normalizeInput(searchInput.value);
@@ -274,6 +274,13 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     searchInput.removeAttribute('aria-invalid');
+    if (historyMode !== 'none') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('name', label + '.gl1');
+      if (url.href !== window.location.href) {
+        window.history[historyMode === 'replace' ? 'replaceState' : 'pushState'](null, '', url.href);
+      }
+    }
     resultCard(label, 'Reading the local registry…');
     searchResultArea.setAttribute('aria-busy', 'true');
     try {
@@ -321,6 +328,27 @@ document.addEventListener('DOMContentLoaded', () => {
   resultCard('', localRegistry.address
     ? 'Search .gl1 names on your local Anvil registry.'
     : 'Configure the local contract address in src/js/registry.local.js to enable registry reads.');
+
+  function restoreSearch() {
+    ++searchVersion;
+    searchResultArea.removeAttribute('aria-busy');
+    searchInput.removeAttribute('aria-invalid');
+    const names = new URL(window.location.href).searchParams.getAll('name');
+    searchInput.value = '';
+    if (!names.length) {
+      resultCard('', 'Submit a name to read the local registry.');
+      return;
+    }
+    if (names.length !== 1 || names[0].length > 67 || !normalizeInput(names[0])) {
+      searchInput.setAttribute('aria-invalid', 'true');
+      resultCard('', 'This link contains an invalid .gl1 name. Enter a valid name to search.');
+      return;
+    }
+    searchInput.value = normalizeInput(names[0]) + '.gl1';
+    search('replace');
+  }
+  window.addEventListener('popstate', restoreSearch);
+  restoreSearch();
 
   // --- Mobile Navigation Toggle ---
   if (mobileToggle && navLinks) {
