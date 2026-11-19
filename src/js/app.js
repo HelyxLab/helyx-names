@@ -16,7 +16,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // --- Predefined Demonstrative Records (Offline Mock Data) ---
   const DEMO_DATABASE = {
     'lucas': {
-      name: 'lucas.genesis',
+      name: 'lucas.gl1',
       status: 'registered',
       statusLabel: 'Registered',
       cosmosAddress: 'genesis1gwqac243g2z3vryqsev7r8xqx76kr3re2q3fvr',
@@ -26,7 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
       note: 'Verified demo profile for Lucas on Genesis L1.'
     },
     'validadorx': {
-      name: 'validadorx.genesis',
+      name: 'validadorx.gl1',
       status: 'registered',
       statusLabel: 'Registered',
       cosmosAddress: 'genesis197j4r742r8w98w4l795w035y0q47s5j798v6l3',
@@ -36,7 +36,7 @@ document.addEventListener('DOMContentLoaded', () => {
       note: 'Active Genesis validator node identity.'
     },
     'wallet': {
-      name: 'wallet.genesis',
+      name: 'wallet.gl1',
       status: 'registered',
       statusLabel: 'Registered',
       cosmosAddress: 'genesis1k8m279z9q6z8k32j07w95q39s0v58q3948s9z2',
@@ -46,7 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
       note: 'Ecosystem treasury reserve.'
     },
     'genesis': {
-      name: 'genesis.genesis',
+      name: 'genesis.gl1',
       status: 'reserved',
       statusLabel: 'Protocol Reserved',
       cosmosAddress: 'genesis1000000000000000000000000000000000000000',
@@ -57,16 +57,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
-  // --- Normalization Utility ---
+  // Accept the contract's ASCII label syntax and an optional official suffix.
   function normalizeInput(raw) {
-    if (!raw) return '';
-    let val = raw.trim().toLowerCase();
-    // Strip trailing or included .genesis if user typed it
-    if (val.endsWith('.genesis')) {
-      val = val.slice(0, -'.genesis'.length);
-    }
-    // Remove invalid characters for clean presentation
-    return val.replace(/[^a-z0-9-]/g, '');
+    const label = raw.endsWith('.gl1') ? raw.slice(0, -4) : raw;
+    return /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(label) ? label : '';
   }
 
   // --- Dynamic Mock Generator for Arbitrary Names ---
@@ -82,7 +76,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Mock Registered
       const hexSuffix = Array.from(cleanName).map(c => c.charCodeAt(0).toString(16)).join('').padEnd(20, 'a').slice(0, 20);
       return {
-        name: `${cleanName}.genesis`,
+        name: `${cleanName}.gl1`,
         status: 'registered',
         statusLabel: 'Registered',
         cosmosAddress: `genesis1${cleanName.slice(0, 4)}qsev7r8xqx76kr3re${cleanName.length}q3fvr`,
@@ -94,7 +88,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       // Mock Available
       return {
-        name: `${cleanName}.genesis`,
+        name: `${cleanName}.gl1`,
         status: 'available',
         statusLabel: 'Available for Registration',
         cosmosAddress: null,
@@ -110,7 +104,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderSearchResult(data, cleanName) {
     if (!searchResultArea) return;
 
-    if (cleanName.length < 3) {
+    if (!cleanName) {
       searchResultArea.innerHTML = `
         <div class="search-result-card">
           <div class="demo-disclaimer-banner" style="background: rgba(239, 68, 68, 0.08); border-color: rgba(239, 68, 68, 0.25); color: #f87171;">
@@ -119,7 +113,7 @@ document.addEventListener('DOMContentLoaded', () => {
               <line x1="12" y1="8" x2="12" y2="12"></line>
               <line x1="12" y1="16" x2="12.01" y2="16"></line>
             </svg>
-            <span>Names must contain at least <strong>3 characters</strong> (lowercase letters, numbers and hyphens).</span>
+            <span>Use <strong>3–63 lowercase ASCII letters, digits or hyphens</strong>, with no leading or trailing hyphen. An optional .gl1 suffix is accepted. Spaces and other characters are invalid.</span>
           </div>
         </div>
       `;
@@ -214,7 +208,7 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="result-card-header">
           <div class="result-name-wrap">
             <span class="result-name">${cleanName}</span>
-            <span class="result-tld">.genesis</span>
+            <span class="result-tld">.gl1</span>
           </div>
           <span class="status-badge ${statusClass}">
             <span style="width: 6px; height: 6px; border-radius: 50%; background: currentColor;"></span>
@@ -285,6 +279,7 @@ document.addEventListener('DOMContentLoaded', () => {
       e.preventDefault();
       const clean = normalizeInput(searchInput.value);
       if (!clean) {
+        renderSearchResult(null, clean);
         searchInput.focus();
         return;
       }
