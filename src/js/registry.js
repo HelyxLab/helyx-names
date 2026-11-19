@@ -1,0 +1,164 @@
+// Read-only local registry access. Serve as an ES module over HTTP.
+const UINT256_MAX = (1n << 256n) - 1n;
+const ZERO_ADDRESS = '0x' + '0'.repeat(40);
+const NONEXISTENT_TOKEN = '0x7e273289';
+
+function uint(value) {
+  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) {
+    throw new TypeError('Use a BigInt or safe integer for uint256 values.');
+  }
+  const number = BigInt(value);
+  if (number < 0n || number > UINT256_MAX) throw new RangeError('Value outside uint256 range.');
+  return number.toString(16).padStart(64, '0');
+}
+
+function encodeString(value) {
+  if (typeof value !== 'string') throw new TypeError('Expected a bare string label.');
+  const bytes = new TextEncoder().encode(value);
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return uint(bytes.length) + hex.padEnd(Math.ceil(bytes.length / 32) * 64, '0');
+}
+
+function quantity(value) {
+  if (typeof value !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(value)) {
+    throw new Error('Invalid RPC quantity.');
+  }
+  return BigInt(value);
+}
+
+export class RegistryRpcError extends Error {
+  constructor(code, data) {
+    super('Registry RPC request failed (code ' + code + ').');
+    this.name = 'RegistryRpcError';
+    this.code = code;
+    this.data = data;
+  }
+}
+
+/**
+ * Required configuration: address of a locally deployed GL1Names.
+ * Methods accept bare labels, matching Solidity. ownerOf returns null only for
+ * ERC721NonexistentToken; resolve preserves the zero address returned on-chain.
+ * Use snapshot() for related reads at the same block, including its timestamp.
+ * A token can still have an owner after expiry. Compare expiries(id) with the
+ * snapshot timestamp (expired when timestamp > expiry). Zero resolution alone
+ * does not establish availability; read available(label) for the grace policy.
+ */
+export async function createRegistry({
+  address,
+  rpcUrl = 'http://127.0.0.1:8545',
+  expectedChainId = 31337n
+} = {}) {
+  if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address) || address.toLowerCase() === ZERO_ADDRESS) {
+    throw new TypeError('Configure a nonzero deployed registry address.');
+  }
+  const endpoint = new URL(rpcUrl);
+  if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+    throw new TypeError('Use an HTTP RPC URL without embedded credentials.');
+  }
+  uint(expectedChainId);
+  const expected = BigInt(expectedChainId);
+  let requestId = 0;
+  const metadataResponse = await fetch(new URL('./abi/GL1Names.json', import.meta.url), {
+    signal: AbortSignal.timeout(10000),
+    credentials: 'omit'
+  });
+  if (!metadataResponse.ok) throw new Error('Registry ABI metadata could not be loaded.');
+  const { methodIdentifiers } = await metadataResponse.json();
+  const signatures = {
+    available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
+    idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)',
+    resolve: 'resolve(string)', expiries: 'expiries(uint256)'
+  };
+  for (const signature of Object.values(signatures)) {
+    if (!/^0x[0-9a-f]{8}$/.test(methodIdentifiers?.[signature])) throw new Error('Invalid registry ABI metadata.');
+  }
+
+  async function rpc(method, params) {
+    const id = ++requestId;
+    let response;
+    try {
+      response = await fetch(endpoint.href, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        signal: AbortSignal.timeout(10000),
+        credentials: 'omit',
+        redirect: 'error'
+      });
+    } catch {
+      throw new Error('Registry RPC unavailable or timed out.');
+    }
+    if (!response.ok) throw new Error('Registry RPC HTTP error ' + response.status + '.');
+    const payload = await response.json();
+    if (payload.jsonrpc !== '2.0' || payload.id !== id) throw new Error('Invalid registry RPC response.');
+    if (payload.error) throw new RegistryRpcError(payload.error.code, payload.error.data);
+    if (!Object.hasOwn(payload, 'result')) throw new Error('Missing registry RPC result.');
+    return payload.result;
+  }
+
+  async function verifyChain() {
+    if (quantity(await rpc('eth_chainId', [])) !== expected) throw new Error('Unexpected registry chain ID.');
+  }
+
+  async function snapshot() {
+    await verifyChain();
+    const block = await rpc('eth_getBlockByNumber', ['latest', false]);
+    if (!block || !/^0x[0-9a-f]{64}$/i.test(block.hash)) throw new Error('Registry block unavailable.');
+    const number = quantity(block.number);
+    const timestamp = quantity(block.timestamp);
+    // EIP-1898 pins code and calls to the same canonical block, including across reorgs.
+    const blockRef = { blockHash: block.hash, requireCanonical: true };
+    const code = await rpc('eth_getCode', [address, blockRef]);
+    if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code) || /^0x(?:00)+$/i.test(code)) {
+      throw new Error('No deployed registry bytecode at the configured address.');
+    }
+    await verifyChain();
+
+    async function read(method, args) {
+      await verifyChain();
+      const selector = methodIdentifiers[signatures[method]];
+      let encoded;
+      if (method === 'ownerOf' || method === 'expiries') encoded = uint(args[0]);
+      else if (method === 'rentPrice') encoded = uint(64) + uint(args[1]) + encodeString(args[0]);
+      else encoded = uint(32) + encodeString(args[0]);
+      let result;
+      try {
+        result = await rpc('eth_call', [{ to: address, data: selector + encoded }, blockRef]);
+      } catch (error) {
+        const revertData = typeof error.data === 'string' ? error.data : error.data?.data;
+        if (method === 'ownerOf' && error instanceof RegistryRpcError
+          && typeof revertData === 'string' && revertData.toLowerCase() === NONEXISTENT_TOKEN + uint(args[0])) {
+          await verifyChain();
+          return null;
+        }
+        throw error;
+      }
+      await verifyChain();
+      if (typeof result !== 'string' || !/^0x[0-9a-f]{64}$/i.test(result)) throw new Error('Invalid registry return data.');
+      const value = BigInt(result);
+      if (method === 'available') {
+        if (value > 1n) throw new Error('Invalid registry boolean.');
+        return value === 1n;
+      }
+      if (method === 'ownerOf' || method === 'resolve') {
+        if (value >= 1n << 160n) throw new Error('Invalid registry address.');
+        return '0x' + result.slice(-40).toLowerCase();
+      }
+      return value;
+    }
+    return Object.freeze({
+      blockNumber: number, timestamp,
+      ...Object.fromEntries(Object.keys(signatures).map(method => [method, (...args) => read(method, args)]))
+    });
+  }
+
+  // Verify configuration eagerly, then repeat verification for every new snapshot.
+  await snapshot();
+  return Object.freeze({
+    snapshot,
+    ...Object.fromEntries(Object.keys(signatures).map(method => [
+      method, async (...args) => (await snapshot())[method](...args)
+    ]))
+  });
+}
