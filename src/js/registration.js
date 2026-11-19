@@ -224,6 +224,15 @@ async function verifyRuntimeCode(record, abi) {
   if (fingerprint !== abi.runtimeCodeSha256) throw new Error('Local contract code does not match the GL1Names build.');
 }
 
+// Shared preflight for local-only wallet writes.
+export async function validateLocalTransactionContext() {
+  const context = await validateRegistrationContext();
+  await verifyRuntimeCode(context, await metadata());
+  return context;
+}
+
+export { rpc as localRegistryRpc };
+
 function word(value) {
   return BigInt(value).toString(16).padStart(64, '0');
 }

@@ -2,6 +2,7 @@ import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration } from './registration.js';
+import { quoteAddressChange, submitAddressChange, recoverAddressChange } from './set-address.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
@@ -19,6 +20,51 @@ document.addEventListener('DOMContentLoaded', () => {
   let countdownTimer = null;
   let countdownAnchor = null;
   let lastProgress = null;
+  let addressBusy = false;
+  let addressTimer = null;
+  let addressVersion = 0;
+  let addressControls = null;
+  let renderedLabel = '';
+  const addressStatus = element('p', 'wallet-status registry-address', '');
+  addressStatus.setAttribute('role', 'status');
+  addressStatus.setAttribute('aria-live', 'polite');
+  const checkAddress = element('button', 'btn registration-secondary', 'Check pending address update');
+  checkAddress.type = 'button';
+  checkAddress.hidden = true;
+  searchResultArea.after(addressStatus, checkAddress);
+  function showAddressProgress(progress) {
+    const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
+      success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.' };
+    addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    checkAddress.hidden = !['pending', 'unknown'].includes(progress.state);
+    clearTimeout(addressTimer);
+    if (['pending', 'unknown'].includes(progress.state)) addressTimer = setTimeout(checkAddressProgress, 3000);
+    if (progress.state === 'success' || progress.state === 'reverted') {
+      searchInput.value = progress.label + '.gl1';
+      search('replace');
+    }
+  }
+  async function checkAddressProgress() {
+    if (addressBusy) {
+      if (getWalletSession().chainId === '0x7a69') {
+        clearTimeout(addressTimer);
+        addressTimer = setTimeout(checkAddressProgress, 500);
+      }
+      return;
+    }
+    const version = ++addressVersion;
+    clearTimeout(addressTimer);
+    try {
+      const progress = await recoverAddressChange();
+      if (version === addressVersion) showAddressProgress(progress);
+    } catch (error) {
+      if (version === addressVersion) {
+        addressStatus.textContent = 'Local Anvil · ' + error.message;
+        checkAddress.hidden = false;
+      }
+    }
+  }
+  checkAddress.addEventListener('click', checkAddressProgress);
   function stopCountdown() {
     clearInterval(countdownTimer);
     countdownTimer = null;
@@ -165,6 +211,11 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) { commitMessage.textContent = 'Local Anvil · ' + error.message; }
   });
   onWalletSessionChange(() => {
+    ++addressVersion;
+    clearTimeout(addressTimer);
+    if (addressControls) addressControls.hidden = true;
+    addressStatus.textContent = '';
+    checkAddress.hidden = true;
     stopStatusPolling();
     stopCountdown();
     countdown.hidden = true;
@@ -179,13 +230,18 @@ document.addEventListener('DOMContentLoaded', () => {
     if (session.account && session.chainId === '0x7a69') {
       // Defer until any previous account's in-flight check finishes.
       statusTimer = setTimeout(refreshCommitment, 100);
+      addressTimer = setTimeout(checkAddressProgress, 100);
+      if (renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
     }
   });
   if (getWalletSession().account) refreshCommitment();
+  if (getWalletSession().chainId === '0x7a69') checkAddressProgress();
   window.addEventListener('pagehide', () => {
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();
+    clearTimeout(addressTimer);
+    ++addressVersion;
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted && getWalletSession().account) refreshCommitment();
@@ -244,6 +300,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderResult(label, state) {
+    renderedLabel = label;
     const expired = state.owner !== null && state.timestamp > state.expiry;
     const inGrace = expired && !state.available;
     const availability = state.available ? 'Available' : inGrace ? 'Expired · Grace Period' : 'Active';
@@ -285,6 +342,91 @@ document.addEventListener('DOMContentLoaded', () => {
       rows.append(row);
     }
     card.insertBefore(rows, card.lastElementChild);
+    const wallet = getWalletSession();
+    if (!expired && state.owner && wallet.chainId === '0x7a69'
+      && wallet.account?.toLowerCase() === state.owner.toLowerCase()) {
+      addressControls = element('div', 'set-address-controls', '');
+      const open = element('button', 'btn registration-secondary', 'Set address');
+      open.type = 'button';
+      const form = element('form', 'set-address-form', '');
+      form.hidden = true;
+      form.append(element('p', 'result-meta-note registry-address', 'Current EVM resolution: ' + state.resolved));
+      const field = element('label', 'address-type-tag', 'New EVM address');
+      const destination = element('input', 'search-input', '');
+      destination.type = 'text';
+      destination.placeholder = '0x…';
+      destination.required = true;
+      destination.autocomplete = 'off';
+      destination.spellcheck = false;
+      field.append(destination);
+      const validation = element('p', 'result-meta-note set-address-error', '');
+      validation.id = 'set-address-error';
+      validation.setAttribute('aria-live', 'polite');
+      destination.setAttribute('aria-describedby', validation.id);
+      let validationStarted = false;
+      function validateDestination() {
+        const value = destination.value;
+        let message = '';
+        if (!value) message = 'Please enter an EVM address.';
+        else if (!/^0x[0-9a-f]{40}$/i.test(value)) message = 'Please enter a valid EVM address.';
+        else if (value.toLowerCase() === zeroAddress) message = 'The zero address is not supported.';
+        else if (value.toLowerCase() === state.resolved.toLowerCase()) message = 'This address is already set.';
+        validation.textContent = message;
+        destination.setCustomValidity(message);
+        if (message) destination.setAttribute('aria-invalid', 'true');
+        else destination.removeAttribute('aria-invalid');
+        return !message;
+      }
+      destination.addEventListener('invalid', event => {
+        event.preventDefault();
+        validationStarted = true;
+        validateDestination();
+        destination.focus();
+      });
+      const proposed = element('p', 'result-meta-note registry-address', '');
+      destination.addEventListener('input', () => {
+        if (validationStarted) validateDestination();
+        proposed.textContent = 'Change ' + label + '.gl1 from ' + state.resolved + ' to ' + destination.value + '.';
+      });
+      const save = element('button', 'btn registration-primary', 'Save');
+      save.type = 'submit';
+      const cancel = element('button', 'btn registration-secondary', 'Cancel');
+      cancel.type = 'button';
+      const buttons = element('div', 'registration-actions', '');
+      buttons.append(save, cancel);
+      form.append(field, validation, proposed, buttons);
+      open.addEventListener('click', () => { open.hidden = true; form.hidden = false; destination.focus(); });
+      cancel.addEventListener('click', () => { form.hidden = true; open.hidden = false; open.focus(); });
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        validationStarted = true;
+        if (!validateDestination()) { destination.focus(); return; }
+        if (addressBusy) return;
+        addressBusy = true;
+        clearTimeout(addressTimer);
+        const version = ++addressVersion;
+        save.disabled = cancel.disabled = true;
+        try {
+          const quote = await quoteAddressChange(label, destination.value);
+          if (version !== addressVersion) return;
+          proposed.textContent = 'Change ' + quote.label + '.gl1 from ' + quote.current + ' to ' + quote.address + '.';
+          if (!window.confirm(proposed.textContent + ' Local Anvil only; gas only.')) return;
+          addressStatus.textContent = 'Local Anvil · Confirm the address update in your wallet.';
+          const progress = await submitAddressChange(quote);
+          if (version === addressVersion) showAddressProgress(progress);
+        } catch (error) {
+          if (version === addressVersion) {
+            addressStatus.textContent = 'Local Anvil · ' + error.message;
+            checkAddress.hidden = false;
+          }
+        } finally {
+          addressBusy = false;
+          save.disabled = cancel.disabled = false;
+        }
+      });
+      addressControls.append(open, form);
+      card.insertBefore(addressControls, card.lastElementChild);
+    } else addressControls = null;
     if (state.available) {
       const button = element('button', 'btn registration-primary', 'Commit name · 1 year · Local Anvil');
       button.type = 'button';

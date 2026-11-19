@@ -429,6 +429,53 @@
       "type": "error",
       "name": "TransferFailed",
       "inputs": []
+    },
+    {
+      "type": "function",
+      "name": "setAddr",
+      "inputs": [
+        {
+          "name": "name",
+          "type": "string",
+          "internalType": "string"
+        },
+        {
+          "name": "addr",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "AddrChanged",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "addr",
+          "type": "address",
+          "indexed": false,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "error",
+      "name": "NameExpired",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "NotAuthorized",
+      "inputs": []
     }
   ],
   "methodIdentifiers": {
@@ -444,13 +491,15 @@
     "ownerOf(uint256)": "0x6352211e",
     "register(string,uint256,bytes32)": "0xa8fc100a",
     "rentPrice(string,uint256)": "0x83e7f6ff",
-    "resolve(string)": "0x461a4478"
+    "resolve(string)": "0x461a4478",
+    "setAddr(string,address)": "0x213b9eb8"
   },
   "eventIdentifiers": {
     "CommitmentCancelled(address,bytes32)": "0x9df57495f69da3f02a0bd14f9c6f6fd4ae4967918c3014c2bf58e8e4649a3b85",
     "NameCommitted(address,bytes32,uint256)": "0x6d30de45ca0e41534bdf71f526d93d63f4534608927354e136c55ac938f2b9e4",
     "NameRegistered(uint256,string,address,uint256)": "0xe9b829b8676c143f46f458c54ab9eedea80dc58eaec9c3df7e0134aabf7f9d28",
-    "Transfer(address,address,uint256)": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    "Transfer(address,address,uint256)": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "AddrChanged(uint256,address)": "0x9fe1101703fa35721735b204894c21b1b1dec520101f24cd39865a6649a210b3"
   },
   "errorIdentifiers": {
     "CommitmentAlreadyExists()": "0x145718a7",
@@ -465,7 +514,9 @@
     "InvalidName()": "0x430f13b3",
     "NameNotAvailable()": "0xa18ea0b6",
     "ReentrancyGuardReentrantCall()": "0x3ee5aeb5",
-    "TransferFailed()": "0x90b8ec18"
+    "TransferFailed()": "0x90b8ec18",
+    "NameExpired()": "0x6c80f2e3",
+    "NotAuthorized()": "0xea8e4eb5"
   },
   "runtimeCodeSha256": "0x1351ae8f706194c62d69ac1cab77634752e8a947260f689ce9ef6ba1147dea58"
 }
