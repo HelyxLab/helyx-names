@@ -5,6 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import {GL1Names} from "../src/GL1Names.sol";
 
 contract GL1NamesTest is Test {
+    event PricesChanged(uint256 price3, uint256 price4, uint256 price5);
+
     GL1Names names;
 
     address owner = address(0xA11CE);
@@ -466,15 +468,102 @@ contract GL1NamesTest is Test {
     }
 
     function test_SetPrices() public {
+        vm.expectEmit(false, false, false, true, address(names));
+        emit PricesChanged(1 ether, 2 ether, 3 ether);
         vm.prank(owner);
         names.setPrices(1 ether, 2 ether, 3 ether);
         assertEq(names.rentPrice("abc", 1), 1 ether);
         assertEq(names.rentPrice("abcd", 1), 2 ether);
         assertEq(names.rentPrice("abcde", 1), 3 ether);
+        assertEq(names.rentPrice("abc", 10), 10 ether);
+        assertEq(names.rentPrice("abcd", 10), 20 ether);
+        assertEq(names.rentPrice("abcde", 10), 30 ether);
 
         vm.prank(alice);
-        vm.expectRevert();
-        names.setPrices(0, 0, 0);
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", alice));
+        names.setPrices(4 ether, 5 ether, 6 ether);
+        assertEq(names.price3(), 1 ether);
+        assertEq(names.price4(), 2 ether);
+        assertEq(names.price5(), 3 ether);
+    }
+
+    function test_ConstructorRejectsZeroPriceInEachTier() public {
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", 0, P4, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", P3, 0, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", P3, P4, 0);
+    }
+
+    function test_SetPricesRejectsZeroPriceInEachTier() public {
+        vm.startPrank(owner);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(0, P4, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(P3, 0, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(P3, P4, 0);
+        vm.stopPrank();
+        assertEq(names.price3(), P3);
+        assertEq(names.price4(), P4);
+        assertEq(names.price5(), P5);
+    }
+
+    function test_ConstructorRejectsOverflowPriceInEachTier() public {
+        uint256 unsafePrice = type(uint256).max / 10 + 1;
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", unsafePrice, P4, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", P3, unsafePrice, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        new GL1Names("gl1", P3, P4, unsafePrice);
+    }
+
+    function test_SetPricesRejectsOverflowPriceInEachTier() public {
+        uint256 unsafePrice = type(uint256).max / 10 + 1;
+        vm.startPrank(owner);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(unsafePrice, P4, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(P3, unsafePrice, P5);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setPrices(P3, P4, unsafePrice);
+        vm.stopPrank();
+        assertEq(names.price3(), P3);
+        assertEq(names.price4(), P4);
+        assertEq(names.price5(), P5);
+    }
+
+    function test_ConstructorAcceptsMaximumSafePricesAndEmitsEvent() public {
+        uint256 maxPrice = type(uint256).max / 10;
+        vm.expectEmit(false, false, false, true);
+        emit PricesChanged(maxPrice, maxPrice, maxPrice);
+        GL1Names registry = new GL1Names("gl1", maxPrice, maxPrice, maxPrice);
+        _assertMaximumSafeQuotes(registry);
+    }
+
+    function test_SetPricesAcceptsMaximumSafePricesAndEmitsEvent() public {
+        uint256 maxPrice = type(uint256).max / 10;
+        vm.expectEmit(false, false, false, true, address(names));
+        emit PricesChanged(maxPrice, maxPrice, maxPrice);
+        vm.prank(owner);
+        names.setPrices(maxPrice, maxPrice, maxPrice);
+        _assertMaximumSafeQuotes(names);
+    }
+
+    function _assertMaximumSafeQuotes(GL1Names registry) internal view {
+        uint256 expectedAnnual = type(uint256).max / 10;
+        uint256 expectedTenYears = type(uint256).max - type(uint256).max % 10;
+        assertEq(registry.price3(), expectedAnnual);
+        assertEq(registry.price4(), expectedAnnual);
+        assertEq(registry.price5(), expectedAnnual);
+        assertEq(registry.rentPrice("abc", 1), expectedAnnual);
+        assertEq(registry.rentPrice("abcd", 1), expectedAnnual);
+        assertEq(registry.rentPrice("abcde", 1), expectedAnnual);
+        assertEq(registry.rentPrice("abc", 10), expectedTenYears);
+        assertEq(registry.rentPrice("abcd", 10), expectedTenYears);
+        assertEq(registry.rentPrice("abcde", 10), expectedTenYears);
     }
 
     function test_RevertTransferWhenExpired() public {

@@ -62,11 +62,13 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     error CommitmentTooNew();
     error CommitmentExpired();
     error RegistrationChanged();
+    error InvalidPrice();
 
     constructor(string memory tld_, uint256 p3, uint256 p4, uint256 p5)
         ERC721("GenesisL1 Names", "GL1N")
         Ownable(msg.sender)
     {
+        _validatePrices(p3, p4, p5);
         tld = tld_;
         price3 = p3;
         price4 = p4;
@@ -209,6 +211,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     // ---------------------------------------------------------------- admin
     function setPrices(uint256 p3, uint256 p4, uint256 p5) external onlyOwner {
+        _validatePrices(p3, p4, p5);
         price3 = p3;
         price4 = p4;
         price5 = p5;
@@ -240,6 +243,13 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     function _isAvailable(uint256 id) internal view returns (bool) {
         return _ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD;
+    }
+
+    function _validatePrices(uint256 p3, uint256 p4, uint256 p5) internal pure {
+        uint256 maxPrice = type(uint256).max / MAX_YEARS;
+        if (p3 == 0 || p4 == 0 || p5 == 0 || p3 > maxPrice || p4 > maxPrice || p5 > maxPrice) {
+            revert InvalidPrice();
+        }
     }
 
     function _price(uint256 length, uint256 numYears) internal view returns (uint256) {
