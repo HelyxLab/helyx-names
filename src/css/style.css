@@ -621,6 +621,21 @@ body {
   gap: 12px;
 }
 
+.registration-countdown {
+  margin: 12px 0;
+  font-family: var(--font-mono);
+  font-size: clamp(2rem, 6vw, 3rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--accent-cyan);
+}
+
+.registration-countdown[hidden] { display: none; }
+
+.registration-countdown ~ .result-meta-note {
+  margin-bottom: 12px;
+}
+
 .registration-primary,
 .registration-secondary,
 .registration-destructive {

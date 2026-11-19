@@ -350,7 +350,8 @@ export async function checkPendingCommitment() {
   const now = BigInt(latest.timestamp);
   return Object.freeze({ state: now > expires ? 'expired' : now < expires - 86400n + 60n ? 'waiting' : 'committed',
     label: record.label, numYears: record.numYears, hash, expires: expires.toString(),
-    revealAfter: (expires - 86400n + 60n).toString() });
+    revealAfter: (expires - 86400n + 60n).toString(), blockTimestamp: now.toString(),
+    blockNumber: latest.number });
 }
 
 function registrationInput(record, abi) {

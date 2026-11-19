@@ -16,12 +16,24 @@ document.addEventListener('DOMContentLoaded', () => {
   let commitStatusVersion = 0;
   let statusTimer = null;
   let checkingStatus = false;
+  let countdownTimer = null;
+  let countdownAnchor = null;
+  let lastProgress = null;
+  function stopCountdown() {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
   function stopStatusPolling() {
     clearTimeout(statusTimer);
     statusTimer = null;
   }
   const commitPanel = element('div', 'search-result-card', '');
   const commitMessage = element('p', 'wallet-status', 'Local Anvil commitments require a connected disposable wallet on chain 31337.');
+  const countdown = element('div', 'registration-countdown', '');
+  countdown.hidden = true;
+  countdown.setAttribute('aria-label', 'Estimated wait until blockchain maturity');
+  const countdownNote = element('p', 'result-meta-note', '');
+  const commitDetails = element('p', 'result-meta-note registry-address', '');
   const checkCommit = element('button', 'btn registration-secondary', 'Check pending commitment');
   const discardCommit = element('button', 'btn registration-destructive', 'Discard unsubmitted attempt');
   const complete = element('button', 'btn registration-primary', 'Complete registration');
@@ -31,11 +43,12 @@ document.addEventListener('DOMContentLoaded', () => {
   discardCommit.hidden = true;
   const actions = element('div', 'registration-actions', '');
   actions.append(checkCommit, discardCommit, complete);
-  commitPanel.append(commitMessage, actions);
+  commitPanel.append(commitMessage, countdown, countdownNote, commitDetails, actions);
   searchResultArea.after(commitPanel);
 
   function showCommitment(progress) {
     stopStatusPolling();
+    lastProgress = progress;
     const description = {
       none: 'No pending commitment for this local account.',
       prepared: 'Preparation saved; no wallet submission was started.',
@@ -44,7 +57,7 @@ document.addEventListener('DOMContentLoaded', () => {
       pending: 'Commit transaction pending. Check again after it is mined.',
       reverted: 'Commit transaction reverted. This saved attempt requires review.',
       waiting: 'Commitment confirmed. The minimum wait is 60 seconds from its block timestamp.',
-      committed: 'Ready to complete registration.',
+      committed: 'Ready to register',
       expired: 'Commitment expired after its 24-hour window.',
       revealPending: 'Registration transaction pending. Check again after mining.',
       revealUnknown: 'Registration outcome unknown. Check the wallet; another submission is blocked.',
@@ -52,13 +65,33 @@ document.addEventListener('DOMContentLoaded', () => {
       registered: 'Registration confirmed. Ownership, resolution and expiry refreshed.'
     };
     commitMessage.textContent = 'Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + progress.numYears + ' year(s) · ' : '')
-      + description[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '')
-      + (progress.expires ? ' Deadline: ' + formatDate(BigInt(progress.expires)) : '');
+      + description[progress.state];
+    commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
+      + (progress.expires ? ' · Deadline: ' + formatDate(BigInt(progress.expires)) : '')
+      + (progress.blockTimestamp ? ' · Checked block time: ' + formatDate(BigInt(progress.blockTimestamp)) : '');
+    stopCountdown();
+    countdown.hidden = progress.state !== 'waiting';
+    countdownNote.textContent = '';
+    if (progress.state === 'waiting' && progress.blockTimestamp && progress.revealAfter) {
+      const key = progress.blockTimestamp + ':' + progress.revealAfter;
+      if (countdownAnchor?.key !== key) countdownAnchor = { key, started: performance.now(),
+        seconds: Number(BigInt(progress.revealAfter) - BigInt(progress.blockTimestamp)) };
+      const tick = () => {
+        const seconds = Math.max(0, Math.ceil(countdownAnchor.seconds - (performance.now() - countdownAnchor.started) / 1000));
+        const display = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+        if (countdown.textContent !== display) countdown.textContent = display;
+        countdownNote.textContent = seconds ? 'Estimated wait. Eligibility is verified on-chain.'
+          : 'Waiting for a new blockchain timestamp. Anvil must mine a block to verify readiness.';
+        if (!seconds) stopCountdown();
+      };
+      tick();
+      if (countdown.textContent !== '00:00') countdownTimer = setInterval(tick, 1000);
+    } else countdownAnchor = null;
     commitMessage.style.overflowWrap = 'anywhere';
     discardCommit.hidden = !['prepared', 'rejected'].includes(progress.state);
     complete.hidden = progress.state !== 'committed';
-    if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting'].includes(progress.state)) {
-      statusTimer = setTimeout(refreshCommitment, 3000);
+    if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'committed'].includes(progress.state)) {
+      statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
     }
     if (progress.state === 'registered') {
       searchInput.value = progress.label + '.gl1';
@@ -78,14 +111,17 @@ document.addEventListener('DOMContentLoaded', () => {
     stopStatusPolling();
     checkingStatus = true;
     const version = ++commitStatusVersion;
-    discardCommit.hidden = true;
-    complete.hidden = true;
-    commitMessage.textContent = 'Local Anvil · Checking the latest blockchain state…';
+    if (!lastProgress) commitMessage.textContent = 'Local Anvil · Checking the latest blockchain state…';
     try {
       const progress = await checkPendingCommitment();
       if (version === commitStatusVersion) showCommitment(progress);
     } catch (error) {
-      if (version === commitStatusVersion) commitMessage.textContent = 'Local Anvil · ' + error.message;
+      if (version === commitStatusVersion) {
+        stopCountdown();
+        complete.hidden = true;
+        countdownNote.textContent = 'Status check failed. Check pending commitment to retry.';
+        commitMessage.textContent = 'Local Anvil · ' + error.message;
+      }
     } finally {
       checkingStatus = false;
     }
@@ -95,6 +131,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (commitBusy) return;
     commitBusy = true;
     stopStatusPolling();
+    stopCountdown();
     const version = ++commitStatusVersion;
     complete.disabled = checkCommit.disabled = discardCommit.disabled = true;
     try {
@@ -124,6 +161,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   onWalletSessionChange(() => {
     stopStatusPolling();
+    stopCountdown();
+    countdown.hidden = true;
+    countdownNote.textContent = commitDetails.textContent = '';
+    countdownAnchor = lastProgress = null;
     ++commitStatusVersion;
     discardCommit.hidden = true;
     complete.hidden = true;
@@ -135,6 +176,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
   if (getWalletSession().account) refreshCommitment();
+  window.addEventListener('pagehide', () => {
+    ++commitStatusVersion;
+    stopStatusPolling();
+    stopCountdown();
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && getWalletSession().account) refreshCommitment();
+  });
 
   function normalizeInput(raw) {
     const label = raw.endsWith('.gl1') ? raw.slice(0, -4) : raw;
@@ -237,6 +286,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (commitBusy) return;
         commitBusy = true;
         stopStatusPolling();
+        stopCountdown();
         const version = ++commitStatusVersion;
         button.disabled = checkCommit.disabled = discardCommit.disabled = true;
         commitMessage.textContent = 'Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.';
