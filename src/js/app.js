@@ -3,6 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange } from './set-address.js';
+import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
@@ -25,6 +26,55 @@ document.addEventListener('DOMContentLoaded', () => {
   let addressVersion = 0;
   let addressControls = null;
   let renderedLabel = '';
+  let renewalTimer;
+  let renewalVersion = 0;
+  let renewalBusy = false;
+  let renewalPending = false;
+  let renewalControls;
+  const renewalStatus = element('p', 'wallet-status registry-address', '');
+  renewalStatus.hidden = true;
+  renewalStatus.setAttribute('role', 'status');
+  const checkRenewal = element('button', 'btn registration-secondary', 'Check pending renewal');
+  checkRenewal.type = 'button';
+  checkRenewal.hidden = true;
+  searchResultArea.after(renewalStatus, checkRenewal);
+
+  function showRenewal(progress) {
+    clearTimeout(renewalTimer);
+    renewalPending = ['pending', 'unknown'].includes(progress.state);
+    checkRenewal.hidden = !renewalPending;
+    const messages = {
+      none: '', pending: 'Renewal pending confirmation.', unknown: 'Renewal outcome unknown. Check your wallet before retrying.',
+      reverted: 'Renewal reverted. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
+    };
+    renewalStatus.textContent = messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    renewalStatus.hidden = progress.state === 'none';
+    if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
+    if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
+      searchInput.value = progress.label + '.gl1';
+      search('replace');
+    }
+  }
+
+  async function checkRenewalProgress() {
+    if (renewalBusy) {
+      clearTimeout(renewalTimer);
+      renewalTimer = setTimeout(checkRenewalProgress, 500);
+      return;
+    }
+    clearTimeout(renewalTimer);
+    const version = ++renewalVersion;
+    try {
+      const progress = await recoverRenewal();
+      if (version === renewalVersion) showRenewal(progress);
+    } catch (error) {
+      if (version !== renewalVersion) return;
+      renewalStatus.textContent = error.message;
+      renewalStatus.hidden = false;
+      checkRenewal.hidden = false;
+    }
+  }
+  checkRenewal.addEventListener('click', checkRenewalProgress);
   const addressStatus = element('p', 'wallet-status registry-address', '');
   addressStatus.setAttribute('role', 'status');
   addressStatus.setAttribute('aria-live', 'polite');
@@ -211,6 +261,13 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) { commitMessage.textContent = 'Local Anvil · ' + error.message; }
   });
   onWalletSessionChange(() => {
+    ++renewalVersion;
+    clearTimeout(renewalTimer);
+    renewalPending = false;
+    renewalStatus.textContent = '';
+    renewalStatus.hidden = true;
+    checkRenewal.hidden = true;
+    if (renewalControls) renewalControls.hidden = true;
     ++addressVersion;
     clearTimeout(addressTimer);
     if (addressControls) addressControls.hidden = true;
@@ -231,20 +288,25 @@ document.addEventListener('DOMContentLoaded', () => {
       // Defer until any previous account's in-flight check finishes.
       statusTimer = setTimeout(refreshCommitment, 100);
       addressTimer = setTimeout(checkAddressProgress, 100);
+      renewalTimer = setTimeout(checkRenewalProgress, 100);
       if (renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
     }
   });
   if (getWalletSession().account) refreshCommitment();
   if (getWalletSession().chainId === '0x7a69') checkAddressProgress();
+  if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
   window.addEventListener('pagehide', () => {
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();
     clearTimeout(addressTimer);
     ++addressVersion;
+    ++renewalVersion;
+    clearTimeout(renewalTimer);
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted && getWalletSession().account) refreshCommitment();
+    if (event.persisted && getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
   });
 
   function normalizeInput(raw) {
@@ -427,6 +489,11 @@ document.addEventListener('DOMContentLoaded', () => {
       addressControls.append(open, form);
       card.insertBefore(addressControls, card.lastElementChild);
     } else addressControls = null;
+    renewalControls = null;
+    if (state.owner && !state.available) {
+      renewalControls = renderRenewalForm(label);
+      card.insertBefore(renewalControls, card.lastElementChild);
+    }
     if (state.available) {
       const button = element('button', 'btn registration-primary', 'Commit name · 1 year · Local Anvil');
       button.type = 'button';
@@ -450,6 +517,99 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       card.insertBefore(button, card.lastElementChild);
     }
+  }
+
+  function renderRenewalForm(label) {
+    const controls = element('div', 'set-address-controls', '');
+    const open = element('button', 'btn registration-secondary', 'Renew name');
+    open.type = 'button';
+    const form = element('form', 'set-address-form', '');
+    form.hidden = true;
+    const field = element('label', 'address-type-tag', 'Duration in years');
+    const duration = element('select', 'search-input', '');
+    for (let years = 1; years <= 10; years++) {
+      const option = element('option', '', String(years));
+      option.value = String(years);
+      duration.append(option);
+    }
+    field.append(duration);
+    const details = element('p', 'result-meta-note registry-address', '');
+    details.setAttribute('role', 'status');
+    const save = element('button', 'btn registration-primary', 'Confirm renewal');
+    save.type = 'submit';
+    save.disabled = true;
+    const cancel = element('button', 'btn registration-secondary', 'Cancel');
+    cancel.type = 'button';
+    const actions = element('div', 'registration-actions', '');
+    actions.append(save, cancel);
+    form.append(field, details, actions);
+    controls.append(open, form);
+    let quote;
+    let request = 0;
+    async function refreshQuote() {
+      const id = ++request;
+      const session = getWalletSession();
+      quote = null;
+      save.disabled = true;
+      details.textContent = 'Checking renewal details…';
+      try {
+        const next = await quoteRenewal({ label, numYears: Number(duration.value) });
+        if (id !== request || session !== getWalletSession()) return;
+        quote = next;
+        for (const option of duration.options) option.disabled = Number(option.value) > quote.maxYears;
+        details.textContent = 'Owner ' + quote.owner + ' · Current expiry ' + formatDate(BigInt(quote.expiry))
+          + ' · Price ' + formatL1(BigInt(quote.price)) + ' plus gas · New expiry ' + formatDate(BigInt(quote.projected))
+          + (quote.inGrace ? ' · Renewal extends the original expiration date, including time spent in the grace period.' : '');
+        save.disabled = false;
+      } catch (error) {
+        if (id === request && session === getWalletSession()) details.textContent = error.message;
+      }
+    }
+    duration.addEventListener('change', refreshQuote);
+    open.addEventListener('click', () => {
+      form.hidden = false;
+      open.hidden = true;
+      duration.focus();
+      refreshQuote();
+    });
+    cancel.addEventListener('click', () => {
+      ++request;
+      form.hidden = true;
+      open.hidden = false;
+      open.focus();
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!quote || renewalBusy) return;
+      if (renewalPending) {
+        details.textContent = 'A renewal is pending. Check its status before submitting again.';
+        return;
+      }
+      renewalBusy = true;
+      const version = ++renewalVersion;
+      clearTimeout(renewalTimer);
+      duration.disabled = save.disabled = cancel.disabled = true;
+      renewalStatus.textContent = 'Checking the renewal quote before opening your wallet.';
+      renewalStatus.hidden = false;
+      try {
+        const progress = await submitRenewal(quote);
+        if (version === renewalVersion) showRenewal(progress);
+      } catch (error) {
+        if (version === renewalVersion) {
+          renewalStatus.textContent = error.message;
+          checkRenewal.hidden = false;
+          if (/submission is unresolved|no valid hash/.test(error.message)) {
+            renewalPending = true;
+            renewalTimer = setTimeout(checkRenewalProgress, 3000);
+          }
+        }
+      } finally {
+        renewalBusy = false;
+        duration.disabled = cancel.disabled = false;
+        if (version === renewalVersion && !renewalPending) refreshQuote();
+      }
+    });
+    return controls;
   }
 
   function validateLocalConfig() {

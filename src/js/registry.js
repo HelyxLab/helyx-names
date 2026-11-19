@@ -68,7 +68,8 @@ export async function createRegistry({
   const signatures = {
     available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
     idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)',
-    resolve: 'resolve(string)', expiries: 'expiries(uint256)'
+    resolve: 'resolve(string)', expiries: 'expiries(uint256)',
+    registrationVersions: 'registrationVersions(uint256)'
   };
   for (const signature of Object.values(signatures)) {
     if (!/^0x[0-9a-f]{8}$/.test(methodIdentifiers?.[signature])) throw new Error('Invalid registry ABI metadata.');
@@ -119,7 +120,7 @@ export async function createRegistry({
       await verifyChain();
       const selector = methodIdentifiers[signatures[method]];
       let encoded;
-      if (method === 'ownerOf' || method === 'expiries') encoded = uint(args[0]);
+      if (method === 'ownerOf' || method === 'expiries' || method === 'registrationVersions') encoded = uint(args[0]);
       else if (method === 'rentPrice') encoded = uint(64) + uint(args[1]) + encodeString(args[0]);
       else encoded = uint(32) + encodeString(args[0]);
       let result;
