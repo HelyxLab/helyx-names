@@ -32,6 +32,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const countdown = element('div', 'registration-countdown', '');
   countdown.hidden = true;
   countdown.setAttribute('aria-label', 'Estimated wait until blockchain maturity');
+  const countdownExplanation = element('p', 'result-meta-note',
+    'Why 60 seconds? This security step helps protect your chosen name from being copied by others before registration.');
+  countdownExplanation.hidden = true;
   const countdownNote = element('p', 'result-meta-note', '');
   const commitDetails = element('p', 'result-meta-note registry-address', '');
   const checkCommit = element('button', 'btn registration-secondary', 'Check pending commitment');
@@ -43,7 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
   discardCommit.hidden = true;
   const actions = element('div', 'registration-actions', '');
   actions.append(checkCommit, discardCommit, complete);
-  commitPanel.append(commitMessage, countdown, countdownNote, commitDetails, actions);
+  commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions);
   searchResultArea.after(commitPanel);
 
   function showCommitment(progress) {
@@ -71,6 +74,7 @@ document.addEventListener('DOMContentLoaded', () => {
       + (progress.blockTimestamp ? ' · Checked block time: ' + formatDate(BigInt(progress.blockTimestamp)) : '');
     stopCountdown();
     countdown.hidden = progress.state !== 'waiting';
+    countdownExplanation.hidden = progress.state !== 'waiting';
     countdownNote.textContent = '';
     if (progress.state === 'waiting' && progress.blockTimestamp && progress.revealAfter) {
       const key = progress.blockTimestamp + ':' + progress.revealAfter;
@@ -118,6 +122,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version === commitStatusVersion) {
         stopCountdown();
+        countdownExplanation.hidden = true;
         complete.hidden = true;
         countdownNote.textContent = 'Status check failed. Check pending commitment to retry.';
         commitMessage.textContent = 'Local Anvil · ' + error.message;
@@ -163,6 +168,7 @@ document.addEventListener('DOMContentLoaded', () => {
     stopStatusPolling();
     stopCountdown();
     countdown.hidden = true;
+    countdownExplanation.hidden = true;
     countdownNote.textContent = commitDetails.textContent = '';
     countdownAnchor = lastProgress = null;
     ++commitStatusVersion;
