@@ -19,7 +19,8 @@ class Element {
   replaceChildren() { this.children = []; }
 }
 
-async function openWallet({ mode = 'local', switchChain, addChain, rpcChains = [wanted] } = {}) {
+async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rpcChains = [wanted],
+  remembered = false, initialAccounts = [account], accountRead, isUnlocked } = {}) {
   const nodes = new Map();
   const window = new Element();
   const calls = [];
@@ -27,26 +28,35 @@ async function openWallet({ mode = 'local', switchChain, addChain, rpcChains = [
   window.dispatchEvent = () => {};
   window.ethereum = { request() { assert.fail('Selected EIP-6963 wallet must handle the request'); } };
   let chain = '0x1';
+  let accounts = initialAccounts;
   const setChain = value => { chain = value; };
-  const provider = { async request(request) {
-    calls.push(request);
-    steps.push(request.method);
-    switch (request.method) {
-      case 'eth_requestAccounts':
-      case 'eth_accounts': return [account];
-      case 'eth_chainId': return chain;
-      case 'wallet_switchEthereumChain':
-        if (switchChain) return switchChain(setChain, request);
-        setChain(request.params[0].chainId);
-        return null;
-      case 'wallet_addEthereumChain':
-        if (addChain) return addChain(setChain, request);
-        setChain(request.params[0].chainId);
-        return null;
-      default: assert.fail('Unexpected provider request');
+  const listeners = new Map();
+  const provider = {
+    on: (event, handler) => listeners.set(event, handler),
+    removeListener: event => listeners.delete(event),
+    async request(request) {
+      calls.push(request);
+      steps.push(request.method);
+      switch (request.method) {
+        case 'eth_requestAccounts':
+        case 'eth_accounts': return accountRead ? accountRead(accounts) : accounts;
+        case 'eth_chainId': return chainRead ? chainRead(chain, listeners) : chain;
+        case 'wallet_switchEthereumChain':
+          if (switchChain) return switchChain(setChain, request);
+          setChain(request.params[0].chainId);
+          return null;
+        case 'wallet_addEthereumChain':
+          if (addChain) return addChain(setChain, request);
+          setChain(request.params[0].chainId);
+          return null;
+        default: assert.fail('Unexpected provider request');
+      }
     }
-  } };
-  runInNewContext(source, {
+  };
+  if (isUnlocked) provider._metamask = { isUnlocked };
+  const selection = { rdns: 'io.rabby', name: 'Rabby' };
+  const storage = new Map(remembered ? [['helyx.wallet.selection', JSON.stringify(selection)]] : []);
+  const api = runInNewContext(source + '\n({ getWalletSession, requireWalletReconnect });', {
     document: {
       getElementById(id) {
         if (!nodes.has(id)) nodes.set(id, new Element());
@@ -56,8 +66,11 @@ async function openWallet({ mode = 'local', switchChain, addChain, rpcChains = [
       createElement: () => new Element()
     },
     window, localRegistry, walletNetworkMode: mode, EventTarget, Event, URL, AbortSignal,
-    localStorage: { getItem: () => null, setItem() {} },
-    setTimeout: () => 0,
+    localStorage: {
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)
+    },
+    setTimeout: () => 0, clearTimeout() {},
     async fetch(url, options) {
       assert.equal(url.href, 'http://127.0.0.1:8545/');
       assert.equal(options.redirect, 'error');
@@ -70,11 +83,19 @@ async function openWallet({ mode = 'local', switchChain, addChain, rpcChains = [
   });
   const button = nodes.get('wallet-switch');
   assert.equal(button.hidden, true);
-  window.handlers['eip6963:announceProvider']({ detail: { provider, info: { uuid: 'rabby', name: 'Rabby', rdns: 'io.rabby' } } });
-  await nodes.get('wallet-options').children[0].handlers.click();
-  assert.equal(button.hidden, false);
-  calls.length = steps.length = 0;
-  return { button, calls, steps, status: nodes.get('wallet-status'), network: nodes.get('wallet-network') };
+  window.handlers['eip6963:announceProvider']({ detail: { provider, info: { uuid: 'rabby', ...selection } } });
+  const connect = () => nodes.get('wallet-options').children[0].handlers.click();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  if (remembered) await flush();
+  else {
+    await connect();
+    assert.equal(button.hidden, false);
+    calls.length = steps.length = 0;
+  }
+  return { button, calls, steps, status: nodes.get('wallet-status'), network: nodes.get('wallet-network'),
+    label: nodes.get('wallet-label'), connect, flush, storage, ...api,
+    changeAccounts(value, announced = value) { accounts = value; listeners.get('accountsChanged')(announced); },
+    changeChain(value) { chain = value; listeners.get('chainChanged')(value); } };
 }
 
 test('switches the selected wallet after checking the local RPC', async () => {
@@ -85,6 +106,24 @@ test('switches the selected wallet after checking the local RPC', async () => {
   assert.equal(view.button.hidden, true);
   assert.equal(view.network.textContent, 'Local Anvil (development)');
   assert.match(view.status.textContent, /Connected to Local Anvil/);
+});
+
+test('repeated wallet events report interrupted verification after the refresh retry', async () => {
+  let readsAfterSwitch = 0;
+  const view = await openWallet({
+    chainRead(chain, listeners) {
+      if (chain === wanted) {
+        readsAfterSwitch++;
+        listeners.get('chainChanged')(wanted);
+      }
+      return chain;
+    }
+  });
+  await view.button.handlers.click();
+  assert.equal(readsAfterSwitch, 2);
+  assert.match(view.status.textContent, /Wallet verification interrupted/);
+  assert.equal(view.steps.filter(method => method === 'wallet_switchEthereumChain').length, 1);
+  assert.equal(view.steps.includes('eth_requestAccounts'), false);
 });
 
 test('adds an unknown chain and switches again if the wallet stays on its previous chain', async () => {
@@ -161,4 +200,70 @@ test('production retains the Genesis L1 switch and explicit add actions', async 
   assert.equal(view.button.textContent, 'Add Genesis L1');
   await view.button.handlers.click();
   assert.deepEqual(view.steps, ['wallet_switchEthereumChain', 'wallet_addEthereumChain', 'eth_accounts', 'eth_chainId']);
+});
+
+test('remembered selection silently verifies authorization and handles locked or unavailable accounts', async () => {
+  const connected = await openWallet({ remembered: true });
+  assert.equal(connected.getWalletSession().account, account);
+  assert.deepEqual(connected.steps, ['eth_accounts', 'eth_chainId']);
+
+  const locked = await openWallet({ remembered: true, isUnlocked: async () => false });
+  assert.equal(locked.getWalletSession().account, '');
+  assert.equal(locked.label.textContent, 'Reconnect Wallet');
+  assert.match(locked.status.textContent, /Wallet is locked/);
+  assert.ok(locked.storage.has('helyx.wallet.selection'));
+  assert.deepEqual(locked.steps, ['eth_accounts', 'eth_chainId']);
+
+  const unauthorized = await openWallet({ remembered: true, initialAccounts: [] });
+  assert.equal(unauthorized.getWalletSession().account, '');
+  assert.match(unauthorized.status.textContent, /authorization is unavailable/);
+  assert.doesNotMatch(unauthorized.status.textContent, /locked/);
+  assert.equal(unauthorized.steps.includes('eth_requestAccounts'), false);
+  unauthorized.changeAccounts([account]);
+  await unauthorized.flush();
+  await unauthorized.connect();
+  assert.equal(unauthorized.steps.filter(method => method === 'eth_requestAccounts').length, 1);
+});
+
+test('account and chain events revalidate authorized accounts before publishing a session', async () => {
+  const view = await openWallet({ remembered: true });
+  const next = '0x' + 'b'.repeat(40);
+  view.changeAccounts([next], [account]);
+  assert.equal(view.getWalletSession().account, '');
+  await view.flush();
+  assert.equal(view.getWalletSession().account, next);
+  assert.match(view.label.textContent, /^0xbbbb/);
+  view.changeChain(wanted);
+  assert.equal(view.getWalletSession().account, '');
+  await view.flush();
+  assert.equal(view.getWalletSession().account, next);
+  assert.equal(view.getWalletSession().chainId, wanted);
+  assert.deepEqual(view.steps, ['eth_accounts', 'eth_chainId', 'eth_accounts', 'eth_chainId', 'eth_accounts', 'eth_chainId']);
+});
+
+test('an authorization error requires explicit reconnect and ignores stale sessions', async () => {
+  const view = await openWallet({ remembered: true });
+  const previous = view.getWalletSession();
+  view.changeChain(wanted);
+  await view.flush();
+  view.requireWalletReconnect(previous);
+  assert.equal(view.getWalletSession().account, account);
+  view.requireWalletReconnect(view.getWalletSession());
+  assert.equal(view.getWalletSession().account, '');
+  assert.equal(view.label.textContent, 'Reconnect Wallet');
+  assert.match(view.status.textContent, /authorization is unavailable/);
+  view.changeAccounts([account]);
+  await view.flush();
+  assert.equal(view.getWalletSession().account, '');
+  const next = '0x' + 'b'.repeat(40);
+  view.changeAccounts([next]);
+  await view.flush();
+  assert.equal(view.getWalletSession().account, next);
+  view.changeAccounts([account]);
+  await view.flush();
+  assert.equal(view.getWalletSession().account, '');
+  assert.equal(view.steps.includes('eth_requestAccounts'), false);
+  await view.connect();
+  assert.equal(view.getWalletSession().account, account);
+  assert.equal(view.steps.filter(method => method === 'eth_requestAccounts').length, 1);
 });

@@ -97,8 +97,11 @@ async function validateContext(abi, expectedContext) {
         }),
         session.provider.request({ method, params })
       ]);
-    } catch {
+    } catch (error) {
       if (timedOut) throw new Error('Wallet verification timed out (' + method + '). Check the wallet RPC and retry.');
+      if (walletErrorCodes(error).includes(4100)) {
+        throw Object.assign(new Error('Wallet authorization is unavailable. Reconnect Wallet.'), { code: 4100 });
+      }
       throw new Error('Wallet could not verify Local Anvil (' + method + '). Check the wallet RPC and retry.');
     } finally {
       clearTimeout(timer);
@@ -197,6 +200,35 @@ function validHistory(history) {
     && BigInt(history.last.blockNumber) <= BigInt(history.anchorBlockNumber);
 }
 
+function validCommitFailure(failure) {
+  return failure === 'missingHash' || failure === 'invalidHash'
+    || (Array.isArray(failure) && failure.length <= 3 && failure.every(Number.isSafeInteger));
+}
+
+function walletErrorCodes(error) {
+  return [error?.code, error?.data?.originalError?.code, error?.data?.code]
+    .map(code => typeof code === 'string' && /^-?\d+$/.test(code) ? Number(code) : code);
+}
+
+function commitFailureDetail(failure, rejected) {
+  if (failure === 'missingHash') return 'The wallet returned no transaction hash.';
+  if (failure === 'invalidHash') return 'The wallet returned an invalid transaction hash.';
+  if (!failure) return '';
+  const messages = {
+    '-32002': 'The wallet already has a request pending. Open it to check the request.',
+    '-32602': 'The wallet reported invalid transaction parameters.',
+    4100: 'The wallet reported that this request was unauthorized.',
+    4200: 'The wallet does not support this request.',
+    '-32601': 'The wallet does not support this request.'
+  };
+  const codes = failure.length ? 'Wallet error code' + (failure.length > 1 ? 's: ' : ': ') + failure.join(', ') + '. ' : '';
+  if (rejected) return codes.trim();
+  const message = failure.map(code => messages[code]).find(Boolean)
+    ?? (failure.some(code => code === -32603 || (code >= -32099 && code <= -32000))
+      ? 'The wallet reported an internal RPC error.' : 'The wallet returned an unrecognized error.');
+  return codes + message;
+}
+
 function validateRecord(record, context) {
   const legacy = record && Object.keys(record).length === FIELDS.length;
   if (legacy) record = { ...record, commitment: null, commitState: 'prepared', commitNonce: null };
@@ -204,6 +236,7 @@ function validateRecord(record, context) {
   if (!record || typeof record !== 'object' || Array.isArray(record)
     || Object.keys(record).length !== FIELDS.length + COMMIT_FIELDS.length
       + Number(Object.hasOwn(record, 'commitNonceVerified')) + Number(Object.hasOwn(record, 'commitHistory'))
+      + Number(Object.hasOwn(record, 'commitFailure'))
     || ![...FIELDS, ...COMMIT_FIELDS].every(key => Object.hasOwn(record, key))
     || record.schema !== 1 || record.account !== context.account || record.chainId !== CHAIN_ID
     || record.contract !== context.contract || typeof record.secret !== 'string' || !HASH.test(record.secret)
@@ -213,6 +246,8 @@ function validateRecord(record, context) {
     || (record.revealTxHash !== null && (typeof record.revealTxHash !== 'string' || !HASH.test(record.revealTxHash)))
     || (Object.hasOwn(record, 'commitNonceVerified') && (record.commitNonceVerified !== true || record.commitTxHash === null))
     || (Object.hasOwn(record, 'commitHistory') && (!validHistory(record.commitHistory) || record.commitHistory.commitTxHash !== record.commitTxHash))
+    || (Object.hasOwn(record, 'commitFailure') && (!validCommitFailure(record.commitFailure)
+      || !['uncertain', 'rejected'].includes(record.commitState)))
     || (record.revealTxHash !== null && record.reveal === null)
     || (record.reveal !== null && (
       (Object.hasOwn(record.reveal, 'nonceVerified') && (record.reveal.nonceVerified !== true || record.revealTxHash === null))
@@ -374,7 +409,10 @@ function assertSession(session) {
   if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account and check pending status.');
 }
 
-export async function submitCommitment(parameters) {
+export async function submitCommitment(parameters, onStage) {
+  function reportStage(stage) {
+    try { onStage?.(stage); } catch { /* UI feedback does not control submission. */ }
+  }
   return withRegistrationLock(async (context, session) => {
     const abi = await metadata();
     await verifyRuntimeCode(context, abi);
@@ -389,6 +427,7 @@ export async function submitCommitment(parameters) {
     assertSession(session);
     assertPendingRecordUnchanged(storedRecord, record);
     save(requesting);
+    reportStage('wallet');
     let hash;
     try {
       // The commitment request is chain-bound and carries no payment.
@@ -398,21 +437,26 @@ export async function submitCommitment(parameters) {
           nonce, value: '0x0', data: abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2) }]
       });
     } catch (error) {
-      const rejected = [error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001);
+      const codes = walletErrorCodes(error);
+      const rejected = codes.slice(0, 2).includes(4001);
+      const commitFailure = [...new Set(codes.filter(Number.isSafeInteger))];
       assertPendingRecordUnchanged(storedRecord, requesting);
-      save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain' });
+      save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain', commitFailure });
       assertSession(session);
-      return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears };
+      return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears,
+        detail: commitFailureDetail(commitFailure, rejected), authorizationRequired: !rejected && commitFailure.includes(4100) };
     }
     assertPendingRecordUnchanged(storedRecord, requesting);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
-      save({ ...requesting, commitState: 'uncertain' });
+      const commitFailure = hash == null || hash === '' ? 'missingHash' : 'invalidHash';
+      save({ ...requesting, commitState: 'uncertain', commitFailure });
       assertSession(session);
-      return { state: 'unknown', label: record.label, numYears: record.numYears };
+      return { state: 'unknown', label: record.label, numYears: record.numYears, detail: commitFailureDetail(commitFailure) };
     }
     const submitted = { ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' };
     save(submitted);
     assertSession(session);
+    reportStage('blockchain');
     return checkCommitment(submitted, session);
   });
 }
@@ -436,7 +480,8 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
   if (record.commitState === 'prepared' || record.commitState === 'rejected') {
     await verifyRecoveryAnchor(request, record);
     assertSession(session);
-    return Object.freeze({ state: record.commitState, label: record.label, numYears: record.numYears });
+    return Object.freeze({ state: record.commitState, label: record.label, numYears: record.numYears,
+      detail: commitFailureDetail(record.commitFailure, record.commitState === 'rejected') });
   }
   const abi = await budget.read(0, metadata);
   await verifyRuntimeCode(record, abi, request);
@@ -449,7 +494,8 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
     hash: record.commitTxHash, nonce: record.commitNonce, nonceVerified: record.commitNonceVerified, input, value: 0n
   });
   const { state, hash, receipt, block } = result;
-  const summary = { state, label: record.label, numYears: record.numYears, hash, detail: result.detail };
+  const summary = { state, label: record.label, numYears: record.numYears, hash,
+    detail: result.detail || (state === 'unknown' ? commitFailureDetail(record.commitFailure) : '') };
   assertSession(session);
   if (state !== 'success') {
     if (result.block) {
@@ -484,7 +530,9 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
   if (settle && (record.commitTxHash !== hash || record.commitNonceVerified !== true
     || JSON.stringify(record.commitHistory) !== JSON.stringify(live.history))) {
     assertPendingRecordUnchanged(storedRecord, record);
-    save({ ...record, commitTxHash: hash, commitState: 'submitted', commitNonceVerified: true, commitHistory: live.history });
+    const recovered = { ...record, commitTxHash: hash, commitState: 'submitted', commitNonceVerified: true, commitHistory: live.history };
+    delete recovered.commitFailure;
+    save(recovered);
   }
   const { expires } = live;
   return Object.freeze({ ...summary, state: live.state,

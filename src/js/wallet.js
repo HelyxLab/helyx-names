@@ -2,6 +2,7 @@
 import { localRegistry, walletNetworkMode } from './registry.local.js';
 let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
 const sessionEvents = new EventTarget();
+class WalletRefreshInterruptedError extends Error {}
 
 export function getWalletSession() {
   return walletSession;
@@ -11,6 +12,10 @@ export function onWalletSessionChange(listener) {
   const handler = () => listener(walletSession);
   sessionEvents.addEventListener('change', handler);
   return () => sessionEvents.removeEventListener('change', handler);
+}
+
+export function requireWalletReconnect(session) {
+  if (walletSession === session) sessionEvents.dispatchEvent(new Event('authorizationRequired'));
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -45,9 +50,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let selected = null;
   let account = '';
   let chain = null;
+  let verified = false;
+  let locked = false;
+  const accountsRequiringReconnect = new Set();
+  let rechecking = false;
   let busy = false;
   let needsAdd = false;
   let revision = 0;
+  let selectionVersion = 0;
   let listeners = [];
   let opener = null;
   const selectionKey = 'helyx.wallet.selection';
@@ -78,17 +88,19 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function render() {
-    if (walletSession.provider !== selected || walletSession.account !== account || walletSession.chainId !== chain) {
-      walletSession = Object.freeze({ provider: selected, account, chainId: chain, version: walletSession.version + 1 });
+    const activeAccount = verified ? account : '';
+    if (walletSession.provider !== selected || walletSession.account !== activeAccount || walletSession.chainId !== chain) {
+      walletSession = Object.freeze({ provider: selected, account: activeAccount, chainId: chain, version: walletSession.version + 1 });
       sessionEvents.dispatchEvent(new Event('change'));
     }
-    label.textContent = account ? account.slice(0, 6) + '…' + account.slice(-4) : 'Connect Wallet';
-    label.parentElement.title = account || 'Connect Wallet';
-    network.textContent = account
+    label.textContent = activeAccount ? activeAccount.slice(0, 6) + '…' + activeAccount.slice(-4)
+      : selected && !busy ? 'Reconnect Wallet' : 'Connect Wallet';
+    label.parentElement.title = activeAccount || label.textContent;
+    network.textContent = activeAccount
       ? (chain === target.chainId ? networkName : chain ? 'Wrong network' : 'Network unavailable') : '';
-    network.classList.toggle('wallet-network-warning', Boolean(account && chain !== target.chainId));
-    network.title = account && chain !== target.chainId ? 'Required network: ' + networkRequirement + '. Open wallet controls to switch.' : '';
-    switchButton.hidden = !account || chain === target.chainId;
+    network.classList.toggle('wallet-network-warning', Boolean(activeAccount && chain !== target.chainId));
+    network.title = activeAccount && chain !== target.chainId ? 'Required network: ' + networkRequirement + '. Open wallet controls to switch.' : '';
+    switchButton.hidden = !activeAccount || chain === target.chainId;
     switchButton.disabled = busy;
     switchButton.textContent = local ? 'Add / Switch to Local Anvil'
       : needsAdd ? 'Add ' + target.chainName : 'Switch to ' + target.chainName;
@@ -101,12 +113,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'wallet-option-item';
-      button.textContent = wallet.name + (wallet.provider === selected && account ? ' · Connected' : '');
+      button.textContent = wallet.name + (wallet.provider === selected
+        ? activeAccount ? ' · Connected' : busy ? '' : ' · Reconnect Wallet' : '');
       button.disabled = busy;
       button.addEventListener('click', () => connect(wallet.provider, wallet.identity || { rdns: 'legacy', name: wallet.name }));
       options.append(button);
     }
-    if (account) {
+    if (selected) {
       const disconnect = document.createElement('button');
       disconnect.type = 'button';
       disconnect.className = 'wallet-option-item';
@@ -127,10 +140,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function showSession() {
-    status.textContent = account
+    status.textContent = verified && account
       ? (chain === target.chainId ? 'Connected to ' + networkName + '.'
         : 'Select ' + networkRequirement + ' to use this wallet here.')
-      : 'Wallet disconnected. Select a wallet to connect.';
+      : locked ? 'Wallet is locked. Unlock it, then select Reconnect Wallet.'
+        : selected ? 'Wallet authorization is unavailable. Select Reconnect Wallet to authorize this site.'
+          : 'Wallet disconnected. Select a wallet to connect.';
     render();
   }
 
@@ -142,25 +157,37 @@ document.addEventListener('DOMContentLoaded', () => {
     selected = provider;
     account = '';
     chain = null;
+    verified = locked = false;
+    accountsRequiringReconnect.clear();
     needsAdd = false;
     revision++;
+    const selection = ++selectionVersion;
+    const isSelected = () => selected === provider && selectionVersion === selection;
+    function recheckAfterEvent() {
+      revision++;
+      verified = false;
+      status.textContent = 'Checking wallet authorization…';
+      render();
+      recheckSelectedWallet();
+    }
     const handlers = {
       accountsChanged(accounts) {
-        revision++;
-        setAccounts(accounts);
-        if (!account) remember(null);
-        showSession();
+        if (!isSelected()) return;
+        if (accounts?.[0] !== account) account = '';
+        recheckAfterEvent();
       },
       chainChanged(value) {
-        revision++;
+        if (!isSelected()) return;
         chain = parseChain(value);
         needsAdd = false;
-        showSession();
+        recheckAfterEvent();
       },
       disconnect() {
+        if (!isSelected()) return;
         revision++;
         account = '';
         chain = null;
+        verified = locked = false;
         needsAdd = false;
         showSession();
       }
@@ -181,16 +208,22 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function showError(error, operation = 'Wallet request') {
+    if (error instanceof WalletRefreshInterruptedError) {
+      status.textContent = 'Wallet verification interrupted by account or network changes. Check your wallet and try again.';
+      return;
+    }
     const codes = errorCodes(error);
     if (codes.includes(4100) || codes.includes(4900)) {
+      revision++;
+      if (codes.includes(4100) && account) accountsRequiringReconnect.add(account.toLowerCase());
       account = '';
       chain = null;
-      if (codes.includes(4100)) remember(null);
+      verified = locked = false;
     }
     let message = 'Check your wallet connection and retry.';
     if (codes.includes(4001)) message = 'Request declined. You can try again.';
     else if (codes.includes(-32002)) message = 'A request is already pending. Open your wallet to continue.';
-    else if (codes.includes(4100)) message = 'Wallet access was revoked. Select your wallet to reconnect.';
+    else if (codes.includes(4100)) message = 'Wallet authorization is unavailable. Select Reconnect Wallet.';
     else if (codes.includes(4900) || codes.includes(4901)) message = 'Wallet network connection unavailable. Check your wallet and retry.';
     else if (codes.includes(-32602)) message = 'The wallet rejected the network parameters. Check wallet support for custom networks.';
     else if (codes.includes(4200) || codes.includes(-32601)) message = 'This wallet does not support the requested method.';
@@ -200,24 +233,80 @@ document.addEventListener('DOMContentLoaded', () => {
     status.textContent = operation + ' failed' + detail + '. ' + message;
   }
 
+  async function isWalletLocked(provider) {
+    let timer;
+    try {
+      if (typeof provider._metamask?.isUnlocked !== 'function') return false;
+      const unlocked = await Promise.race([
+        provider._metamask.isUnlocked(),
+        new Promise(resolve => { timer = setTimeout(resolve, 1000); })
+      ]);
+      return unlocked === false;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   async function refresh(provider) {
+    const selection = selectionVersion;
+    const isSelected = () => selected === provider && selectionVersion === selection;
     // Retry once if a wallet event arrives while the snapshot is being read.
     for (let attempt = 0; attempt < 2; attempt++) {
       const snapshot = revision;
-      const [accounts, chainId] = await Promise.all([
-        provider.request({ method: 'eth_accounts' }),
-        provider.request({ method: 'eth_chainId' })
-      ]);
-      if (selected !== provider) return;
+      let accounts, chainId, walletLocked;
+      try {
+        [accounts, chainId, walletLocked] = await Promise.all([
+          provider.request({ method: 'eth_accounts' }),
+          provider.request({ method: 'eth_chainId' }),
+          isWalletLocked(provider)
+        ]);
+      } catch (error) {
+        if (!isSelected()) return;
+        if (snapshot !== revision) continue;
+        throw error;
+      }
+      if (!isSelected()) return;
       if (snapshot !== revision) continue;
       const parsed = parseChain(chainId);
       if (!parsed || !Array.isArray(accounts)) throw new Error('Invalid wallet response');
-      setAccounts(accounts);
+      locked = walletLocked;
+      setAccounts(locked ? [] : accounts);
+      if (accountsRequiringReconnect.has(account.toLowerCase())) account = '';
+      verified = Boolean(account);
       chain = parsed;
       showSession();
       return;
     }
+    throw new WalletRefreshInterruptedError();
   }
+
+  async function recheckSelectedWallet() {
+    if (!selected || busy || rechecking) return;
+    const provider = selected;
+    const selection = selectionVersion;
+    rechecking = true;
+    try {
+      await refresh(provider);
+    } catch (error) {
+      if (selected !== provider || selectionVersion !== selection) return;
+      showError(error);
+      account = '';
+      verified = locked = false;
+      render();
+    } finally {
+      rechecking = false;
+    }
+  }
+
+  sessionEvents.addEventListener('authorizationRequired', () => {
+    revision++;
+    if (account) accountsRequiringReconnect.add(account.toLowerCase());
+    account = '';
+    verified = locked = false;
+    showSession();
+  });
 
   async function connect(provider, walletIdentity) {
     if (busy) return;
@@ -233,6 +322,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       account = '';
       chain = null;
+      verified = locked = false;
       showError(error);
     } finally {
       busy = false;
@@ -251,10 +341,10 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       // Silent permission check only. Never request account access during startup.
       await refresh(wallet.provider);
-      if (!account) remember(null);
     } catch (error) {
       account = '';
       chain = null;
+      verified = locked = false;
       showError(error);
     } finally {
       restoring = false;
@@ -325,14 +415,15 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (!current()) return;
       showError(error, operation);
-      if (!errorCodes(error).some(code => [4001, 4100, 4900, 4901, -32002].includes(code))) {
+      if (!(error instanceof WalletRefreshInterruptedError)
+        && !errorCodes(error).some(code => [4001, 4100, 4900, 4901, -32002].includes(code))) {
         status.textContent += ' ' + manual;
       }
     }
   }
 
   switchButton.addEventListener('click', async () => {
-    if (busy || !selected || !account) return;
+    if (busy || !selected || !verified || !account) return;
     const provider = selected;
     const adding = needsAdd;
     busy = true;
@@ -383,7 +474,12 @@ document.addEventListener('DOMContentLoaded', () => {
     modal.classList.add('active');
     render();
     closeButton.focus();
+    recheckSelectedWallet();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') recheckSelectedWallet();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) recheckSelectedWallet(); });
   closeButton.addEventListener('click', close);
   modal.addEventListener('click', event => { if (event.target === modal) close(); });
   document.addEventListener('keydown', event => {

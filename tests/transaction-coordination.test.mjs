@@ -252,6 +252,67 @@ test('coordinate real write modules across simulated tabs', async t => {
     assert.equal(prompts.length, 1);
   });
 
+  for (const [name, response, state, detail] of [
+    ['rejected', () => { throw { code: -32603, data: { originalError: { code: '4001' } } }; }, 'rejected', /4001/],
+    ['already pending', () => { throw { code: -32002 }; }, 'unknown', /-32002.*already has a request pending/],
+    ['invalid parameters', () => { throw { code: -32603, data: { originalError: { code: -32602, message: 'PRIVATE' } } }; },
+      'unknown', /-32602.*invalid transaction parameters/],
+    ['unauthorized', () => { throw { code: 4100 }; }, 'unknown', /4100.*unauthorized/],
+    ['unsupported', () => { throw { code: 4200 }; }, 'unknown', /4200.*does not support/],
+    ['internal', () => { throw { code: -32603 }; }, 'unknown', /-32603.*internal RPC error/],
+    ['unknown', () => { throw { code: 'PRIVATE', message: 'PRIVATE' }; }, 'unknown', /unrecognized error/],
+    ['missing hash', () => undefined, 'unknown', /no transaction hash/],
+    ['invalid hash', () => 'PRIVATE', 'unknown', /invalid transaction hash/]
+  ]) {
+    await scenario('commit diagnostics preserve the outcome for ' + name, async () => {
+      walletResponse = response;
+      const stages = [];
+      const result = await first.submitCommitment(parameters, stage => stages.push(stage));
+      assert.deepEqual(stages, ['wallet']);
+      assert.equal(result.state, state);
+      assert.match(result.detail, detail);
+      assert.equal(Boolean(result.authorizationRequired), name === 'unauthorized');
+      assert.doesNotMatch(result.detail, /PRIVATE/);
+      const saved = storage.get(commitKey);
+      assert.doesNotMatch(saved, /PRIVATE/);
+      assert.equal(JSON.parse(saved).commitState, state === 'rejected' ? 'rejected' : 'uncertain');
+      assert.equal(JSON.parse(saved).commitTxHash, null);
+      assert.equal((await second.checkPendingCommitment()).detail, result.detail);
+      await assert.rejects(second.submitCommitment(parameters), /existing pending registration/);
+      if (state === 'unknown') await assert.rejects(second.discardPendingRegistration(), /live or unresolved/);
+      assert.equal(storage.get(commitKey), saved);
+      assert.equal(prompts.length, 1);
+    });
+  }
+
+  await scenario('an unresolved commit wallet request keeps its durable intent and lock', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const opened = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    const stages = [];
+    walletResponse = () => { opened.resolve(); return response.promise; };
+    const submission = first.submitCommitment(parameters, stage => stages.push(stage));
+    await Promise.race([opened.promise, submission.then(() => assert.fail('Commit prompt did not open'))]);
+    try {
+      t.mock.timers.tick(60000);
+      assert.deepEqual(stages, ['wallet']);
+      assert.equal(JSON.parse(storage.get(commitKey)).commitState, 'requesting');
+      await assert.rejects(second.submitCommitment(parameters), second.TransactionLockBusyError);
+    } finally {
+      response.resolve(txHash);
+      assert.equal((await submission).state, 'pending');
+    }
+    assert.deepEqual(stages, ['wallet', 'blockchain']);
+    assert.equal(prompts.length, 1);
+  });
+
+  await scenario('commit preflight reports unauthorized without opening the wallet', async () => {
+    mutateOnWalletCode = () => { throw { code: -32603, data: { originalError: { code: 4100 } } }; };
+    await assert.rejects(first.submitCommitment(parameters), { code: 4100 });
+    assert.equal(JSON.parse(storage.get(commitKey)).commitState, 'prepared');
+    assert.equal(prompts.length, 0);
+  });
+
   await scenario('a storage failure after wallet approval preserves the durable intent and blocks other writes', async () => {
     walletResponse = () => {
       failSave = true;

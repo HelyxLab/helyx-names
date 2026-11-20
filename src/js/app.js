@@ -1,6 +1,6 @@
 import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
-import { getWalletSession, onWalletSessionChange } from './wallet.js';
+import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
@@ -271,10 +271,10 @@ document.addEventListener('DOMContentLoaded', () => {
       prepared: 'Preparation saved; no wallet submission was started.',
       rejected: 'Wallet request declined. Discard this attempt to start again.',
       unknown: 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
-      pending: 'Commit transaction pending. Check again after it is mined.',
+      pending: 'Waiting for blockchain confirmation of the commitment.',
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
       transactionCancelled: 'Commit transaction cancelled in the wallet. Discard this attempt to start again.',
-      waiting: 'Commitment confirmed. The minimum wait is 60 seconds from its block timestamp.',
+      waiting: 'Commit transaction confirmed. The minimum wait is 60 seconds from its block timestamp.',
       historyPending: 'Commitment confirmed. Checking its history before reveal.',
       committed: 'Ready to register',
       expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
@@ -488,8 +488,11 @@ document.addEventListener('DOMContentLoaded', () => {
     ++commitStatusVersion;
     discardCommit.hidden = true;
     complete.hidden = true;
-    setCommitMessage('Local Anvil · Wallet changed. Select the original local account on chain 31337, then check pending status.');
     const session = getWalletSession();
+    setCommitMessage(!session.account
+      ? 'Local Anvil · Connect or reconnect your wallet to check pending registration.'
+      : session.chainId === '0x7a69' ? 'Local Anvil · Checking registration for the active account…'
+        : 'Local Anvil · Select chain 31337 to check pending registration.');
     if (session.account && session.chainId === '0x7a69') {
       // Defer until any previous account's in-flight check finishes.
       statusTimer = setTimeout(refreshCommitment, 100);
@@ -765,7 +768,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderControls() {
       button.textContent = 'Commit name · ' + formatYears(Number(duration.value)) + ' · Local Anvil';
       duration.disabled = commitBusy || hasAttempt;
-      button.disabled = duration.disabled || quotedPrice === null;
+      button.disabled = duration.disabled || quotedPrice === null || !isCurrentLocalSession(getWalletSession());
     }
 
     async function refreshPrice() {
@@ -809,6 +812,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
       const numYears = Number(duration.value);
+      const session = getWalletSession();
       commitBusy = true;
       stopStatusPolling();
       stopCountdown();
@@ -816,14 +820,29 @@ document.addEventListener('DOMContentLoaded', () => {
       const version = ++commitStatusVersion;
       renderControls();
       checkCommit.disabled = discardCommit.disabled = true;
-      setCommitMessage('Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.');
+      setCommitMessage('Local Anvil · Verifying transaction prerequisites…');
+      function reconnectForCommit() {
+        requireWalletReconnect(session);
+        setCommitMessage('Local Anvil · Wallet authorization is unavailable (4100). Reconnect Wallet to check pending registration.');
+      }
       try {
-        const progress = await submitCommitment({ label, numYears });
-        if (version === commitStatusVersion) showCommitment(progress);
+        const progress = await submitCommitment({ label, numYears }, stage => {
+          if (version !== commitStatusVersion) return;
+          setCommitMessage(stage === 'wallet'
+            ? 'Local Anvil · Waiting for wallet confirmation. Confirm chain 31337 and gas only.'
+            : 'Local Anvil · Waiting for blockchain confirmation of the commitment.');
+        });
+        if (version === commitStatusVersion && session === getWalletSession()) {
+          if (progress.authorizationRequired) reconnectForCommit();
+          else showCommitment(progress);
+        }
       } catch (error) {
-        if (version === commitStatusVersion) setCommitMessage('Local Anvil · ' + error.message);
         if (version === commitStatusVersion) {
-          statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
+          if (error.code === 4100 && session === getWalletSession()) reconnectForCommit();
+          else {
+            setCommitMessage('Local Anvil · ' + error.message);
+            statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
+          }
         }
       } finally {
         commitBusy = false;

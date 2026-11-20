@@ -21,7 +21,7 @@ class Element {
 test('registration duration and pending status stay in sync', async t => {
   const source = readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
   const zero = '0x' + '0'.repeat(40);
-  const session = { account: '0x' + 'a'.repeat(40), chainId: '0x7a69' };
+  let session = { account: '0x' + 'a'.repeat(40), chainId: '0x7a69' };
   const find = (root, predicate) => !root ? undefined
     : predicate(root) ? root : root.children.map(node => find(node, predicate)).find(Boolean);
   const event = { preventDefault() {} };
@@ -30,6 +30,9 @@ test('registration duration and pending status stay in sync', async t => {
   let saved = { state: 'none' };
   let commitOutcome = 'pending';
   let commitRequest;
+  let reportStage;
+  let pendingCheck;
+  let authorizationRequired = false;
   let walletOpen = false;
   let discardBusy = false;
   let checks = 0;
@@ -56,6 +59,7 @@ test('registration duration and pending status stay in sync', async t => {
     let nextTimer = 0;
     const nodes = { 'search-form': new Element(), 'search-input': new Element(), 'search-result-area': results,
       'search-status': new Element(), 'mobile-toggle': toggle };
+    let sessionChanged;
     const document = {
       getElementById: id => nodes[id], querySelector: selector => selector === '.nav-links' ? nav : null,
       querySelectorAll: () => [], createElement: () => new Element(), addEventListener: (_name, handler) => handler()
@@ -71,7 +75,12 @@ test('registration duration and pending status stay in sync', async t => {
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
       localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
-      getWalletSession: () => session, onWalletSessionChange() {},
+      getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
+      requireWalletReconnect(expected) {
+        assert.equal(expected, session);
+        session = { ...session, account: '' };
+        sessionChanged();
+      },
       createRegistry: async () => ({ snapshot: async () => ({
         timestamp: blockTime, blockNumber: 1n, idOf: async () => 1n, available: async () => available,
         ownerOf: async () => registeredOwner, resolve: async () => zero, expiries: async () => expiry,
@@ -85,18 +94,25 @@ test('registration duration and pending status stay in sync', async t => {
       checkPendingCommitment: async () => {
         checks++;
         if (walletOpen) throw new TransactionLockBusyError();
+        if (pendingCheck) {
+          const check = pendingCheck;
+          pendingCheck = null;
+          return check.promise;
+        }
         return saved;
       },
       recoverAddressChange: async () => ({ state: 'none' }),
       recoverRenewal: async () => ({ state: 'none' }),
       recoverTransfer: async () => ({ state: 'none' }),
-      submitCommitment: async ({ label, numYears }) => {
+      submitCommitment: async ({ label, numYears }, onStage) => {
+        reportStage = onStage;
         if (walletOpen) throw new TransactionLockBusyError();
         if (commitRequest) {
           walletOpen = true;
           try { await commitRequest; } finally { walletOpen = false; }
         }
-        return (saved = { state: commitOutcome, label, numYears });
+        saved = { state: commitOutcome, label, numYears };
+        return { ...saved, authorizationRequired };
       },
       discardPendingRegistration: async () => {
         if (discardBusy) throw new TransactionLockBusyError();
@@ -115,7 +131,7 @@ test('registration duration and pending status stay in sync', async t => {
     return { form, duration: find(form, node => node.children.length === 10),
       price: find(form, node => node.id === 'registration-price'),
       commit: find(form, node => node.type === 'submit'), panel, timers, searchStatus: nodes['search-status'],
-      toggle, nav, firstLink, media, document, results, windowEvents };
+      toggle, nav, firstLink, media, document, results, windowEvents, sessionChanged };
   }
   const page = await openPage();
   assert.equal(page.searchStatus.textContent, 'lucas.gl1. Available.');
@@ -149,6 +165,61 @@ test('registration duration and pending status stay in sync', async t => {
   assert.equal(restored.duration.disabled, true);
   assert.equal(restored.commit.disabled, true);
   assert.equal(restored.panel.className, 'search-result-card');
+
+  await t.test('account changes hide old registration state and ignore late recovery', async () => {
+    const originalSession = session;
+    const page = await openPage();
+    const original = saved;
+    const check = Promise.withResolvers();
+    pendingCheck = check;
+    const button = find(page.panel, node => node.textContent === 'Check pending commitment');
+    const recovery = button.handlers.click();
+    session = { ...session, account: '0x' + 'b'.repeat(40) };
+    page.sessionChanged();
+    assert.doesNotMatch(page.panel.children[0].textContent, /lucas\.gl1/);
+    check.resolve(original);
+    await recovery;
+    assert.doesNotMatch(page.panel.children[0].textContent, /lucas\.gl1/);
+    assert.equal(saved, original);
+    saved = { state: 'none' };
+    await button.handlers.click();
+    assert.match(page.panel.children[0].textContent, /No pending commitment/);
+    session = originalSession;
+  });
+
+  await t.test('commit authorization failure hides the active account while preserving the saved attempt', async () => {
+    const originalSession = session;
+    saved = { state: 'none' };
+    const page = await openPage();
+    authorizationRequired = true;
+    commitOutcome = 'unknown';
+    await page.form.handlers.submit(event);
+    assert.equal(session.account, '');
+    assert.match(page.panel.children[0].textContent, /authorization is unavailable \(4100\).*Reconnect Wallet/);
+    assert.equal(page.commit.disabled, true);
+    assert.deepEqual({ ...saved }, { state: 'unknown', label: 'lucas', numYears: 1 });
+    assert.equal(page.timers.size, 0);
+    authorizationRequired = false;
+    session = originalSession;
+  });
+
+  saved = { state: 'none' };
+  await t.test('commit distinguishes preflight, wallet approval, mining and verified confirmation', async () => {
+    const page = await openPage();
+    const finish = Promise.withResolvers();
+    commitRequest = finish.promise;
+    commitOutcome = 'waiting';
+    const submission = page.form.handlers.submit(event);
+    assert.match(page.panel.children[0].textContent, /Verifying transaction prerequisites/);
+    reportStage('wallet');
+    assert.match(page.panel.children[0].textContent, /Waiting for wallet confirmation/);
+    reportStage('blockchain');
+    assert.match(page.panel.children[0].textContent, /Waiting for blockchain confirmation/);
+    finish.resolve();
+    await submission;
+    commitRequest = null;
+    assert.match(page.panel.children[0].textContent, /Commit transaction confirmed/);
+  });
 
   saved = { state: 'none' };
   commitOutcome = 'rejected';
