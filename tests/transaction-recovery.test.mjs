@@ -217,7 +217,134 @@ test('canonical recovery across the real write modules', async t => {
       if (name === 'commit') assert.equal(registration().commitTxHash, replacement.hash);
       else assert.equal(storage.size, 0);
     });
+    await scenario(name + ' binds the wallet-edited nonce and recovers a speed-up at that nonce', async () => {
+      let requestedNonce;
+      walletResponse = tx => {
+        if (name === 'reveal' && tx.input.startsWith(methods['commit(bytes32)'])) return tx.hash;
+        requestedNonce = tx.nonce;
+        tx.nonce = hex(BigInt(requestedNonce) + 1n);
+        return tx.hash;
+      };
+      assert.equal((await submit()).state, pending);
+      const original = sends.at(-1);
+      const saved = name === 'commit' ? registration() : name === 'reveal' ? registration().reveal : JSON.parse([...storage.values()][0]);
+      assert.equal(saved.commitNonce ?? saved.nonce, requestedNonce);
+      assert.equal(saved.commitSubmittedNonce ?? saved.submittedNonce, original.nonce);
+      const replacement = mine(original);
+      txs.delete(original.hash);
+      assert.equal((await recover()).state, confirmed);
+      if (name === 'commit') assert.equal(registration().commitTxHash, replacement.hash);
+      else assert.equal(storage.size, 0);
+    });
   }
+
+  for (const [name, submit, recover] of operations.filter(([name]) => ['Set Address', 'Transfer'].includes(name))) {
+    await scenario(name + ' remains unresolved after a matching transaction at the requested nonce', async () => {
+      walletResponse = tx => {
+        txs.set(tx.hash, { ...tx, nonce: hex(BigInt(tx.nonce) + 1n) });
+        return undefined;
+      };
+      if (name === 'Set Address') await assert.rejects(submit(), /Invalid transaction hash/);
+      else assert.equal((await submit()).state, 'unknown');
+      const original = sends.at(-1);
+      const [saved] = storage.values();
+      mine(original);
+      assert.equal((await recover()).state, 'unknown');
+      assert.deepEqual([...storage.values()], [saved]);
+      assert.notEqual(txs.get(original.hash).nonce, original.nonce);
+      await assert.rejects(second.submitCommitment(params), /saved .* is still pending/);
+      assert.equal(sends.length, 1);
+    });
+  }
+
+  await scenario('a legacy requested nonce and a missing original hash cannot establish a replacement', async () => {
+    walletResponse = tx => { txs.delete(tx.hash); return tx.hash; };
+    const [, submit, recover] = operations.find(([name]) => name === 'Set Address');
+    assert.equal((await submit()).state, 'unknown');
+    const [saved] = storage.values();
+    assert.equal(JSON.parse(saved).nonce, sends.at(-1).nonce);
+    assert.equal(JSON.parse(saved).submittedNonce, undefined);
+    mine(sends.at(-1));
+    assert.equal((await recover()).state, 'unknown');
+    assert.deepEqual([...storage.values()], [saved]);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a legacy verification marker still permits canonical cancellation', async () => {
+    assert.equal((await renew()).state, 'pending');
+    const [key] = storage.keys();
+    const saved = JSON.parse(storage.get(key));
+    assert.equal(saved.submittedNonce, saved.nonce);
+    delete saved.submittedNonce;
+    storage.set(key, JSON.stringify({ ...saved, nonceVerified: true }));
+    const original = sends.at(-1);
+    txs.delete(original.hash);
+    mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' });
+    assert.equal((await second.recoverRenewal()).state, 'transactionCancelled');
+    assert.equal(storage.size, 0);
+  });
+
+  await scenario('a wallet-returned hash with a mismatched envelope does not bind a nonce', async () => {
+    walletResponse = tx => {
+      txs.set(tx.hash, { ...tx, nonce: '0x1', value: '0x2' });
+      return tx.hash;
+    };
+    await assert.rejects(renew(), /does not match the saved intent/);
+    const [saved] = storage.values();
+    assert.equal(JSON.parse(saved).hash, sends.at(-1).hash);
+    assert.equal(JSON.parse(saved).submittedNonce, undefined);
+    await assert.rejects(second.recoverRenewal(), /does not match the saved intent/);
+    await assert.rejects(second.submitCommitment(params), /Could not verify the saved renewal/);
+    assert.deepEqual([...storage.values()], [saved]);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a failed lookup and a changed anchor cannot persist a newly observed nonce', async () => {
+    let original;
+    walletResponse = tx => {
+      original = { ...tx, nonce: '0x1' };
+      txs.delete(tx.hash);
+      return tx.hash;
+    };
+    assert.equal((await renew()).state, 'unknown');
+    const [saved] = storage.values();
+    txs.set(original.hash, original);
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') throw new Error('RPC unavailable');
+    };
+    await assert.rejects(second.recoverRenewal(), /RPC unavailable/);
+    assert.deepEqual([...storage.values()], [saved]);
+
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') blocks[0] = { ...blocks[0], hash: hashOf('f') };
+    };
+    await assert.rejects(second.recoverRenewal(), /reset, reorganized/);
+    assert.deepEqual([...storage.values()], [saved]);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a wallet session change during nonce verification preserves the durable intent', async () => {
+    const session = sessions.get('second');
+    let original;
+    walletResponse = tx => {
+      original = tx;
+      txs.delete(tx.hash);
+      return tx.hash;
+    };
+    assert.equal((await renew()).state, 'unknown');
+    const [saved] = storage.values();
+    txs.set(original.hash, original);
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') sessions.set('second', { ...session });
+    };
+    try {
+      await assert.rejects(second.recoverRenewal(), /Wallet changed/);
+      assert.deepEqual([...storage.values()], [saved]);
+      assert.equal(sends.length, 1);
+    } finally {
+      sessions.set('second', session);
+    }
+  });
 
   async function uncertainCommit() {
     walletResponse = () => undefined;
@@ -236,9 +363,24 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal(result.state, 'committed');
     assert.equal(registration().commitTxHash, mined.hash);
     assert.equal(registration().commitNonce, commitNonce);
-    assert.equal(registration().commitNonceVerified, true);
+    assert.equal(registration().commitSubmittedNonce, undefined);
     assert.equal(registration().secret, secret);
     assert.equal((await first.checkPendingCommitment()).hash, mined.hash);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a discovered Commit hash cannot establish the wallet nonce after a reorganization', async () => {
+    const original = await uncertainCommit();
+    const mined = mine(original, { replacement: false });
+    assert.equal((await second.checkPendingCommitment()).hash, mined.hash);
+    const [saved] = storage.values();
+    assert.equal(JSON.parse(saved).commitSubmittedNonce, undefined);
+    blocks.pop();
+    txs.delete(original.hash);
+    mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' });
+    await assert.rejects(second.checkPendingCommitment(), /not found/);
+    await assert.rejects(second.discardPendingRegistration(), /not found/);
+    assert.deepEqual([...storage.values()], [saved]);
     assert.equal(sends.length, 1);
   });
 
@@ -263,6 +405,7 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal(queries, 1);
     assert.equal(registration().secret, secret);
     assert.equal(registration().commitTxHash, mined.hash);
+    assert.equal(registration().commitSubmittedNonce, undefined);
     assert.equal(sends.length, 1);
   });
 
@@ -480,9 +623,11 @@ test('canonical recovery across the real write modules', async t => {
   await scenario('a canonical wallet cancellation preserves the reveal secret', async () => {
     const quote = await matureCommitment();
     const { secret } = registration();
+    walletResponse = tx => { tx.nonce = hex(BigInt(tx.nonce) + 1n); return tx.hash; };
     await first.completeRegistration(quote);
     const original = sends.at(-1);
-    assert.equal(registration().reveal.nonceVerified, true);
+    assert.equal(registration().reveal.submittedNonce, original.nonce);
+    assert.notEqual(registration().reveal.nonce, original.nonce);
     txs.delete(original.hash);
     const cancellation = mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' });
     const result = await second.checkPendingCommitment();

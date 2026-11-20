@@ -49,6 +49,8 @@ function read(context) {
     || typeof record.nonce !== 'string' || !quantity.test(record.nonce)
     || typeof record.anchorBlockNumber !== 'string' || !quantity.test(record.anchorBlockNumber)
     || !hashPattern.test(record.anchorBlockHash) || (record.hash !== null && !hashPattern.test(record.hash))
+    || (Object.hasOwn(record, 'submittedNonce') && (record.hash === null
+      || typeof record.submittedNonce !== 'string' || !quantity.test(record.submittedNonce)))
     || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))) {
     throw new Error('Saved address update does not match the local wallet and contract.');
   }
@@ -103,6 +105,7 @@ export async function submitAddressChange(accepted) {
     save(record);
     let hash;
     try { hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] }); } catch (error) {
+      sameSession(session);
       if ([error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001)) {
         assertPendingRecordUnchanged(read, record);
         localStorage.removeItem(key(context));
@@ -114,9 +117,9 @@ export async function submitAddressChange(accepted) {
       throw new PendingAddressChangeError('Invalid transaction hash. Check pending status before retrying.');
     }
     try {
+      sameSession(session);
       assertPendingRecordUnchanged(read, record);
       save({ ...record, hash: hash.toLowerCase() });
-      sameSession(session);
       return await reconcileAddressUnderLock(context, session);
     } catch (error) {
       throw new PendingAddressChangeError(error.message);
@@ -142,9 +145,11 @@ export async function reconcileAddressUnderLock(context, session, settle = true)
   const summary = { label: record.label, hash, state, detail: result.detail };
   sameSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.originalVerified && record.nonceVerified !== true) {
+    if (settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified) {
+      await recheckRecovery(budget.request, record, result);
+      sameSession(session);
       assertPendingRecordUnchanged(read, record);
-      save({ ...record, nonceVerified: true });
+      save({ ...record, submittedNonce: result.submittedNonce });
     }
     return summary;
   }

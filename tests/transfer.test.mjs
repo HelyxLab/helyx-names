@@ -178,7 +178,9 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
   reset();
   failure = 'unknown';
   assert.equal((await api.submitTransfer(await quote())).state, 'unknown');
-  assert.equal((await reloaded.recoverTransfer()).state, 'success');
+  const pendingRecord = [...storage.values()][0];
+  assert.equal((await reloaded.recoverTransfer()).state, 'unknown');
+  assert.deepEqual([...storage.values()], [pendingRecord]);
   assert.equal(sends, 1);
   reset();
   successful = false;

@@ -40,6 +40,8 @@ function read(context) {
   if (!record || record.account !== context.account || record.contract !== context.contract
     || record.chainId !== CHAIN || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
     || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))
+    || (Object.hasOwn(record, 'submittedNonce') && (record.hash === null
+      || typeof record.submittedNonce !== 'string' || !QUANTITY.test(record.submittedNonce)))
     || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))
     || ![record.id, record.version, record.price, record.expiry].every(value =>
       typeof value === 'string' && UINT.test(value) && BigInt(value) < (1n << 256n))
@@ -127,6 +129,7 @@ export async function submitRenewal(accepted) {
     try {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] });
     } catch (error) {
+      assertSession(session);
       if ([error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001)) {
         assertPendingRecordUnchanged(read, record);
         localStorage.removeItem(key(context));
@@ -136,10 +139,10 @@ export async function submitRenewal(accepted) {
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) throw new PendingTransactionError('Wallet returned no valid hash. Check pending status before retrying.');
     try {
+      assertSession(session);
       assertPendingRecordUnchanged(read, record);
       const submitted = { ...record, hash: hash.toLowerCase() };
       save(submitted);
-      assertSession(session);
       return await reconcile(submitted, abi, session);
     } catch (error) {
       throw new PendingTransactionError(error.message);
@@ -153,9 +156,11 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   const summary = { label: record.label, hash, state, detail: result.detail };
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.originalVerified && record.nonceVerified !== true) {
+    if (settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified) {
+      await recheckRecovery(budget.request, record, result);
+      assertSession(session);
       assertPendingRecordUnchanged(read, record);
-      save({ ...record, nonceVerified: true });
+      save({ ...record, submittedNonce: result.submittedNonce });
     }
     return summary;
   }

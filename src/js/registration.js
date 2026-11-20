@@ -244,7 +244,7 @@ function validateRecord(record, context) {
     || Object.keys(record).length !== FIELDS.length + COMMIT_FIELDS.length
       + Number(Object.hasOwn(record, 'commitNonceVerified')) + Number(Object.hasOwn(record, 'commitHistory'))
       + Number(Object.hasOwn(record, 'commitFailure'))
-      + Number(Object.hasOwn(record, 'commitDiscovery'))
+      + Number(Object.hasOwn(record, 'commitDiscovery')) + Number(Object.hasOwn(record, 'commitSubmittedNonce'))
     || ![...FIELDS, ...COMMIT_FIELDS].every(key => Object.hasOwn(record, key))
     || record.schema !== 1 || record.account !== context.account || record.chainId !== CHAIN_ID
     || record.contract !== context.contract || typeof record.secret !== 'string' || !HASH.test(record.secret)
@@ -252,6 +252,8 @@ function validateRecord(record, context) {
     || typeof record.anchorBlockNumber !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(record.anchorBlockNumber)
     || (record.commitTxHash !== null && (typeof record.commitTxHash !== 'string' || !HASH.test(record.commitTxHash)))
     || (record.revealTxHash !== null && (typeof record.revealTxHash !== 'string' || !HASH.test(record.revealTxHash)))
+    || (Object.hasOwn(record, 'commitSubmittedNonce') && (record.commitTxHash === null
+      || typeof record.commitSubmittedNonce !== 'string' || !QUANTITY.test(record.commitSubmittedNonce)))
     || (Object.hasOwn(record, 'commitNonceVerified') && (record.commitNonceVerified !== true || record.commitTxHash === null))
     || (Object.hasOwn(record, 'commitHistory') && (!validHistory(record.commitHistory) || record.commitHistory.commitTxHash !== record.commitTxHash))
     || (Object.hasOwn(record, 'commitDiscovery') && (record.commitTxHash !== null || !validDiscovery(record.commitDiscovery, record)))
@@ -259,7 +261,9 @@ function validateRecord(record, context) {
       || !['uncertain', 'rejected'].includes(record.commitState)))
     || (record.revealTxHash !== null && record.reveal === null)
     || (record.reveal !== null && (
-      (Object.hasOwn(record.reveal, 'nonceVerified') && (record.reveal.nonceVerified !== true || record.revealTxHash === null))
+      (Object.hasOwn(record.reveal, 'submittedNonce') && (record.revealTxHash === null
+        || typeof record.reveal.submittedNonce !== 'string' || !QUANTITY.test(record.reveal.submittedNonce)))
+      || (Object.hasOwn(record.reveal, 'nonceVerified') && (record.reveal.nonceVerified !== true || record.revealTxHash === null))
       || (Object.hasOwn(record.reveal, 'anchor') && (!validAnchor(record.reveal.anchor)
         || BigInt(record.reveal.anchor.anchorBlockNumber) < BigInt(record.anchorBlockNumber)))
       || !['requesting', 'submitted', 'uncertain', 'rejected'].includes(record.reveal.state)
@@ -449,22 +453,21 @@ export async function submitCommitment(parameters, onStage) {
       const codes = walletErrorCodes(error);
       const rejected = codes.slice(0, 2).includes(4001);
       const commitFailure = [...new Set(codes.filter(Number.isSafeInteger))];
+      assertSession(session);
       assertPendingRecordUnchanged(storedRecord, requesting);
       save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain', commitFailure });
-      assertSession(session);
       return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears,
         detail: commitFailureDetail(commitFailure, rejected), authorizationRequired: !rejected && commitFailure.includes(4100) };
     }
+    assertSession(session);
     assertPendingRecordUnchanged(storedRecord, requesting);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       const commitFailure = hash == null || hash === '' ? 'missingHash' : 'invalidHash';
       save({ ...requesting, commitState: 'uncertain', commitFailure });
-      assertSession(session);
       return { state: 'unknown', label: record.label, numYears: record.numYears, detail: commitFailureDetail(commitFailure) };
     }
     const submitted = { ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' };
     save(submitted);
-    assertSession(session);
     reportStage('blockchain');
     return checkCommitment(submitted, session);
   });
@@ -515,6 +518,10 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   const accountTopic = '0x' + record.account.slice(2).padStart(64, '0');
   const input = abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2);
   const intent = { hash: candidateHash ?? record.commitTxHash, nonce: record.commitNonce, input, value: 0n };
+  // Legacy history can come from a pasted or discovered hash. It proves a Commit, not which request sent it.
+  const submittedNonce = record.commitSubmittedNonce
+    ?? (record.commitNonceVerified && !record.commitHistory ? record.commitNonce : undefined);
+  const historicCandidate = Boolean(record.commitHistory && submittedNonce === undefined);
   let result;
   if (discovering) {
     const discovery = await discoverCommitment(request, record, intent, [topic, accountTopic, commitment]);
@@ -529,9 +536,17 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
         detail: commitFailureDetail(record.commitFailure),
         discovery: { block: discovery.checkpoint.anchorBlockNumber, complete: discovery.complete } };
     }
+  } else if (candidateHash || historicCandidate) {
+    const walletHash = Boolean(candidateHash && candidateHash === record.commitTxHash);
+    if (candidateHash && record.commitTxHash && !walletHash && submittedNonce === undefined) {
+      throw new Error('Verify the original wallet hash before checking a replacement.');
+    }
+    result = await verifyTransactionCandidate(request, record, { ...intent,
+      nonce: submittedNonce ?? (walletHash ? undefined : intent.nonce) });
+    if (walletHash) result.submittedNonce = result.nonce;
+    else if (submittedNonce !== undefined) result.submittedNonce = submittedNonce;
   } else {
-    result = candidateHash ? await verifyTransactionCandidate(request, record, intent)
-      : await recoverTransaction(request, record, { ...intent, nonceVerified: record.commitNonceVerified });
+    result = await recoverTransaction(request, record, { ...intent, submittedNonce });
   }
   const { state, hash, receipt, block } = result;
   const summary = { state, label: record.label, numYears: record.numYears, hash,
@@ -545,13 +560,15 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
       // Matching calldata and a requested nonce cannot bind a pasted hash to the wallet submission.
       return { ...summary, state: state === 'pending' ? 'candidatePending' : 'candidateReverted' };
     }
-    if (result.block) {
+    if (historicCandidate) return { ...summary, state: 'unknown' };
+    const bindNonce = settle && result.submittedNonce !== undefined && submittedNonce === undefined;
+    if (result.block || bindNonce) {
       await recheckRecovery(request, record, result);
       assertSession(session);
     }
-    if (settle && result.originalVerified && record.commitNonceVerified !== true) {
+    if (bindNonce) {
       assertPendingRecordUnchanged(storedRecord, record);
-      save({ ...record, commitNonceVerified: true });
+      save({ ...record, commitSubmittedNonce: result.submittedNonce });
     }
     return Object.freeze(summary);
   }
@@ -567,6 +584,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     // The commit consumed its nonce. Reveal readiness is checked separately on demand.
     await recheckRecovery(request, record, result);
     assertSession(session);
+    assertPendingRecordUnchanged(storedRecord, record);
     return { ...summary, state: 'waiting' };
   }
   const latest = await request('eth_getBlockByNumber', ['latest', false]);
@@ -576,10 +594,12 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   await verifyRecoveryAnchor(request, live.history);
   assertSession(session);
   if (current.account !== record.account || current.contract !== record.contract) throw new Error('Registration context changed.');
-  if (settle && (record.commitTxHash !== hash || record.commitNonceVerified !== true
+  if (settle && (record.commitTxHash !== hash || record.commitSubmittedNonce !== result.submittedNonce
     || JSON.stringify(record.commitHistory) !== JSON.stringify(live.history))) {
     assertPendingRecordUnchanged(storedRecord, record);
-    const recovered = { ...record, commitTxHash: hash, commitState: 'submitted', commitNonceVerified: true, commitHistory: live.history };
+    const recovered = { ...record, commitTxHash: hash, commitState: 'submitted', commitHistory: live.history };
+    if (result.submittedNonce !== undefined) recovered.commitSubmittedNonce = result.submittedNonce;
+    delete recovered.commitNonceVerified;
     delete recovered.commitFailure;
     delete recovered.commitDiscovery;
     save(recovered);
@@ -831,22 +851,21 @@ export async function completeRegistration(acceptedQuote) {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [transaction] });
     } catch (error) {
       const codes = [error?.code, error?.data?.originalError?.code].map(Number);
+      assertSession(session);
       assertPendingRecordUnchanged(storedRecord, pending);
       // Insufficient-funds errors can be ambiguous across providers. Preserve them for reconciliation.
       pending.reveal.state = codes.includes(4001) ? 'rejected' : 'uncertain';
       save(pending);
-      assertSession(session);
       return { state: codes.includes(4001) ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
     }
+    assertSession(session);
     assertPendingRecordUnchanged(storedRecord, pending);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       pending.reveal.state = 'uncertain'; save(pending);
-      assertSession(session);
       return { state: 'revealUnknown', label: record.label, numYears: record.numYears };
     }
     pending = { ...pending, revealTxHash: hash.toLowerCase(), reveal: { ...pending.reveal, state: 'submitted' } };
     save(pending);
-    assertSession(session);
     return reconcileReveal(pending, abi, session);
   });
 }
@@ -865,15 +884,18 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   await verifyRuntimeCode(record, abi, request);
   const result = await recoverTransaction(request, signingContext, {
     hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
-    input: registrationInput(record, abi), value: record.reveal.price
+    submittedNonce: record.reveal.submittedNonce, input: registrationInput(record, abi), value: record.reveal.price
   });
   const { state, hash, receipt, block } = result;
   const summary = { label: record.label, numYears: record.numYears, hash, detail: result.detail };
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.originalVerified && record.reveal.nonceVerified !== true) {
+    if (settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified) {
+      await verifyRecoveryAnchor(request, record);
+      await recheckRecovery(request, signingContext, result);
+      assertSession(session);
       assertPendingRecordUnchanged(storedRecord, record);
-      save({ ...record, reveal: { ...record.reveal, nonceVerified: true } });
+      save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
     }
     return { ...summary, state: state === 'pending' ? 'revealPending' : 'revealUnknown' };
   }
