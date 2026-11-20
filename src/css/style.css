@@ -477,6 +477,17 @@ body {
   background: linear-gradient(90deg, transparent, var(--accent-cyan), var(--accent-indigo), transparent);
 }
 
+.search-result-area + .commitment-empty {
+  padding: 16px 20px;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.commitment-empty::before { display: none; }
+.commitment-empty .registration-actions { margin-top: 8px; }
+
 .result-card-header {
   display: flex;
   align-items: center;
@@ -669,6 +680,7 @@ body {
 .set-address-form select { background: var(--bg-surface); }
 .registration-form select {
   width: fit-content;
+  max-width: 100%;
   color-scheme: dark;
   background-color: var(--bg-surface);
   color: var(--text-primary);
@@ -799,6 +811,11 @@ body {
 }
 
 @media (max-width: 480px) {
+  .registration-form select {
+    width: 100%;
+    min-height: 44px;
+  }
+
   .registration-actions .btn { width: 100%; }
   .registration-secondary.name-action { width: 100%; }
   .search-result-card > .address-mappings + .set-address-controls { margin-top: 20px; padding-top: 16px; }

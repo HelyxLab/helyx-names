@@ -236,6 +236,7 @@ document.addEventListener('DOMContentLoaded', () => {
   searchResultArea.after(commitPanel);
 
   function setCommitMessage(message) {
+    commitPanel.className = 'search-result-card';
     if (commitMessage.textContent !== message) commitMessage.textContent = message;
   }
 
@@ -264,6 +265,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setCommitMessage('Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
       + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
       + (feedback ? ' ' + feedback : ''));
+    if (progress.state === 'none' && !feedback) commitPanel.className = 'search-result-card commitment-empty';
     commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
       + (progress.expires ? ' · Deadline: ' + formatDate(BigInt(progress.expires)) : '')
       + (progress.blockTimestamp ? ' · Checked block time: ' + formatDate(BigInt(progress.blockTimestamp)) : '');
@@ -530,15 +532,17 @@ document.addEventListener('DOMContentLoaded', () => {
     renderedLabel = label;
     const expired = state.owner !== null && state.timestamp > state.expiry;
     const inGrace = expired && !state.available;
-    const availability = state.available ? 'Available' : inGrace ? 'Expired · Grace Period' : 'Active';
+    const availability = state.available
+      ? expired ? 'Available for re-registration' : 'Available'
+      : inGrace ? 'Expired · Grace Period' : 'Active';
     searchStatus.textContent = label + '.gl1. ' + availability + '.';
     // Match GL1Names.GRACE_PERIOD. The exact final grace timestamp is still renewable.
     const graceEnd = state.expiry + 30n * 86400n;
     const card = resultCard(label, availability + ' · Read from the local registry');
     const rows = element('div', 'address-mappings', '');
     const fields = [
-      ['Annual price', formatL1(state.price)],
-      ['Owner', state.owner || 'No token exists'],
+      ...(state.available ? [] : [['Annual price', formatL1(state.price)]]),
+      [state.available && state.owner ? 'Previous owner' : 'Owner', state.owner || 'No token exists'],
       ['EVM resolution', state.resolved === zeroAddress ? 'No active EVM resolution (zero address)' : state.resolved],
       ['Expiry', state.owner === null ? 'No registration' : formatDate(state.expiry)],
       ...(state.owner === null ? [] : inGrace
@@ -553,7 +557,7 @@ document.addEventListener('DOMContentLoaded', () => {
       row.append(element('span', 'address-type-tag', title));
       const wrap = element('div', 'address-value-wrap', '');
       wrap.append(element('span', 'address-val', value));
-      if ((title === 'Owner' && state.owner) || (title === 'EVM resolution' && state.resolved !== zeroAddress)) {
+      if ((['Owner', 'Previous owner'].includes(title) && state.owner) || (title === 'EVM resolution' && state.resolved !== zeroAddress)) {
         const copy = element('button', 'btn-copy', 'Copy');
         copy.type = 'button';
         copy.addEventListener('click', async () => {

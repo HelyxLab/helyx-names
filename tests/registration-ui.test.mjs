@@ -21,7 +21,8 @@ test('registration duration selects an exact contract quote and restores the sub
   const source = readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
   const zero = '0x' + '0'.repeat(40);
   const session = { account: '0x' + 'a'.repeat(40), chainId: '0x7a69' };
-  const find = (root, predicate) => predicate(root) ? root : root.children.map(node => find(node, predicate)).find(Boolean);
+  const find = (root, predicate) => !root ? undefined
+    : predicate(root) ? root : root.children.map(node => find(node, predicate)).find(Boolean);
   const event = { preventDefault() {} };
   const unit = 10n ** 18n;
   const requestedYears = [];
@@ -29,6 +30,10 @@ test('registration duration selects an exact contract quote and restores the sub
   let commitOutcome = 'pending';
   let checks = 0;
   let countdownStarts = 0;
+  let registeredOwner = null;
+  let available = true;
+  let expiry = 0n;
+  let blockTime = 1n;
   async function openPage() {
     const results = new Element();
     const nav = new Element();
@@ -60,8 +65,8 @@ test('registration duration selects an exact contract quote and restores the sub
       localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange() {},
       createRegistry: async () => ({ snapshot: async () => ({
-        timestamp: 1n, blockNumber: 1n, idOf: async () => 1n, available: async () => true,
-        ownerOf: async () => null, resolve: async () => zero, expiries: async () => 0n,
+        timestamp: blockTime, blockNumber: 1n, idOf: async () => 1n, available: async () => available,
+        ownerOf: async () => registeredOwner, resolve: async () => zero, expiries: async () => expiry,
         rentPrice: async (label, years) => {
           assert.equal(label, 'lucas');
           requestedYears.push(years);
@@ -81,14 +86,16 @@ test('registration duration selects an exact contract quote and restores the sub
     });
     await new Promise(resolve => setImmediate(resolve));
     const form = find(results, node => node.className === 'set-address-form registration-form');
-    const panel = results.siblings.find(node => node.className === 'search-result-card');
+    const panel = results.siblings.find(node => node.className?.startsWith('search-result-card'));
     return { form, duration: find(form, node => node.children.length === 10),
       price: find(form, node => node.id === 'registration-price'),
       commit: find(form, node => node.type === 'submit'), panel, timers, searchStatus: nodes['search-status'],
-      toggle, nav, firstLink, media, document };
+      toggle, nav, firstLink, media, document, results };
   }
   const page = await openPage();
   assert.equal(page.searchStatus.textContent, 'lucas.gl1. Available.');
+  assert.equal(page.panel.className, 'search-result-card commitment-empty');
+  assert.equal(find(page.results, node => node.textContent === 'Annual price'), undefined);
   page.toggle.handlers.click();
   assert.equal(page.toggle.getAttribute('aria-expanded'), 'true');
   assert.equal(page.document.activeElement, page.firstLink);
@@ -116,6 +123,7 @@ test('registration duration selects an exact contract quote and restores the sub
   assert.equal(restored.duration.value, '5');
   assert.equal(restored.duration.disabled, true);
   assert.equal(restored.commit.disabled, true);
+  assert.equal(restored.panel.className, 'search-result-card');
 
   saved = { state: 'none' };
   commitOutcome = 'rejected';
@@ -154,4 +162,22 @@ test('registration duration selects an exact contract quote and restores the sub
   assert.match(uncertain.panel.children[0].textContent, /Submission outcome unknown/);
   assert.equal(uncertain.commit.disabled, true);
   assert.equal(uncertain.timers.size, 1);
+  assert.equal(uncertain.panel.className, 'search-result-card');
+
+  registeredOwner = '0x' + 'b'.repeat(40);
+  expiry = 100n;
+  blockTime = 100n + 30n * 86400n + 1n;
+  const expired = await openPage();
+  assert.equal(expired.searchStatus.textContent, 'lucas.gl1. Available for re-registration.');
+  assert(find(expired.results, node => node.textContent === 'Previous owner'));
+  assert.equal(find(expired.results, node => node.textContent === 'Owner'), undefined);
+  assert.equal(find(expired.results, node => node.textContent === 'Annual price'), undefined);
+  available = false;
+  blockTime--;
+  const grace = await openPage();
+  assert.equal(grace.searchStatus.textContent, 'lucas.gl1. Expired · Grace Period.');
+  assert(find(grace.results, node => node.textContent === 'Owner'));
+  blockTime = expiry;
+  const active = await openPage();
+  assert.equal(active.searchStatus.textContent, 'lucas.gl1. Active.');
 });
