@@ -16,7 +16,7 @@ const indexedAddress = value => '0x' + value.slice(2).padStart(64, '0');
 const topic = abi.eventIdentifiers['Transfer(address,address,uint256)'];
 const selector = abi.methodIdentifiers['safeTransferFrom(address,address,uint256)'];
 const input = selector + indexedAddress(owner).slice(2) + indexedAddress(recipient).slice(2) + tokenWord.slice(2);
-const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext',
+const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
   'validateRegistrationParameters', 'localRegistryRpc'];
 const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
@@ -73,6 +73,10 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
       if (failure === 'runtime') throw new Error('Runtime code mismatch');
       return { account: session.account, contract: registryAddress, chainId: '0x7a69',
         anchorBlockNumber: '0x10', anchorBlockHash: blockHash };
+    },
+    validateWalletTransactionContext: async context => {
+      if (failure === 'identity') throw new Error('Wallet and registry RPC histories differ');
+      return context;
     },
     validateRegistrationParameters: ({ label }) => ({ label: label.replace(/\.gl1$/, '') }),
     localRegistryRpc: async (method, params) => {
@@ -138,7 +142,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     state.now = timestamp;
     await assert.rejects(quote(), /expired/);
   }
-  for (const reason of ['chain', 'runtime', 'session', 'version']) {
+  for (const reason of ['chain', 'runtime', 'session', 'version', 'identity']) {
     reset();
     const accepted = await quote();
     failure = reason;

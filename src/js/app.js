@@ -2,7 +2,7 @@ import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration } from './registration.js';
-import { quoteAddressChange, submitAddressChange, recoverAddressChange } from './set-address.js';
+import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
 
@@ -562,7 +562,7 @@ document.addEventListener('DOMContentLoaded', () => {
         validationStarted = true;
         if (!validateDestination()) { destination.focus(); return; }
         if (managementSubmissionBlocked()) {
-          addressStatus.textContent = 'Check the pending operation before submitting another management transaction.';
+          validation.textContent = 'Check the pending operation before submitting another management transaction.';
           return;
         }
         addressBusy = true;
@@ -576,12 +576,16 @@ document.addEventListener('DOMContentLoaded', () => {
           if (!window.confirm(proposed.textContent + ' Local Anvil only; gas only.')) return;
           addressStatus.textContent = 'Local Anvil · Confirm the address update in your wallet.';
           const progress = await submitAddressChange(quote);
-          if (version === addressVersion) showAddressProgress(progress);
+          if (version === addressVersion) {
+            showAddressProgress(progress);
+            if (addressPending) validation.textContent = addressStatus.textContent;
+          }
         } catch (error) {
           if (version === addressVersion) {
-            addressPending = true;
+            addressPending = error instanceof PendingAddressChangeError;
+            validation.textContent = error.message;
             addressStatus.textContent = 'Local Anvil · ' + error.message;
-            checkAddress.hidden = false;
+            checkAddress.hidden = !addressPending;
           }
         } finally {
           addressBusy = false;

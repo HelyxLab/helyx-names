@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
-import { validateLocalTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 
 const addressPattern = /^0x[0-9a-f]{40}$/i;
 const hashPattern = /^0x[0-9a-f]{64}$/i;
@@ -9,6 +9,8 @@ const quantity = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const zero = '0x' + '0'.repeat(40);
 const word = value => BigInt(value).toString(16).padStart(64, '0');
 const key = context => 'helyx.local.set-address.v1:' + context.contract + ':' + context.account;
+
+export class PendingAddressChangeError extends Error {}
 
 export function validateResolvedAddress(value, current) {
   if (typeof value !== 'string' || !addressPattern.test(value)) throw new Error('Enter a 20-byte hexadecimal EVM address (0x followed by 40 hex digits).');
@@ -81,7 +83,7 @@ export async function submitAddressChange(accepted) {
   const context = await validateLocalTransactionContext();
   const session = getWalletSession();
   return navigator.locks.request(key(context), { ifAvailable: true }, async lock => {
-    if (!lock || read(context)) throw new Error('An address update is already pending. Check its status before retrying.');
+    if (!lock || read(context)) throw new PendingAddressChangeError('An address update is already pending. Check its status before retrying.');
     const quote = await quoteAddressChange(accepted.label, accepted.address);
     if (Object.keys(quote).some(field => quote[field] !== accepted[field])) throw new Error('Address update details changed. Review the change again.');
     const abi = await metadata();
@@ -91,7 +93,7 @@ export async function submitAddressChange(accepted) {
     const tx = { from: context.account, to: context.contract, chainId: '0x7a69', nonce, value: '0x0', data: input(record, abi) };
     // Simulation is required on the local Anvil RPC, which supports eth_call.
     await rpc('eth_call', [tx, 'latest']);
-    await validateLocalTransactionContext();
+    await validateWalletTransactionContext(context);
     sameSession(session);
     save(record);
     let hash;
@@ -100,12 +102,18 @@ export async function submitAddressChange(accepted) {
         localStorage.removeItem(key(context));
         throw new Error('Address update declined.');
       }
-      throw new Error('Address update submission outcome unknown. Check pending status before retrying.');
+      throw new PendingAddressChangeError('Address update submission outcome unknown. Check pending status before retrying.');
     }
-    if (typeof hash !== 'string' || !hashPattern.test(hash)) throw new Error('Invalid transaction hash. Check pending status before retrying.');
-    save({ ...record, hash: hash.toLowerCase() });
-    sameSession(session);
-    return recoverAddressChange();
+    if (typeof hash !== 'string' || !hashPattern.test(hash)) {
+      throw new PendingAddressChangeError('Invalid transaction hash. Check pending status before retrying.');
+    }
+    try {
+      save({ ...record, hash: hash.toLowerCase() });
+      sameSession(session);
+      return await recoverAddressChange();
+    } catch (error) {
+      throw new PendingAddressChangeError(error.message);
+    }
   });
 }
 

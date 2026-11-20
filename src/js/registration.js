@@ -1,7 +1,7 @@
 // Local commitment preparation/submission. Secrets go only to the loopback RPC.
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry } from './registry.js';
+import { createRegistry, verifyRegistryRuntime } from './registry.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -68,17 +68,28 @@ function isLocalChain(value) {
   return typeof value === 'string' && /^0x[0-9a-f]+$/i.test(value) && BigInt(value) === 31337n;
 }
 
-export async function validateRegistrationContext() {
+export function validateRegistrationContext() {
+  return validateContext();
+}
+
+async function validateContext(abi, expectedContext) {
   localEndpoint();
   const session = getWalletSession();
   if (!session.provider || typeof session.provider.request !== 'function'
     || !ADDRESS.test(session.account) || session.account.toLowerCase() === ZERO_ADDRESS) {
     throw new Error('Connect a disposable local EVM wallet account.');
   }
+  async function walletRead(method, params = []) {
+    try {
+      return await session.provider.request({ method, params });
+    } catch {
+      throw new Error('Wallet could not verify Local Anvil (' + method + '). Check the wallet RPC and retry.');
+    }
+  }
   async function checkWalletAndChain() {
     const [accounts, walletChain, rpcChain] = await Promise.all([
-      session.provider.request({ method: 'eth_accounts' }),
-      session.provider.request({ method: 'eth_chainId' }),
+      walletRead('eth_accounts'),
+      walletRead('eth_chainId'),
       rpc('eth_chainId', [])
     ]);
     const current = getWalletSession();
@@ -93,18 +104,60 @@ export async function validateRegistrationContext() {
   }
   await checkWalletAndChain();
   const block = await rpc('eth_getBlockByNumber', ['latest', false]);
-  if (!block || !HASH.test(block.hash) || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(block.number)) {
+  if (typeof block?.hash !== 'string' || !HASH.test(block.hash)
+    || typeof block.number !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(block.number)) {
     throw new Error('Local registration block unavailable.');
   }
   const contract = localRegistry.address.toLowerCase();
-  const code = await rpc('eth_getCode', [contract, { blockHash: block.hash, requireCanonical: true }]);
-  if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code) || /^0x(?:00)+$/i.test(code)) {
+  const blockNumber = block.number.toLowerCase();
+  const blockHash = block.hash.toLowerCase();
+  if (expectedContext && (expectedContext.account !== session.account.toLowerCase()
+    || expectedContext.contract !== contract || expectedContext.chainId !== CHAIN_ID)) {
+    throw new Error('Local transaction context changed. Review the action again.');
+  }
+  const code = await rpc('eth_getCode', [contract, { blockHash, requireCanonical: true }]);
+  if (abi) {
+    await verifyRegistryRuntime(code, abi.runtimeCodeSha256, 'Local RPC');
+  } else if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code) || /^0x(?:00)+$/i.test(code)) {
     throw new Error('Local registry bytecode is missing.');
+  }
+  if (expectedContext) {
+    // Pin both queries to the same height. Recheck hashes after the wallet's
+    // numeric block-tag code read, which is supported by wallets without EIP-1898.
+    const validateBlockNumber = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
+    async function checkWalletBlock(tag) {
+      const walletBlock = await walletRead('eth_getBlockByNumber', [tag, false]);
+      if (!walletBlock) throw new Error('Wallet does not have the Local Anvil block yet. Check its RPC and retry.');
+      if (typeof walletBlock.number !== 'string' || !validateBlockNumber.test(walletBlock.number)) {
+        throw new Error('Wallet returned an invalid Local Anvil block number.');
+      }
+      if (tag === 'latest' && BigInt(walletBlock.number) < BigInt(blockNumber)) {
+        // A wallet can cache "latest" while still serving the current block by height.
+        const localBlock = await rpc('eth_getBlockByNumber', [walletBlock.number, false]);
+        if (typeof walletBlock.hash !== 'string' || !HASH.test(walletBlock.hash)
+          || typeof localBlock?.hash !== 'string' || localBlock.hash.toLowerCase() !== walletBlock.hash.toLowerCase()) {
+          throw new Error('Wallet and registry RPC have different Local Anvil block histories.');
+        }
+        return checkWalletBlock(blockNumber);
+      }
+      if (walletBlock.number.toLowerCase() !== blockNumber) {
+        throw new Error('Wallet and registry RPC are at different block heights. Check the wallet RPC and retry.');
+      }
+      if (typeof walletBlock.hash !== 'string' || walletBlock.hash.toLowerCase() !== blockHash) {
+        throw new Error('Wallet and registry RPC have different Local Anvil block histories.');
+      }
+    }
+    await checkWalletBlock('latest');
+    await verifyRegistryRuntime(await walletRead('eth_getCode', [contract, blockNumber]), abi.runtimeCodeSha256, 'Wallet RPC');
+    const checkpoint = { anchorBlockNumber: blockNumber, anchorBlockHash: blockHash };
+    const anchors = expectedContext.anchorBlockNumber === blockNumber && expectedContext.anchorBlockHash === blockHash
+      ? [checkpoint] : [checkpoint, expectedContext];
+    await Promise.all([checkWalletBlock(blockNumber), ...anchors.map(verifyAnchor)]);
   }
   await checkWalletAndChain();
   return Object.freeze({
     account: session.account.toLowerCase(), chainId: CHAIN_ID, contract,
-    anchorBlockNumber: block.number.toLowerCase(), anchorBlockHash: block.hash.toLowerCase()
+    anchorBlockNumber: blockNumber, anchorBlockHash: blockHash
   });
 }
 
@@ -157,8 +210,8 @@ function storedRecord(context) {
 
 async function verifyAnchor(record) {
   const block = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
-  if (!block || block.hash?.toLowerCase() !== record.anchorBlockHash.toLowerCase()) {
-    throw new Error('Local chain was reset or reorganized. Pending registration requires review.');
+  if (typeof block?.hash !== 'string' || block.hash.toLowerCase() !== record.anchorBlockHash.toLowerCase()) {
+    throw new Error('Local chain was reset or reorganized, or the block is unavailable. Review the action before retrying.');
   }
 }
 
@@ -222,19 +275,17 @@ async function metadata() {
 }
 
 async function verifyRuntimeCode(record, abi) {
-  const code = await rpc('eth_getCode', [record.contract, 'latest']);
-  if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code)) throw new Error('Invalid local registry code.');
-  const bytes = Uint8Array.from(code.slice(2).match(/../g), byte => parseInt(byte, 16));
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  const fingerprint = '0x' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-  if (fingerprint !== abi.runtimeCodeSha256) throw new Error('Local contract code does not match the GL1Names build.');
+  await verifyRegistryRuntime(await rpc('eth_getCode', [record.contract, 'latest']), abi.runtimeCodeSha256, 'Local RPC');
 }
 
-// Shared preflight for local-only wallet writes.
 export async function validateLocalTransactionContext() {
-  const context = await validateRegistrationContext();
-  await verifyRuntimeCode(context, await metadata());
-  return context;
+  return validateContext(await metadata());
+}
+
+// Only signing needs the wallet's block and bytecode queries.
+export async function validateWalletTransactionContext(expectedContext) {
+  if (!expectedContext) throw new Error('Missing local transaction context. Review the action again.');
+  return validateContext(await metadata(), expectedContext);
 }
 
 export { rpc as localRegistryRpc };
@@ -271,9 +322,7 @@ export async function submitCommitment(parameters) {
     const commitment = await calculateCommitment(record, abi);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local account nonce.');
-    const current = await validateRegistrationContext();
-    if (current.account !== record.account || current.contract !== record.contract) throw new Error('Registration context changed.');
-    await verifyAnchor(record);
+    await validateWalletTransactionContext(record);
     const requesting = { ...record, commitment, commitNonce: nonce, commitState: 'requesting' };
     assertSession(session);
     save(requesting);
@@ -415,7 +464,7 @@ export async function completeRegistration(acceptedQuote) {
     if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient local balance for the registration price and gas.');
     // Simulate against the current commitment and price before opening the wallet.
     await rpc('eth_estimateGas', [transaction]);
-    await validateRegistrationContext();
+    await validateWalletTransactionContext(record);
     assertSession(session);
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price } };
     save(pending);

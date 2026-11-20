@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
-import { validateLocalTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 
 const YEAR = 365n * 86400n;
 const GRACE = 30n * 86400n;
@@ -111,7 +111,7 @@ export async function submitRenewal(accepted) {
       throw new Error('Local renewal simulation failed. Check the network, funds, and current quote.');
     }
     requireSameQuote(accepted, await quoteAt(context, label, numYears));
-    const freshContext = await validateLocalTransactionContext();
+    const freshContext = await validateWalletTransactionContext(context);
     assertSession(session);
     if (freshContext.account !== context.account || freshContext.contract !== context.contract) {
       throw new Error('Renewal context changed. Review a fresh quote.');

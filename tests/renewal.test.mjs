@@ -15,7 +15,7 @@ const blockHash = '0x' + 'e'.repeat(64);
 const selector = abi.methodIdentifiers['renew(string,uint256,uint256)'];
 const event = abi.eventIdentifiers['NameRenewed(uint256,string,uint256)'];
 const stub = 'data:text/javascript,' + encodeURIComponent(
-  ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext',
+  ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
     'validateRegistrationParameters', 'localRegistryRpc'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
 );
 const moduleSource = source
@@ -59,6 +59,10 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
     validateLocalTransactionContext: async () => {
       if (fail === 'chain') throw Error('Wrong chain');
       return { account: session.account, contract, chainId: '0x7a69', anchorBlockNumber: '0x10', anchorBlockHash: blockHash };
+    },
+    validateWalletTransactionContext: async context => {
+      if (fail === 'identity') throw Error('Wallet and registry RPC histories differ');
+      return context;
     },
     validateRegistrationParameters: ({ label, numYears }) => {
       if (!Number.isInteger(numYears) || numYears < 1 || numYears > 10) throw Error('Invalid duration');
@@ -133,7 +137,7 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
     await assert.rejects(api.submitRenewal(accepted), /quote changed/);
     assert.equal(sends, 0);
   }
-  for (const failure of ['funds', 'simulate', 'chain', 'session']) {
+  for (const failure of ['funds', 'simulate', 'chain', 'session', 'identity']) {
     reset();
     const accepted = await quote();
     fail = failure;

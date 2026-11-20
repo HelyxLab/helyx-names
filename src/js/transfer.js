@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
-import { validateLocalTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -124,7 +124,7 @@ export async function submitTransfer(accepted) {
       throw new Error('Safe transfer simulation failed. Check the name’s ownership and expiry. A recipient contract must accept ERC-721 tokens.');
     }
     requireSameQuote(accepted, await quoteAt(context, label, recipient));
-    const fresh = await validateLocalTransactionContext();
+    const fresh = await validateWalletTransactionContext(context);
     if (fresh.account !== context.account || fresh.contract !== context.contract) {
       throw new Error('Transfer context changed. Review and confirm the recipient again.');
     }

@@ -3,6 +3,21 @@ const UINT256_MAX = (1n << 256n) - 1n;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const NONEXISTENT_TOKEN = '0x7e273289';
 
+export async function verifyRegistryRuntime(code, expectedFingerprint, source) {
+  if (typeof expectedFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/i.test(expectedFingerprint)) {
+    throw new Error('Missing or invalid GL1Names runtime fingerprint.');
+  }
+  if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code) || /^0x(?:00)+$/i.test(code)) {
+    throw new Error(source + ' has no valid registry bytecode at the configured address.');
+  }
+  const bytes = Uint8Array.from(code.slice(2).match(/../g), byte => parseInt(byte, 16));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const fingerprint = '0x' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  if (fingerprint !== expectedFingerprint.toLowerCase()) {
+    throw new Error(source + ' returned runtime code that does not match the GL1Names build.');
+  }
+}
+
 function uint(value) {
   if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) {
     throw new TypeError('Use a BigInt or safe integer for uint256 values.');
@@ -64,7 +79,7 @@ export async function createRegistry({
     credentials: 'omit'
   });
   if (!metadataResponse.ok) throw new Error('Registry ABI metadata could not be loaded.');
-  const { methodIdentifiers } = await metadataResponse.json();
+  const { methodIdentifiers, runtimeCodeSha256 } = await metadataResponse.json();
   const signatures = {
     available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
     idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)',
@@ -111,9 +126,7 @@ export async function createRegistry({
     // EIP-1898 pins code and calls to the same canonical block, including across reorgs.
     const blockRef = { blockHash: block.hash, requireCanonical: true };
     const code = await rpc('eth_getCode', [address, blockRef]);
-    if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(code) || /^0x(?:00)+$/i.test(code)) {
-      throw new Error('No deployed registry bytecode at the configured address.');
-    }
+    await verifyRegistryRuntime(code, runtimeCodeSha256, 'Registry RPC');
     await verifyChain();
 
     async function read(method, args) {
