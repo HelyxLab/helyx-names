@@ -21,7 +21,7 @@ const stub = 'data:text/javascript,' + encodeURIComponent(
 );
 const moduleSource = source
   .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
-    'import ' + bindings + ' from ' + JSON.stringify(path === './transaction-coordination.js' ? new URL(path, sourceUrl).href : stub) + ';')
+    'import ' + bindings + ' from ' + JSON.stringify(['./transaction-coordination.js', './transaction-recovery.js'].includes(path) ? new URL(path, sourceUrl).href : stub) + ';')
   .replace('import.meta.url', JSON.stringify(sourceUrl.href));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(moduleSource);
 
@@ -72,15 +72,17 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
     },
     localRegistryRpc: async (method, params) => {
       switch (method) {
-        case 'eth_getTransactionCount': return '0x2';
+        case 'eth_getTransactionCount': return typeof params[1] === 'object' && mined && tx ? '0x3' : '0x2';
         case 'eth_getBalance': return fail === 'funds' ? '0x0' : '0x1000000000000000000';
         case 'eth_call':
           assert.equal(params[0].from, session.account);
           if (fail === 'simulate') throw Error('Revert');
           if (fail === 'session') session = { ...session };
           return '0x';
-        case 'eth_getBlockByNumber': return { hash: blockHash, timestamp: '0x' + state.now.toString(16) };
-        case 'eth_getLogs': return mined && tx ? [{ transactionHash: hash }] : [];
+        case 'eth_getBlockByNumber': return {
+          number: params[0] === 'latest' ? '0x11' : params[0], hash: blockHash,
+          timestamp: '0x' + state.now.toString(16), transactions: mined && tx ? [tx] : []
+        };
         case 'eth_getTransactionByHash': return tx;
         case 'eth_getTransactionReceipt': {
           if (!mined) return null;
@@ -168,7 +170,10 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
   reset();
   fail = 'unknown';
   await assert.rejects(api.submitRenewal(await quote()), /unresolved/);
-  assert.equal((await reloaded.recoverRenewal()).state, 'success');
+  const unresolved = await reloaded.recoverRenewal();
+  assert.equal(unresolved.state, 'unknown');
+  assert.match(unresolved.detail, /submitted nonce could not be verified/);
+  assert.equal(storage.size, 1);
   assert.equal(sends, 1);
   reset();
   receipt = '0x0';

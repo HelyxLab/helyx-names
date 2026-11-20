@@ -1,5 +1,5 @@
 /* EIP-6963 discovery and EIP-1193 account/network access. */
-import { walletNetworkMode } from './registry.local.js';
+import { localRegistry, walletNetworkMode } from './registry.local.js';
 let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
 const sessionEvents = new EventTarget();
 
@@ -90,7 +90,8 @@ document.addEventListener('DOMContentLoaded', () => {
     network.title = account && chain !== target.chainId ? 'Required network: ' + networkRequirement + '. Open wallet controls to switch.' : '';
     switchButton.hidden = !account || chain === target.chainId;
     switchButton.disabled = busy;
-    switchButton.textContent = needsAdd ? 'Add ' + target.chainName : 'Switch to ' + target.chainName;
+    switchButton.textContent = local ? 'Add / Switch to Local Anvil'
+      : needsAdd ? 'Add ' + target.chainName : 'Switch to ' + target.chainName;
     options.replaceChildren();
     const choices = [...wallets.values()];
     if (!choices.length && window.ethereum && typeof window.ethereum.request === 'function') {
@@ -262,11 +263,89 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function checkLocalRpc() {
+    let endpoint;
+    try { endpoint = new URL(localRegistry.rpcUrl); } catch { /* Invalid configuration. */ }
+    if (endpoint?.href !== new URL(target.rpcUrls[0]).href || localRegistry.chainId !== 31337n) {
+      return 'Local Anvil must use http://127.0.0.1:8545 and chain ID 31337.';
+    }
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+        credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(5000)
+      });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      const rpcChain = parseChain(result?.result);
+      if (result?.jsonrpc !== '2.0' || result.id !== 1 || result.error || !rpcChain) throw new Error();
+      if (rpcChain !== target.chainId) return 'The local RPC reports the wrong chain ID. Start Anvil on chain 31337.';
+      return '';
+    } catch {
+      return 'Local Anvil RPC is unavailable. Start Anvil at http://127.0.0.1:8545 and try again.';
+    }
+  }
+
+  async function configureLocalNetwork(provider, connectedAccount) {
+    const current = () => selected === provider && account === connectedAccount;
+    const manual = 'Add a custom network in your wallet: Local Anvil · chain ID 31337 · RPC http://127.0.0.1:8545 · ETH (18 decimals). Then select it.';
+    let operation;
+    async function requestNetwork(adding) {
+      operation = adding ? 'Adding Local Anvil' : 'Switching to Local Anvil';
+      status.textContent = 'Checking the Local Anvil RPC…';
+      const failure = await checkLocalRpc();
+      if (!current()) return false;
+      if (failure) {
+        status.textContent = failure;
+        return false;
+      }
+      status.textContent = adding ? 'Confirm adding Local Anvil in your wallet.' : 'Confirm switching to Local Anvil in your wallet.';
+      await provider.request(adding
+        ? { method: 'wallet_addEthereumChain', params: [target] }
+        : { method: 'wallet_switchEthereumChain', params: [{ chainId: target.chainId }] });
+      return current();
+    }
+
+    try {
+      let added = false;
+      try {
+        if (!await requestNetwork(false)) return;
+      } catch (error) {
+        const codes = errorCodes(error);
+        if (!current() || codes.includes(4001) || !codes.includes(4902)) throw error;
+        if (!await requestNetwork(true)) return;
+        added = true;
+      }
+      await refresh(provider);
+      if (added && current() && chain !== target.chainId) {
+        if (!await requestNetwork(false)) return;
+        await refresh(provider);
+      }
+      if (current() && chain !== target.chainId) status.textContent = 'The wallet is still on another network. ' + manual;
+    } catch (error) {
+      if (!current()) return;
+      showError(error, operation);
+      if (!errorCodes(error).some(code => [4001, 4100, 4900, 4901, -32002].includes(code))) {
+        status.textContent += ' ' + manual;
+      }
+    }
+  }
+
   switchButton.addEventListener('click', async () => {
     if (busy || !selected || !account) return;
     const provider = selected;
     const adding = needsAdd;
     busy = true;
+    if (local) {
+      render();
+      try {
+        await configureLocalNetwork(provider, account);
+      } finally {
+        busy = false;
+        render();
+      }
+      return;
+    }
     status.textContent = adding ? 'Confirm adding ' + networkRequirement + ' in your wallet.' : 'Confirm switching to ' + networkRequirement + ' in your wallet.';
     render();
     try {

@@ -22,7 +22,7 @@ const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
   .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
-    'import ' + bindings + ' from ' + JSON.stringify(path === './transaction-coordination.js' ? new URL(path, sourceUrl).href : stub) + ';')
+    'import ' + bindings + ' from ' + JSON.stringify(['./transaction-coordination.js', './transaction-recovery.js'].includes(path) ? new URL(path, sourceUrl).href : stub) + ';')
   .replace('import.meta.url', JSON.stringify(sourceUrl.href)));
 
 test('local safe transfers, receiver callbacks, and receipt recovery', async t => {
@@ -82,7 +82,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     validateRegistrationParameters: ({ label }) => ({ label: label.replace(/\.gl1$/, '') }),
     localRegistryRpc: async (method, params) => {
       switch (method) {
-        case 'eth_getTransactionCount': return '0x2';
+        case 'eth_getTransactionCount': return typeof params[1] === 'object' && mined && transaction ? '0x3' : '0x2';
         case 'eth_call':
           assert.equal(params[0].from, owner);
           assert.equal(params[0].data, input);
@@ -92,9 +92,11 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
           if (failure === 'session') session = { ...session, account: forwarded };
           if (failure === 'version') state.version++;
           return '0x';
-        case 'eth_getBlockByNumber': return { hash: blockHash };
+        case 'eth_getBlockByNumber': return {
+          number: params[0] === 'latest' ? '0x11' : params[0], hash: blockHash,
+          timestamp: '0x' + state.now.toString(16), transactions: mined && transaction ? [transaction] : []
+        };
         case 'eth_getTransactionByHash': return transaction;
-        case 'eth_getLogs': return mined && transaction ? [{ ...transferLog(), transactionHash: hash }] : [];
         case 'eth_getTransactionReceipt':
           if (!mined) return null;
           return { transactionHash: hash, from: owner, to: registryAddress, blockNumber: '0x11',

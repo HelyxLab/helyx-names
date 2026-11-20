@@ -3,6 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
+import { createRecoveryBudget, recoverTransaction, recheckRecovery } from './transaction-recovery.js';
 
 const addressPattern = /^0x[0-9a-f]{40}$/i;
 const hashPattern = /^0x[0-9a-f]{64}$/i;
@@ -47,7 +48,8 @@ function read(context) {
     || typeof record.address !== 'string' || !addressPattern.test(record.address) || record.address === zero
     || typeof record.nonce !== 'string' || !quantity.test(record.nonce)
     || typeof record.anchorBlockNumber !== 'string' || !quantity.test(record.anchorBlockNumber)
-    || !hashPattern.test(record.anchorBlockHash) || (record.hash !== null && !hashPattern.test(record.hash))) {
+    || !hashPattern.test(record.anchorBlockHash) || (record.hash !== null && !hashPattern.test(record.hash))
+    || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))) {
     throw new Error('Saved address update does not match the local wallet and contract.');
   }
   return record;
@@ -133,47 +135,39 @@ export async function reconcileAddressUnderLock(context, session, settle = true)
   sameSession(session);
   const record = read(context);
   if (!record) return { state: 'none' };
-  const anchor = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
-  if (anchor?.hash?.toLowerCase() !== record.anchorBlockHash) throw new Error('Local chain reset or reorganized. Address update requires review.');
-  const abi = await metadata();
-  const registry = await reader(context);
-  const id = await registry.idOf(record.label);
-  const topic = abi.eventIdentifiers['AddrChanged(uint256,address)'];
-  let hash = record.hash;
-  if (!hash) {
-    const logs = await rpc('eth_getLogs', [{ address: record.contract, fromBlock: record.anchorBlockNumber,
-      toBlock: 'latest', topics: [topic, '0x' + word(id)] }]);
-    if (!Array.isArray(logs)) throw new Error('Invalid address event response.');
-    const matches = logs.filter(log => log.data?.toLowerCase() === '0x' + record.address.slice(2).padStart(64, '0'));
-    if (matches.length > 1) throw new Error('Multiple address updates require review.');
-    hash = matches[0]?.transactionHash;
+  const budget = createRecoveryBudget(rpc);
+  const abi = await budget.read(0, metadata);
+  const result = await recoverTransaction(budget.request, record, { ...record, input: input(record, abi), value: 0n });
+  const { state, hash, receipt } = result;
+  const summary = { label: record.label, hash, state, detail: result.detail };
+  sameSession(session);
+  if (state === 'pending' || state === 'unknown') {
+    if (settle && result.originalVerified && record.nonceVerified !== true) {
+      assertPendingRecordUnchanged(read, record);
+      save({ ...record, nonceVerified: true });
+    }
+    return summary;
   }
-  const summary = { label: record.label, hash };
-  if (!hash) { sameSession(session); return { ...summary, state: 'unknown' }; }
-  const tx = await rpc('eth_getTransactionByHash', [hash]);
-  if (tx && (tx.hash?.toLowerCase() !== hash.toLowerCase() || tx.from?.toLowerCase() !== record.account
-    || tx.to?.toLowerCase() !== record.contract || tx.input?.toLowerCase() !== input(record, abi)
-    || BigInt(tx.value) !== 0n || BigInt(tx.nonce) !== BigInt(record.nonce) || BigInt(tx.chainId) !== 31337n)) {
-    throw new Error('Address update transaction does not match the saved change.');
+  let final;
+  if (state === 'success') {
+    final = await budget.read(20, async () => {
+      const snapshot = await (await reader(context)).snapshot();
+      const id = await snapshot.idOf(record.label);
+      const topic = abi.eventIdentifiers['AddrChanged(uint256,address)'];
+      if (!Array.isArray(receipt.logs) || receipt.logs.filter(log =>
+        log.address?.toLowerCase() === record.contract && log.removed !== true && log.topics?.length === 2
+        && log.topics[0]?.toLowerCase() === topic && log.topics[1]?.toLowerCase() === '0x' + word(id)
+        && log.data?.toLowerCase() === '0x' + record.address.slice(2).padStart(64, '0')).length !== 1) {
+        throw new Error('Matching AddrChanged event missing.');
+      }
+      const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
+      return { owner, resolved, expiry: expiry.toString() };
+    });
   }
-  const receipt = await rpc('eth_getTransactionReceipt', [hash]);
-  if (!receipt) { sameSession(session); return { ...summary, state: tx ? 'pending' : 'unknown' }; }
-  const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
-  if (!tx || receipt.transactionHash?.toLowerCase() !== hash.toLowerCase() || receipt.from?.toLowerCase() !== record.account
-    || receipt.to?.toLowerCase() !== record.contract || !block || block.hash?.toLowerCase() !== receipt.blockHash?.toLowerCase()
-    || tx.blockHash?.toLowerCase() !== receipt.blockHash?.toLowerCase()) throw new Error('Invalid canonical address update receipt.');
-  if (receipt.status !== '0x0' && receipt.status !== '0x1') throw new Error('Invalid address receipt status.');
-  if (receipt.status === '0x1' && (!Array.isArray(receipt.logs) || receipt.logs.filter(log =>
-    log.address?.toLowerCase() === record.contract && log.removed !== true && log.topics?.length === 2
-    && log.topics[0]?.toLowerCase() === topic && log.topics[1]?.toLowerCase() === '0x' + word(id)
-    && log.data?.toLowerCase() === '0x' + record.address.slice(2).padStart(64, '0')).length !== 1)) {
-    throw new Error('Matching AddrChanged event missing.');
-  }
-  const snapshot = await registry.snapshot();
-  const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
-  await validateLocalTransactionContext();
+  await budget.read(8, validateLocalTransactionContext);
+  await recheckRecovery(budget.request, record, result);
   sameSession(session);
   assertPendingRecordUnchanged(read, record);
   if (settle) localStorage.removeItem(key(context));
-  return { ...summary, state: receipt.status === '0x1' ? 'success' : 'reverted', owner, resolved, expiry: expiry.toString() };
+  return { ...summary, ...final };
 }

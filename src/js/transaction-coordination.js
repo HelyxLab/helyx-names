@@ -4,7 +4,7 @@ const operations = {
     prefix: 'helyx.local.registration.v1:0x7a69:',
     inspect: async (context, session) => (await import('./registration.js')).reconcileRegistrationUnderLock(context, session, false),
     settled: ['none', 'prepared', 'rejected', 'reverted', 'waiting', 'committed', 'expired', 'cancelled', 'inactive',
-      'registered', 'revealReverted']
+      'registered', 'revealReverted', 'transactionCancelled', 'revealCancelled']
   },
   address: {
     label: 'address update',
@@ -63,7 +63,7 @@ export async function assertNoOtherPendingTransactions(context, session, current
       throw new Error('Browser storage is unavailable. Enable storage before submitting a transaction.');
     }
     if (raw === null) continue;
-    const settled = config.settled ?? ['none', 'success', 'reverted'];
+    const settled = config.settled ?? ['none', 'success', 'reverted', 'transactionCancelled'];
     try {
       const progress = await config.inspect(context, session);
       if (settled.includes(progress.state)) continue;

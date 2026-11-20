@@ -1,0 +1,151 @@
+const HASH = /^0x[0-9a-f]{64}$/i;
+const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
+const SEARCH_BLOCKS = 16n;
+const REQUEST_LIMIT = 56;
+const TIME_LIMIT = 5000;
+
+export function createRecoveryBudget(rpc) {
+  const deadline = performance.now() + TIME_LIMIT;
+  let remaining = REQUEST_LIMIT;
+  // Fixed-size snapshot and context reads reserve their RPC count as a group.
+  // Only read operations may run through this budget.
+  async function read(count, action) {
+    const error = new Error('Recovery search budget reached. Check pending status again.');
+    const time = deadline - performance.now();
+    if (time <= 0 || count > remaining) throw error;
+    remaining -= count;
+    let timer;
+    try {
+      const result = await Promise.race([
+        new Promise((_, reject) => { timer = setTimeout(() => reject(error), time); }),
+        action()
+      ]);
+      if (performance.now() >= deadline) throw error;
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { read, request: (...args) => read(1, () => rpc(...args)) };
+}
+
+function sameQuantity(value, expected) {
+  return typeof value === 'string' && QUANTITY.test(value) && BigInt(value) === BigInt(expected);
+}
+
+function matchesSender(tx, record, nonce) {
+  return tx?.from?.toLowerCase() === record.account && sameQuantity(tx.nonce, nonce)
+    && sameQuantity(tx.chainId, record.chainId);
+}
+
+async function verifyBlock(request, number, hash) {
+  const block = await request('eth_getBlockByNumber', [number, false]);
+  if (!HASH.test(hash) || !sameQuantity(block?.number, number) || block.hash?.toLowerCase() !== hash.toLowerCase()) {
+    throw new Error('Local chain reset, reorganized, or block unavailable. Check pending status again.');
+  }
+  return block;
+}
+
+export function verifyRecoveryAnchor(request, record) {
+  return verifyBlock(request, record.anchorBlockNumber, record.anchorBlockHash);
+}
+
+export async function recheckRecovery(request, record, result) {
+  await verifyRecoveryAnchor(request, record);
+  if (result.block) await verifyBlock(request, result.block.number, result.block.hash);
+}
+
+async function canonicalReceipt(request, record, tx, receipt, foundBlock) {
+  if (!receipt) return null;
+  if (!tx || !HASH.test(receipt.blockHash) || !QUANTITY.test(receipt.blockNumber)
+    || BigInt(receipt.blockNumber) < BigInt(record.anchorBlockNumber)
+    || tx.blockHash?.toLowerCase() !== receipt.blockHash.toLowerCase()
+    || receipt.transactionHash?.toLowerCase() !== tx.hash.toLowerCase()
+    || receipt.from?.toLowerCase() !== tx.from.toLowerCase()
+    || receipt.to?.toLowerCase() !== tx.to?.toLowerCase()
+    || !['0x0', '0x1'].includes(receipt.status)) {
+    throw new Error('Invalid transaction receipt. Check pending status again.');
+  }
+  if (foundBlock) {
+    if (!sameQuantity(receipt.blockNumber, foundBlock.number) || receipt.blockHash.toLowerCase() !== foundBlock.hash.toLowerCase()) {
+      throw new Error('Replacement receipt does not match the canonical block.');
+    }
+    return foundBlock;
+  }
+  const block = await request('eth_getBlockByNumber', [receipt.blockNumber, false]);
+  if (!sameQuantity(block?.number, receipt.blockNumber) || !HASH.test(block.hash)) {
+    throw new Error('Transaction receipt block unavailable.');
+  }
+  return block.hash.toLowerCase() === receipt.blockHash.toLowerCase() ? block : null;
+}
+
+export async function recoverTransaction(request, record, { hash, nonce, input, value, nonceVerified }) {
+  await verifyRecoveryAnchor(request, record);
+  const matchesIntent = tx => matchesSender(tx, record, nonce) && tx.to?.toLowerCase() === record.contract
+    && tx.input?.toLowerCase() === input && sameQuantity(tx.value, value);
+  const original = hash ? await request('eth_getTransactionByHash', [hash]) : null;
+  if (original && (original.hash?.toLowerCase() !== hash || !matchesIntent(original))) {
+    throw new Error('Wallet transaction does not match the saved intent.');
+  }
+  const pending = { state: original ? 'pending' : 'unknown', hash, originalVerified: Boolean(original) };
+  const nonceBound = Boolean(original || (hash && nonceVerified === true));
+  const unverifiedSubmission = { ...pending, detail: 'Check the original transaction in your wallet. Its submitted nonce could not be verified.' };
+  if (original) {
+    const receipt = await request('eth_getTransactionReceipt', [hash]);
+    const block = await canonicalReceipt(request, record, original, receipt);
+    if (block) return { state: receipt.status === '0x1' ? 'success' : 'reverted', hash, receipt, block };
+  }
+
+  // A requested nonce does not identify an ambiguous wallet payment.
+  if (!hash && BigInt(value) > 0n) return unverifiedSubmission;
+  const head = await request('eth_getBlockByNumber', ['latest', false]);
+  if (!HASH.test(head?.hash) || !QUANTITY.test(head?.number)) throw new Error('Canonical recovery head unavailable.');
+  const anchor = BigInt(record.anchorBlockNumber);
+  const height = BigInt(head.number);
+  if (height < anchor) throw new Error('Recovery head is behind the saved anchor.');
+  const blockRef = { blockHash: head.hash, requireCanonical: true };
+  const count = await request('eth_getTransactionCount', [record.account, blockRef]);
+  if (!QUANTITY.test(count)) throw new Error('Invalid mined nonce response.');
+  if (BigInt(count) <= BigInt(nonce)) {
+    if (original && nonceVerified !== true) await verifyRecoveryAnchor(request, record);
+    return pending;
+  }
+
+  let expectedHash = head.hash;
+  for (let number = height; number >= anchor && height - number < SEARCH_BLOCKS; number--) {
+    const tag = '0x' + number.toString(16);
+    const block = await request('eth_getBlockByNumber', [tag, true]);
+    if (!sameQuantity(block?.number, tag) || block.hash?.toLowerCase() !== expectedHash.toLowerCase()
+      || !Array.isArray(block.transactions) || block.transactions.some(tx => !HASH.test(tx?.hash))) {
+      throw new Error('Canonical recovery block unavailable.');
+    }
+    const candidates = block.transactions.filter(tx => tx.from?.toLowerCase() === record.account && sameQuantity(tx.nonce, nonce));
+    if (candidates.length > 1) throw new Error('Conflicting transactions in recovery block.');
+    const [tx] = candidates;
+    if (tx) {
+      if (!matchesSender(tx, record, nonce)) return pending;
+      const exact = matchesIntent(tx);
+      const identified = nonceBound || (hash && tx.hash.toLowerCase() === hash);
+      if (BigInt(value) > 0n && !identified) return unverifiedSubmission;
+      // Require an observed original nonce binding before accepting a wallet cancellation.
+      const selfSend = nonceBound && tx.hash.toLowerCase() !== hash
+        && tx.to?.toLowerCase() === record.account && tx.input === '0x' && sameQuantity(tx.value, 0n);
+      if (!exact && !selfSend) return pending;
+      const receipt = await request('eth_getTransactionReceipt', [tx.hash]);
+      if (!await canonicalReceipt(request, record, tx, receipt, block)) return pending;
+      if (receipt.status === '0x0' && !identified) return unverifiedSubmission;
+      if (!exact) {
+        if (receipt.status !== '0x1' || !sameQuantity(receipt.gasUsed, 21000n)
+          || !Array.isArray(receipt.logs) || receipt.logs.length !== 0
+          || await request('eth_getCode', [record.account, { blockHash: block.hash, requireCanonical: true }]) !== '0x') return pending;
+      }
+      await verifyBlock(request, head.number, head.hash);
+      const state = exact ? (receipt.status === '0x1' ? 'success' : 'reverted') : 'transactionCancelled';
+      return { state, hash: tx.hash.toLowerCase(), receipt, block };
+    }
+    if (number === anchor) break;
+    if (!HASH.test(block.parentHash)) throw new Error('Canonical recovery parent unavailable.');
+    expectedHash = block.parentHash;
+  }
+  return pending;
+}

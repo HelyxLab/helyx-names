@@ -3,6 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
+import { createRecoveryBudget, recoverTransaction, recheckRecovery } from './transaction-recovery.js';
 
 const YEAR = 365n * 86400n;
 const GRACE = 30n * 86400n;
@@ -39,6 +40,7 @@ function read(context) {
   if (!record || record.account !== context.account || record.contract !== context.contract
     || record.chainId !== CHAIN || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
     || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))
+    || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))
     || ![record.id, record.version, record.price, record.expiry].every(value =>
       typeof value === 'string' && UINT.test(value) && BigInt(value) < (1n << 256n))
     || record.price === '0' || !ADDRESS.test(record.owner)
@@ -145,41 +147,20 @@ export async function submitRenewal(accepted) {
   });
 }
 
-function matchesTransaction(tx, record, abi, hash) {
-  return tx?.hash?.toLowerCase() === hash.toLowerCase() && tx.from?.toLowerCase() === record.account
-    && tx.to?.toLowerCase() === record.contract && tx.input?.toLowerCase() === calldata(record, abi)
-    && typeof tx.chainId === 'string' && QUANTITY.test(tx.chainId) && BigInt(tx.chainId) === 31337n
-    && BigInt(tx.nonce) === BigInt(record.nonce) && BigInt(tx.value) === BigInt(record.price);
-}
-
-async function reconcile(record, abi, session, settle = true) {
-  const anchor = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
-  if (anchor?.hash?.toLowerCase() !== record.anchorBlockHash) throw new Error('Local chain history changed. Check the saved renewal before retrying.');
-  const topics = [abi.topic, '0x' + word(record.id)];
-  let hash = record.hash;
-  let tx = hash ? await rpc('eth_getTransactionByHash', [hash]) : null;
-  if (!tx) {
-    const logs = await rpc('eth_getLogs', [{ address: record.contract, fromBlock: record.anchorBlockNumber, toBlock: 'latest', topics }]);
-    if (!Array.isArray(logs)) throw new Error('Invalid renewal history response.');
-    for (const candidate of new Set(logs.map(log => log.transactionHash).filter(value => typeof value === 'string' && HASH.test(value)))) {
-      const candidateTx = await rpc('eth_getTransactionByHash', [candidate]);
-      if (matchesTransaction(candidateTx, record, abi, candidate)) { hash = candidate; tx = candidateTx; break; }
-    }
-  }
+async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc)) {
+  const result = await recoverTransaction(budget.request, record, { ...record, input: calldata(record, abi), value: record.price });
+  const { state, hash, receipt, block } = result;
+  const summary = { label: record.label, hash, state, detail: result.detail };
   assertSession(session);
-  const summary = { label: record.label, hash };
-  if (!tx) return { ...summary, state: 'unknown' };
-  if (!matchesTransaction(tx, record, abi, hash)) throw new Error('Renewal transaction differs from the saved payment.');
-  const receipt = await rpc('eth_getTransactionReceipt', [hash]);
-  if (!receipt) return { ...summary, state: 'pending' };
-  const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
-  if (!block || !HASH.test(receipt.blockHash) || !QUANTITY.test(receipt.blockNumber)
-    || receipt.transactionHash?.toLowerCase() !== hash.toLowerCase()
-    || receipt.from?.toLowerCase() !== record.account || receipt.to?.toLowerCase() !== record.contract
-    || block.hash?.toLowerCase() !== receipt.blockHash?.toLowerCase()
-    || tx.blockHash?.toLowerCase() !== receipt.blockHash?.toLowerCase()
-    || !['0x0', '0x1'].includes(receipt.status)) throw new Error('Invalid canonical renewal receipt.');
-  if (receipt.status === '0x1') {
+  if (state === 'pending' || state === 'unknown') {
+    if (settle && result.originalVerified && record.nonceVerified !== true) {
+      assertPendingRecordUnchanged(read, record);
+      save({ ...record, nonceVerified: true });
+    }
+    return summary;
+  }
+  const topics = [abi.topic, '0x' + word(record.id)];
+  if (state === 'success') {
     const matches = receipt.logs?.filter(log => log.address?.toLowerCase() === record.contract && !log.removed
       && log.topics?.length === 2 && topics.every((topic, index) => log.topics[index]?.toLowerCase() === topic));
     const data = matches?.[0]?.data?.toLowerCase();
@@ -190,11 +171,12 @@ async function reconcile(record, abi, session, settle = true) {
       throw new Error('Invalid expiration in NameRenewed event.');
     }
   }
-  await validateLocalTransactionContext();
+  await budget.read(8, validateLocalTransactionContext);
+  await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
   if (settle) localStorage.removeItem(key(record));
-  return { ...summary, state: receipt.status === '0x1' ? 'success' : 'reverted' };
+  return summary;
 }
 
 export async function recoverRenewal() {
@@ -207,5 +189,7 @@ export async function recoverRenewal() {
 export async function reconcileRenewalUnderLock(context, session, settle = true) {
   assertSession(session);
   const record = read(context);
-  return record ? reconcile(record, await metadata(), session, settle) : { state: 'none' };
+  if (!record) return { state: 'none' };
+  const budget = createRecoveryBudget(rpc);
+  return reconcile(record, await budget.read(0, metadata), session, settle, budget);
 }

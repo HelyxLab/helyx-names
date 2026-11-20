@@ -83,9 +83,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const pending = ['pending', 'unknown'].includes(progress.state);
     const messages = {
       none: '', pending: 'Transfer pending confirmation.', unknown: 'Transfer outcome unknown. Check your wallet before retrying.',
-      reverted: 'Transfer reverted.', success: 'Transfer confirmed.'
+      reverted: 'Transfer reverted.', transactionCancelled: 'Transfer cancelled in the wallet.', success: 'Transfer confirmed.'
     };
-    transferStatus.textContent = messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    transferStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
+      + (progress.hash ? ' Transaction: ' + progress.hash : '');
     transferStatus.hidden = progress.state === 'none';
     checkTransfer.hidden = !pending;
     if (pending) transferTimer = setTimeout(checkTransferProgress, 3000);
@@ -141,9 +142,11 @@ document.addEventListener('DOMContentLoaded', () => {
     checkRenewal.hidden = !renewalPending;
     const messages = {
       none: '', pending: 'Renewal pending confirmation.', unknown: 'Renewal outcome unknown. Check your wallet before retrying.',
-      reverted: 'Renewal reverted. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
+      reverted: 'Renewal reverted. Review a fresh quote before retrying.',
+      transactionCancelled: 'Renewal cancelled in the wallet. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
     };
-    renewalStatus.textContent = messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    renewalStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
+      + (progress.hash ? ' Transaction: ' + progress.hash : '');
     renewalStatus.hidden = progress.state === 'none';
     if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
     if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
@@ -186,8 +189,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function showAddressProgress(progress) {
     addressPending = ['pending', 'unknown'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
-      success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.' };
-    addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+      success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.',
+      transactionCancelled: 'Address update cancelled in the wallet.' };
+    addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
+      + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : '');
     checkAddress.hidden = !['pending', 'unknown'].includes(progress.state);
     clearTimeout(addressTimer);
     if (['pending', 'unknown'].includes(progress.state)) addressTimer = setTimeout(checkAddressProgress, 3000);
@@ -268,7 +273,9 @@ document.addEventListener('DOMContentLoaded', () => {
       unknown: 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
       pending: 'Commit transaction pending. Check again after it is mined.',
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
+      transactionCancelled: 'Commit transaction cancelled in the wallet. Discard this attempt to start again.',
       waiting: 'Commitment confirmed. The minimum wait is 60 seconds from its block timestamp.',
+      historyPending: 'Commitment confirmed. Checking its history before reveal.',
       committed: 'Ready to register',
       expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
       cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
@@ -277,10 +284,12 @@ document.addEventListener('DOMContentLoaded', () => {
       revealUnknown: 'Registration outcome unknown. Check the wallet; another submission is blocked.',
       revealRejected: 'Wallet request declined. Rechecking the commitment…',
       revealReverted: 'Registration reverted. Rechecking the commitment…',
+      revealCancelled: 'Registration cancelled in the wallet. Rechecking the commitment…',
       registered: 'Registration confirmed. Ownership, resolution and expiry refreshed.'
     };
     setCommitMessage('Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
       + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
+      + (progress.detail ? ' ' + progress.detail : '')
       + (feedback ? ' ' + feedback : ''));
     if (progress.state === 'none' && !feedback) commitPanel.className = 'search-result-card commitment-empty';
     commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
@@ -312,13 +321,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
-    discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted'].includes(progress.state);
+    discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
-    if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'committed'].includes(progress.state)) {
+    if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'historyPending', 'committed'].includes(progress.state)) {
       statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
-    } else if (['revealRejected', 'revealReverted'].includes(progress.state)) {
-      statusTimer = setTimeout(() => refreshCommitment(progress.state === 'revealReverted' ? 'Registration reverted.' : ''), 0);
+    } else if (['revealRejected', 'revealReverted', 'revealCancelled'].includes(progress.state)) {
+      const feedback = { revealRejected: '', revealReverted: 'Registration reverted.', revealCancelled: 'Registration cancelled in the wallet.' };
+      statusTimer = setTimeout(() => refreshCommitment(feedback[progress.state]), 0);
     }
     if (progress.state === 'registered') {
       searchInput.value = progress.label + '.gl1';

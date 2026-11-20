@@ -3,6 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
+import { createRecoveryBudget, recoverTransaction, recheckRecovery } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -52,7 +53,8 @@ function read(context) {
       || record.chainId !== CHAIN_ID || validateTransferRecipient(record.recipient, context.account) !== record.recipient
       || validateRegistrationParameters({ label: record.label, numYears: 1 }).label !== record.label
       || !WORD.test(record.tokenId) || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
-      || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))) throw new Error();
+      || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))
+      || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))) throw new Error();
   } catch {
     throw new Error('Invalid saved transfer. Review the pending transaction before retrying.');
   }
@@ -157,61 +159,40 @@ export async function submitTransfer(accepted) {
   });
 }
 
-function matchesTransaction(tx, record, abi, hash) {
-  return tx?.hash?.toLowerCase() === hash.toLowerCase() && tx.from?.toLowerCase() === record.account
-    && tx.to?.toLowerCase() === record.contract && tx.input?.toLowerCase() === calldata(record, abi)
-    && QUANTITY.test(tx.nonce) && BigInt(tx.nonce) === BigInt(record.nonce)
-    && tx.value === '0x0' && QUANTITY.test(tx.chainId) && BigInt(tx.chainId) === 31337n;
-}
-
-async function reconcile(record, abi, session, settle = true) {
-  const anchor = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
-  if (anchor?.hash?.toLowerCase() !== record.anchorBlockHash) throw new Error('Local chain history changed. Review the pending transfer.');
-  const topics = [abi.topic, '0x' + addressWord(record.account), '0x' + addressWord(record.recipient), record.tokenId];
-  let hash = record.hash;
-  let tx = hash ? await rpc('eth_getTransactionByHash', [hash]) : null;
-  if (!tx) {
-    const logs = await rpc('eth_getLogs', [{ address: record.contract,
-      fromBlock: record.anchorBlockNumber, toBlock: 'latest', topics }]);
-    if (!Array.isArray(logs)) throw new Error('Invalid transfer history response.');
-    for (const candidate of new Set(logs.map(log => log.transactionHash).filter(value => typeof value === 'string' && HASH.test(value)))) {
-      const candidateTx = await rpc('eth_getTransactionByHash', [candidate]);
-      if (matchesTransaction(candidateTx, record, abi, candidate)) { hash = candidate; tx = candidateTx; break; }
+async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc)) {
+  const result = await recoverTransaction(budget.request, record, { ...record, input: calldata(record, abi), value: 0n });
+  const { state, hash, receipt } = result;
+  const summary = { label: record.label, hash, state, detail: result.detail };
+  assertSession(session);
+  if (state === 'pending' || state === 'unknown') {
+    if (settle && result.originalVerified && record.nonceVerified !== true) {
+      assertPendingRecordUnchanged(read, record);
+      save({ ...record, nonceVerified: true });
     }
+    return summary;
   }
-  assertSession(session);
-  const summary = { label: record.label, hash };
-  if (!tx) return { ...summary, state: 'unknown' };
-  if (!matchesTransaction(tx, record, abi, hash)) throw new Error('Transaction differs from the saved transfer.');
-  const receipt = await rpc('eth_getTransactionReceipt', [hash]);
-  assertSession(session);
-  if (!receipt) return { ...summary, state: 'pending' };
-  if (!QUANTITY.test(receipt.blockNumber) || !HASH.test(receipt.blockHash)
-    || receipt.transactionHash?.toLowerCase() !== hash.toLowerCase()
-    || receipt.from?.toLowerCase() !== record.account || receipt.to?.toLowerCase() !== record.contract
-    || tx.blockHash?.toLowerCase() !== receipt.blockHash.toLowerCase()
-    || !['0x0', '0x1'].includes(receipt.status)) throw new Error('Invalid transfer receipt.');
-  const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
-  if (block?.hash?.toLowerCase() !== receipt.blockHash.toLowerCase()) throw new Error('Transfer receipt is not in the canonical chain.');
-  const success = receipt.status === '0x1';
-  if (success && (!Array.isArray(receipt.logs) || !receipt.logs.some(log => log.address?.toLowerCase() === record.contract
+  const topics = [abi.topic, '0x' + addressWord(record.account), '0x' + addressWord(record.recipient), record.tokenId];
+  if (state === 'success' && (!Array.isArray(receipt.logs) || !receipt.logs.some(log => log.address?.toLowerCase() === record.contract
     && log.removed !== true && log.data === '0x' && log.topics?.length === topics.length
     && topics.every((topic, index) => log.topics[index]?.toLowerCase() === topic)))) {
     throw new Error('Matching Transfer event missing.');
   }
   let final;
-  if (success) {
-    const snapshot = await (await registryFor(record)).snapshot();
-    const id = await snapshot.idOf(record.label);
-    if (id !== BigInt(record.tokenId)) throw new Error('Saved token ID does not match the name.');
-    const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
-    final = { owner, resolved, expiry };
+  if (state === 'success') {
+    final = await budget.read(20, async () => {
+      const snapshot = await (await registryFor(record)).snapshot();
+      const id = await snapshot.idOf(record.label);
+      if (id !== BigInt(record.tokenId)) throw new Error('Saved token ID does not match the name.');
+      const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
+      return { owner, resolved, expiry };
+    });
   }
-  await validateLocalTransactionContext();
+  await budget.read(8, validateLocalTransactionContext);
+  await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
   if (settle) localStorage.removeItem(key(record));
-  return { ...summary, state: success ? 'success' : 'reverted', ...final };
+  return { ...summary, ...final };
 }
 
 export async function recoverTransfer() {
@@ -224,5 +205,7 @@ export async function recoverTransfer() {
 export async function reconcileTransferUnderLock(context, session, settle = true) {
   assertSession(session);
   const record = read(context);
-  return record ? reconcile(record, await metadata(), session, settle) : { state: 'none' };
+  if (!record) return { state: 'none' };
+  const budget = createRecoveryBudget(rpc);
+  return reconcile(record, await budget.read(0, metadata), session, settle, budget);
 }

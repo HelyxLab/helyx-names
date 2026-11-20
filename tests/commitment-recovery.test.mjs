@@ -35,7 +35,7 @@ const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
 test('commitment recovery verifies current state before reporting readiness or discarding', async t => {
   const storage = new Map();
-  let head, logs, exists, commitStatus, revealStatus, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
+  let head, previous, logs, exists, commitStatus, revealStatus, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
   globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method, params }) {
     if (method === 'eth_accounts') return [account];
     if (method === 'eth_chainId') return '0x7a69';
@@ -62,7 +62,7 @@ test('commitment recovery verifies current state before reporting readiness or d
     const response = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
     switch (method) {
       case 'eth_chainId': return response('0x7a69');
-      case 'eth_getTransactionCount': return response('0x1');
+      case 'eth_getTransactionCount': return response(typeof params[1] === 'object' && !commitStatus ? '0x0' : '0x1');
       case 'eth_getBalance': return response('0x1000');
       case 'eth_estimateGas':
         estimated = params[0];
@@ -70,7 +70,8 @@ test('commitment recovery verifies current state before reporting readiness or d
         return response('0x100');
       case 'eth_getCode': return response(code);
       case 'eth_getBlockByNumber':
-        return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') } : params[0] === '0x2' ? commitBlock : head);
+        return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') }
+          : params[0] === '0x2' ? commitBlock : params[0] === previous?.number ? previous : head);
       case 'eth_getTransactionByHash':
         if (params[0] === hash('5') && revealStatus !== null) {
           return response({ hash: hash('5'), from: account, to: contract, chainId: record.chainId, value: '0x1',
@@ -93,8 +94,11 @@ test('commitment recovery verifies current state before reporting readiness or d
           transactionHash: record.commitTxHash, from: account, to: contract, blockHash: commitBlock.hash,
           blockNumber: commitBlock.number, status: commitStatus, logs: [commitLog]
         } : null);
-      case 'eth_getLogs':
-        return response(Array.isArray(params[0].topics[0]) ? logs : params[0].topics[0] === committed ? [commitLog] : []);
+      case 'eth_getLogs': {
+        const [{ fromBlock, toBlock, blockHash }] = params;
+        if (blockHash) return response(logs.filter(log => log.blockHash === blockHash));
+        return response(logs.filter(log => BigInt(log.blockNumber) >= BigInt(fromBlock) && BigInt(log.blockNumber) <= BigInt(toBlock)));
+      }
       case 'eth_call': {
         const [call, blockRef] = params;
         if (call.data.startsWith(abi.methodIdentifiers['makeCommitment(address,string,uint256,bytes32)'])) {
@@ -124,6 +128,7 @@ test('commitment recovery verifies current state before reporting readiness or d
   async function scenario(name, callback) {
     await t.test(name, async () => {
       head = { number: '0x3', hash: hash('3'), timestamp: quantity(1060) };
+      previous = null;
       logs = [commitLog];
       exists = true;
       commitStatus = '0x1';
@@ -153,11 +158,14 @@ test('commitment recovery verifies current state before reporting readiness or d
     logs = [cancelLog, commitLog];
     exists = false;
     assert.equal((await (await load()).checkPendingCommitment()).state, 'cancelled');
+    head = { ...head, hash: hash('6') }; // Replace the checkpoint block after the same-block cancellation.
     logs.push(log(committed, head, 0, '0x' + word(87460)));
     exists = true;
     assert.equal((await api.checkPendingCommitment()).state, 'waiting');
     await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
-    logs.push(log(cancelled, head, 1, '0x'));
+    previous = head;
+    head = { number: '0x4', hash: hash('7'), timestamp: quantity(1061) };
+    logs.push(log(cancelled, head, 0, '0x'));
     exists = false;
     await api.discardPendingRegistration();
     assert.equal(storage.has(key), false);
@@ -173,7 +181,8 @@ test('commitment recovery verifies current state before reporting readiness or d
   });
   await scenario('ambiguous reveal retains the secret even after the commitment deadline', async api => {
     head.timestamp = quantity(87401);
-    store({ reveal: { state: 'uncertain', nonce: '0x1', price: '1' } });
+    store({ reveal: { state: 'uncertain', nonce: '0x1', price: '1',
+      anchor: { anchorBlockNumber: head.number, anchorBlockHash: head.hash } } });
     assert.equal((await (await load()).checkPendingCommitment()).state, 'revealUnknown');
     await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
     assert.equal(JSON.parse(storage.get(key)).secret, record.secret);
@@ -188,7 +197,8 @@ test('commitment recovery verifies current state before reporting readiness or d
     assert.equal(storage.has(key), true);
   });
   await scenario('a mined reveal is recovered on reload and clears only after confirmation', async api => {
-    store({ reveal: { state: 'submitted', nonce: '0x1', price: '1' }, revealTxHash: hash('5') });
+    store({ reveal: { state: 'submitted', nonce: '0x1', price: '1',
+      anchor: { anchorBlockNumber: head.number, anchorBlockHash: head.hash } }, revealTxHash: hash('5') });
     revealStatus = '';
     assert.equal((await api.checkPendingCommitment()).state, 'revealPending');
     await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
@@ -197,6 +207,14 @@ test('commitment recovery verifies current state before reporting readiness or d
     assert.equal(progress.state, 'registered');
     assert.equal(progress.resolved, account);
     assert.equal(storage.has(key), false);
+  });
+  await scenario('an old reveal without a signing anchor remains unresolved', async api => {
+    store({ reveal: { state: 'submitted', nonce: '0x1', price: '1' }, revealTxHash: hash('5') });
+    revealStatus = '0x1';
+    const progress = await api.checkPendingCommitment();
+    assert.equal(progress.state, 'revealUnknown');
+    assert.match(progress.detail, /no signing anchor/);
+    assert.equal(JSON.parse(storage.get(key)).secret, record.secret);
   });
   await scenario('reveal uses the saved duration and requires a fresh price confirmation', async () => {
     store({ numYears: 5 });

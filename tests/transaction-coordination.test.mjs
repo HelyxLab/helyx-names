@@ -26,7 +26,7 @@ const label = 'lucas';
 const parameters = { label, numYears: 1 };
 const addressKey = 'helyx.local.set-address.v1:' + contract + ':' + account;
 const commitKey = 'helyx.local.registration.v1:0x7a69:' + contract + ':' + account;
-const modules = ['registration', 'set-address', 'renewal', 'transfer', 'registry', 'transaction-coordination'];
+const modules = ['registration', 'set-address', 'renewal', 'transfer', 'registry', 'transaction-coordination', 'transaction-recovery'];
 
 test('coordinate real write modules across simulated tabs', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'helyx-coordination-'));
@@ -122,7 +122,11 @@ test('coordinate real write modules across simulated tabs', async t => {
       case 'eth_getTransactionReceipt':
         await receiptObserved?.();
         return respond(params[0] === txHash ? receipt : null);
-      case 'eth_getLogs': return respond(history.filter(log => [params[0].topics[0]].flat().includes(log.topics[0])));
+      case 'eth_getLogs': {
+        const [{ fromBlock, toBlock, blockHash }] = params;
+        if (blockHash) return respond(history.filter(log => log.blockHash === blockHash));
+        return respond(history.filter(log => BigInt(log.blockNumber) >= BigInt(fromBlock) && BigInt(log.blockNumber) <= BigInt(toBlock)));
+      }
       case 'eth_call': {
         const selector = params[0].data.slice(0, 10);
         if (selector === methods['setAddr(string,address)'] && simulationFails) {
@@ -339,7 +343,8 @@ test('coordinate real write modules across simulated tabs', async t => {
     await Promise.race([entered.promise, submission.then(() => assert.fail('Reveal prompt did not open'))]);
     try {
       assert.ok(prompts.at(-1).data.startsWith(methods['register(string,uint256,bytes32)']));
-      assert.deepEqual(JSON.parse(storage.get(commitKey)).reveal, { state: 'requesting', nonce: '0x1', price: '1' });
+      assert.deepEqual(JSON.parse(storage.get(commitKey)).reveal, { state: 'requesting', nonce: '0x1', price: '1',
+        anchor: { anchorBlockNumber: tip.number, anchorBlockHash: tip.hash } });
       t.mock.timers.tick(60000);
       await assert.rejects(second.submitRenewal(renewal), second.TransactionLockBusyError);
     } finally {
