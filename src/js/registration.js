@@ -1,6 +1,7 @@
-// Local commitment preparation/submission. Secrets go only to the loopback RPC.
+// Commitments are hashed locally. Reveal calldata goes to the loopback estimator and selected wallet.
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
+import { calculateCommitment } from './commitment.js';
 import { createRegistry, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
@@ -375,7 +376,7 @@ async function metadata() {
   });
   if (!response.ok) throw new Error('Registration ABI unavailable.');
   const data = await response.json();
-  for (const method of ['makeCommitment(address,string,uint256,bytes32)', 'commit(bytes32)', 'cancelCommitment(bytes32)']) {
+  for (const method of ['commit(bytes32)', 'cancelCommitment(bytes32)']) {
     if (!/^0x[0-9a-f]{8}$/.test(data.methodIdentifiers?.[method])) throw new Error('Invalid registration ABI.');
   }
   if (!HASH.test(data.eventIdentifiers?.['NameCommitted(address,bytes32,uint256)'])
@@ -407,15 +408,10 @@ function word(value) {
   return BigInt(value).toString(16).padStart(64, '0');
 }
 
-async function calculateCommitment(record, abi, request = rpc) {
-  // Exact ABI encoding of (address,string,uint256,bytes32); only a validated loopback RPC receives this.
-  const label = Array.from(new TextEncoder().encode(record.label), byte => byte.toString(16).padStart(2, '0')).join('');
-  const input = abi.methodIdentifiers['makeCommitment(address,string,uint256,bytes32)']
-    + record.account.slice(2).padStart(64, '0') + word(128) + word(record.numYears) + record.secret.slice(2)
-    + word(record.label.length) + label.padEnd(Math.ceil(record.label.length / 32) * 64, '0');
-  const commitment = await request('eth_call', [{ to: record.contract, data: input }, 'latest']);
-  if (typeof commitment !== 'string' || !HASH.test(commitment)) throw new Error('Invalid commitment response.');
-  return commitment.toLowerCase();
+function verifyStoredCommitment(record) {
+  if (calculateCommitment(record) !== record.commitment) {
+    throw new Error('Stored commitment does not match the pending registration.');
+  }
 }
 
 function assertSession(session) {
@@ -432,7 +428,7 @@ export async function submitCommitment(parameters, onStage) {
     await assertNoOtherPendingTransactions(context, session, 'registration');
     assertSession(session);
     const record = prepareRegistration(context, parameters);
-    const commitment = await calculateCommitment(record, abi);
+    const commitment = calculateCommitment(record);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local account nonce.');
     await validateWalletTransactionContext(record);
@@ -510,6 +506,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
     return reconcileReveal(record, await budget.read(0, metadata), session, settle, budget);
   }
+  if (record.commitment !== null) verifyStoredCommitment(record);
   if (record.commitState === 'prepared' || record.commitState === 'rejected') {
     await verifyRecoveryAnchor(request, record);
     assertSession(session);
@@ -519,9 +516,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   const abi = await budget.read(0, metadata);
   await verifyRuntimeCode(record, abi, request);
   const discovering = !candidateHash && !record.commitTxHash;
-  // The log topic and commit calldata need only the stored hash, never the preimage.
-  const commitment = discovering ? record.commitment : await calculateCommitment(record, abi, request);
-  if (commitment !== record.commitment) throw new Error('Stored commitment does not match the pending registration.');
+  const { commitment } = record;
   const topic = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
   const accountTopic = '0x' + record.account.slice(2).padStart(64, '0');
   const input = abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2);
@@ -879,6 +874,7 @@ export async function completeRegistration(acceptedQuote) {
 }
 
 async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
+  verifyStoredCommitment(record);
   const request = budget.request;
   // Verify both histories for immediate and reload recovery.
   await verifyRecoveryAnchor(request, record);

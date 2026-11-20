@@ -22,7 +22,6 @@ const word = value => BigInt(value).toString(16).padStart(64, '0');
 const hex = value => '0x' + BigInt(value).toString(16);
 const hashOf = digit => '0x' + digit.repeat(64);
 const year = 365n * 86400n;
-const commitment = hashOf('c');
 const params = { label: 'lucas', numYears: 1 };
 const labelData = word(5) + '6c75636173'.padEnd(64, '0');
 const modules = ['registration', 'set-address', 'renewal', 'transfer', 'registry',
@@ -41,6 +40,9 @@ test('canonical recovery across the real write modules', async t => {
     for (const file of [...modules, 'registry.local']) {
       copyFileSync(new URL(file + '.js', source), join(path, file + '.js'));
     }
+    copyFileSync(new URL('commitment.js', source), join(path, 'commitment.js'));
+    mkdirSync(join(path, 'vendor'));
+    copyFileSync(new URL('vendor/keccak256.js', source), join(path, 'vendor', 'keccak256.js'));
     writeFileSync(join(path, 'wallet.js'),
       'export const getWalletSession = () => globalThis.recoverySessions.get(' + JSON.stringify(name) + ');');
     const imports = await Promise.all(modules.map(file => import(pathToFileURL(join(path, file + '.js')).href)));
@@ -96,6 +98,11 @@ test('canonical recovery across the real write modules', async t => {
       const hash = '0x' + word(nextHash++);
       const tx = { ...args[0], hash, input: args[0].data, blockHash: null };
       txs.set(hash, tx);
+      if (tx.input.startsWith(methods['commit(bytes32)'])) {
+        const saved = registration();
+        assert.equal(tx.input, methods['commit(bytes32)'] + saved.commitment.slice(2));
+        assert.ok(!tx.input.includes(saved.secret.slice(2)));
+      }
       sends.push(tx);
       return walletResponse ? walletResponse(tx) : hash;
     } } });
@@ -115,7 +122,7 @@ test('canonical recovery across the real write modules', async t => {
     const log = { address: contract, blockHash: block.hash, blockNumber: block.number, logIndex: '0x0',
       transactionHash: tx.hash, data: '0x' };
     if (selector === methods['commit(bytes32)']) return { ...log,
-      topics: [events['NameCommitted(address,bytes32,uint256)'], indexed(account), commitment],
+      topics: [events['NameCommitted(address,bytes32,uint256)'], indexed(account), '0x' + tx.input.slice(10)],
       data: '0x' + word(BigInt(block.timestamp) + 86400n) };
     if (selector === methods['register(string,uint256,bytes32)']) return { ...log,
       topics: [events['NameRegistered(uint256,string,address,uint256)'], token, indexed(account)],
@@ -149,6 +156,12 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal(String(url), localRegistry.rpcUrl + '/');
     const { id, method, params: args } = JSON.parse(options.body);
     const respond = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
+    if (method !== 'eth_estimateGas') {
+      for (const value of storage.values()) {
+        const { secret } = JSON.parse(value);
+        if (secret) assert.ok(!options.body.includes(secret.slice(2)), 'RPC requests outside Reveal estimation omit the secret');
+      }
+    }
     await rpcHook?.(method, args);
     switch (method) {
       case 'eth_chainId': return respond(chainId);
@@ -171,7 +184,6 @@ test('canonical recovery across the real write modules', async t => {
       }
       case 'eth_call': {
         const selector = args[0].data.slice(0, 10);
-        if (selector === methods['makeCommitment(address,string,uint256,bytes32)']) return respond(commitment);
         if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond(indexed(owner));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(expiry));
         if ([methods['idOf(string)'], methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
@@ -525,7 +537,7 @@ test('canonical recovery across the real write modules', async t => {
     rpcHook = (method, args) => {
       assert.ok(!JSON.stringify(args).includes(secret.slice(2)));
       if (method === 'eth_getLogs' && args[0].topics[0] === events['NameCommitted(address,bytes32,uint256)']) {
-        assert.deepEqual(args[0].topics, [events['NameCommitted(address,bytes32,uint256)'], indexed(account), commitment]);
+        assert.deepEqual(args[0].topics, [events['NameCommitted(address,bytes32,uint256)'], indexed(account), registration().commitment]);
         assert.equal(args[0].address, contract);
         queries++;
       }
@@ -544,6 +556,7 @@ test('canonical recovery across the real write modules', async t => {
     const original = await uncertainCommit();
     const wrongSender = mine(original, { changes: { from: recipient } });
     const wrongCommitment = mine(original, { changes: { input: methods['commit(bytes32)'] + 'b'.repeat(64) } });
+    receipts.get(wrongCommitment.hash).logs[0].topics[2] = registration().commitment;
     const unrelated = mine(original, { changes: { nonce: '0x1' } });
     const wrongTopic = receipts.get(unrelated.hash).logs[0];
     wrongTopic.topics[2] = hashOf('f');

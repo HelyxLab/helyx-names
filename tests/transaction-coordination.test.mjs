@@ -21,7 +21,6 @@ const hash = digit => '0x' + digit.repeat(64);
 const word = value => BigInt(value).toString(16).padStart(64, '0');
 const head = { number: '0x10', hash: hash('1'), timestamp: '0x100' };
 const txHash = hash('2');
-const commitment = hash('3');
 const label = 'lucas';
 const parameters = { label, numYears: 1 };
 const addressKey = 'helyx.local.set-address.v1:' + contract + ':' + account;
@@ -41,6 +40,9 @@ test('coordinate real write modules across simulated tabs', async t => {
     for (const file of [...modules, 'registry.local']) {
       copyFileSync(new URL(file + '.js', src), join(path, file + '.js'));
     }
+    copyFileSync(new URL('commitment.js', src), join(path, 'commitment.js'));
+    mkdirSync(join(path, 'vendor'));
+    copyFileSync(new URL('vendor/keccak256.js', src), join(path, 'vendor', 'keccak256.js'));
     writeFileSync(join(path, 'wallet.js'),
       'export const getWalletSession = () => globalThis.helyxCoordinationSessions.get(' + JSON.stringify(name) + ');');
     const imports = await Promise.all(modules.map(file => import(pathToFileURL(join(path, file + '.js')).href)));
@@ -134,7 +136,6 @@ test('coordinate real write modules across simulated tabs', async t => {
         }
         if ([methods['setAddr(string,address)'], methods['renew(string,uint256,uint256)'],
           methods['safeTransferFrom(address,address,uint256)'], methods['cancelCommitment(bytes32)']].includes(selector)) return respond('0x');
-        if (selector === methods['makeCommitment(address,string,uint256,bytes32)']) return respond(commitment);
         if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond('0x' + word(account));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(500));
         if ([methods['idOf(string)'], methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
@@ -373,12 +374,15 @@ test('coordinate real write modules across simulated tabs', async t => {
 
   async function mineCommitment() {
     const topic = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
-    const event = { address: contract, topics: [topic, '0x' + word(account), commitment],
-      data: '0x' + word(BigInt(head.timestamp) + 86400n), blockNumber: head.number,
-      blockHash: head.hash, logIndex: '0x0', transactionHash: txHash };
-    history = [event];
-    receipt = minedReceipt('0x1', history);
-    walletResponse = () => txHash;
+    walletResponse = () => {
+      const { commitment } = JSON.parse(storage.get(commitKey));
+      const event = { address: contract, topics: [topic, '0x' + word(account), commitment],
+        data: '0x' + word(BigInt(head.timestamp) + 86400n), blockNumber: head.number,
+        blockHash: head.hash, logIndex: '0x0', transactionHash: txHash };
+      history = [event];
+      receipt = minedReceipt('0x1', history);
+      return txHash;
+    };
     assert.equal((await first.submitCommitment(parameters)).state, 'waiting');
   }
 

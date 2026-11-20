@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { localRegistry } from '../src/js/registry.local.js';
+import { calculateCommitment } from '../src/js/commitment.js';
 
 const url = new URL('../src/js/registration.js', import.meta.url);
 const wallet = 'data:text/javascript,export const getWalletSession = () => globalThis.commitmentTestSession;';
@@ -20,22 +21,23 @@ const code = '0x6001';
 abi.runtimeCodeSha256 = '0x' + createHash('sha256').update(Buffer.from(code.slice(2), 'hex')).digest('hex');
 const contract = localRegistry.address.toLowerCase();
 const account = '0x' + 'a'.repeat(40);
-const commitment = hash('c');
 const key = 'helyx.local.registration.v1:0x7a69:' + contract + ':' + account;
-const record = { schema: 1, account, chainId: '0x7a69', contract, label: 'lucas', numYears: 1, secret: hash('a'),
+const inputs = { account, chainId: '0x7a69', contract, label: 'lucas', numYears: 1, secret: hash('a') };
+const record = { schema: 1, ...inputs,
   anchorBlockNumber: '0x1', anchorBlockHash: hash('1'), commitTxHash: hash('4'), revealTxHash: null,
-  commitment, commitState: 'submitted', commitNonce: '0x0', reveal: null };
+  commitment: calculateCommitment(inputs), commitState: 'submitted', commitNonce: '0x0', reveal: null };
 const commitBlock = { number: '0x2', hash: hash('2'), timestamp: quantity(1000) };
 const accountTopic = '0x' + account.slice(2).padStart(64, '0');
 const committed = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
 const cancelled = abi.eventIdentifiers['CommitmentCancelled(address,bytes32)'];
 const log = (topic, block, index, data) => ({ address: contract, blockNumber: block.number, blockHash: block.hash,
-  logIndex: quantity(index), topics: [topic, accountTopic, commitment], data, transactionHash: record.commitTxHash });
+  logIndex: quantity(index), topics: [topic, accountTopic, record.commitment], data, transactionHash: record.commitTxHash });
 const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
 test('commitment recovery verifies current state before reporting readiness or discarding', async t => {
   const storage = new Map();
   let head, previous, logs, exists, commitStatus, revealStatus, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
+  let minedCommitment;
   globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method, params }) {
     if (method === 'eth_accounts') return [account];
     if (method === 'eth_chainId') return '0x7a69';
@@ -80,7 +82,7 @@ test('commitment recovery verifies current state before reporting readiness or d
         }
         return response(params[0] === record.commitTxHash ? { hash: record.commitTxHash, from: account, to: contract,
           chainId: record.chainId, value: '0x0', nonce: record.commitNonce, blockHash: commitBlock.hash,
-          input: abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2) } : null);
+          input: abi.methodIdentifiers['commit(bytes32)'] + minedCommitment.slice(2) } : null);
       case 'eth_getTransactionReceipt':
         if (params[0] === hash('5') && revealStatus) {
           const expires = BigInt(head.timestamp) + 365n * 86400n;
@@ -92,7 +94,8 @@ test('commitment recovery verifies current state before reporting readiness or d
         }
         return response(params[0] === record.commitTxHash && commitStatus ? {
           transactionHash: record.commitTxHash, from: account, to: contract, blockHash: commitBlock.hash,
-          blockNumber: commitBlock.number, status: commitStatus, logs: [commitLog]
+          blockNumber: commitBlock.number, status: commitStatus,
+          logs: [{ ...commitLog, topics: [committed, accountTopic, minedCommitment] }]
         } : null);
       case 'eth_getLogs': {
         const [{ fromBlock, toBlock, blockHash }] = params;
@@ -101,10 +104,6 @@ test('commitment recovery verifies current state before reporting readiness or d
       }
       case 'eth_call': {
         const [call, blockRef] = params;
-        if (call.data.startsWith(abi.methodIdentifiers['makeCommitment(address,string,uint256,bytes32)'])) {
-          assert.equal(call.data.slice(138, 202), word(JSON.parse(storage.get(key)).numYears));
-          return response(commitment);
-        }
         if (call.data.startsWith(abi.methodIdentifiers['idOf(string)'])) return response('0x' + word(1));
         if (call.data.startsWith(abi.methodIdentifiers['available(string)'])) return response('0x' + word(1));
         if (call.data.startsWith(abi.methodIdentifiers['rentPrice(string,uint256)'])) {
@@ -114,7 +113,7 @@ test('commitment recovery verifies current state before reporting readiness or d
           return response(accountTopic);
         }
         if (call.data.startsWith(abi.methodIdentifiers['expiries(uint256)'])) return response('0x' + word(31537060));
-        assert.deepEqual(call, { from: account, to: contract, data: abi.methodIdentifiers['cancelCommitment(bytes32)'] + commitment.slice(2) });
+        assert.deepEqual(call, { from: account, to: contract, data: abi.methodIdentifiers['cancelCommitment(bytes32)'] + minedCommitment.slice(2) });
         assert.deepEqual(blockRef, { blockHash: head.hash, requireCanonical: true });
         if (exists && !readError) return response('0x');
         return { ok: true, json: async () => ({ jsonrpc: '2.0', id, error: { code: 3,
@@ -130,6 +129,7 @@ test('commitment recovery verifies current state before reporting readiness or d
       head = { number: '0x3', hash: hash('3'), timestamp: quantity(1060) };
       previous = null;
       logs = [commitLog];
+      minedCommitment = record.commitment;
       exists = true;
       commitStatus = '0x1';
       revealStatus = null;
@@ -179,6 +179,36 @@ test('commitment recovery verifies current state before reporting readiness or d
     await api.discardPendingRegistration();
     assert.equal(storage.has(key), false);
   });
+  await scenario('a digest mismatch preserves both a hashless Commit and a pending Reveal', async api => {
+    const signingAnchor = { anchorBlockNumber: head.number, anchorBlockHash: head.hash };
+    for (const overrides of [
+      { commitTxHash: null, commitState: 'uncertain', commitment: hash('f') },
+      { secret: hash('b'), reveal: { state: 'uncertain', nonce: '0x1', price: '1', anchor: signingAnchor } }
+    ]) {
+      store(overrides);
+      const saved = storage.get(key);
+      await assert.rejects(api.checkPendingCommitment(), /Stored commitment does not match/);
+      if (overrides.reveal) await assert.rejects(api.verifyRevealTransaction(hash('c')), /Stored commitment does not match/);
+      else await assert.rejects(api.discardPendingRegistration(), /Stored commitment does not match/);
+      assert.equal(storage.get(key), saved);
+      assert.equal(walletRequest, null);
+    }
+  });
+  await scenario('a local hashing failure preserves the record and never opens the wallet', async api => {
+    const saved = storage.get(key);
+    const encoder = globalThis.TextEncoder;
+    try {
+      globalThis.TextEncoder = class { constructor() { throw new Error('Local encoder unavailable'); } };
+      await assert.rejects(api.checkPendingCommitment(), /Local encoder unavailable/);
+      assert.equal(storage.get(key), saved);
+      storage.delete(key);
+      await assert.rejects(api.submitCommitment({ label: 'lucas', numYears: 1 }), /Local encoder unavailable/);
+      assert.equal(JSON.parse(storage.get(key)).commitState, 'prepared');
+      assert.equal(walletRequest, null);
+    } finally {
+      globalThis.TextEncoder = encoder;
+    }
+  });
   await scenario('ambiguous reveal retains the secret even after the commitment deadline', async api => {
     head.timestamp = quantity(87401);
     store({ reveal: { state: 'uncertain', nonce: '0x1', price: '1',
@@ -217,7 +247,9 @@ test('commitment recovery verifies current state before reporting readiness or d
     assert.equal(JSON.parse(storage.get(key)).secret, record.secret);
   });
   await scenario('reveal uses the saved duration and requires a fresh price confirmation', async () => {
-    store({ numYears: 5 });
+    minedCommitment = calculateCommitment({ ...inputs, numYears: 5 });
+    logs = [{ ...commitLog, topics: [committed, accountTopic, minedCommitment] }];
+    store({ numYears: 5, commitment: minedCommitment });
     const reloaded = await load();
     assert.equal((await reloaded.checkPendingCommitment()).numYears, 5);
     const quote = await reloaded.quoteRegistration();
