@@ -5,6 +5,7 @@ import { submitCommitment, checkPendingCommitment, discardPendingRegistration, q
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
+import { pendingOperationKey, PendingTransactionError, TransactionLockBusyError } from './transaction-coordination.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
@@ -20,6 +21,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let commitStatusVersion = 0;
   let statusTimer = null;
   let checkingStatus = false;
+  let commitmentStorageChanged = false;
   let countdownTimer = null;
   let countdownAnchor = null;
   let lastProgress = null;
@@ -33,7 +35,6 @@ document.addEventListener('DOMContentLoaded', () => {
   let transferTimer;
   let transferVersion = 0;
   let transferBusy = false;
-  let transferPending = false;
   const managementForms = new Map();
 
   function bindManagementForm(action, form, focusTarget, cancel, onOpen = () => {}, onClose = () => {}) {
@@ -60,10 +61,13 @@ document.addEventListener('DOMContentLoaded', () => {
     cancel.addEventListener('click', () => { close(); action.focus(); });
   }
 
-  function managementSubmissionBlocked() {
-    return addressBusy || transferBusy || renewalBusy || commitBusy
-      || addressPending || transferPending || renewalPending
-      || ['pending', 'unknown', 'revealPending', 'revealUnknown'].includes(lastProgress?.state);
+  function submissionInProgress() {
+    return addressBusy || transferBusy || renewalBusy || commitBusy;
+  }
+  const busyMessage = 'Another wallet operation is in progress. Check its status before trying again.';
+  const recoveryRetryDelay = 3000;
+  function isCurrentLocalSession(session) {
+    return Boolean(session.account) && session.chainId === '0x7a69' && session === getWalletSession();
   }
   let transferControls;
   const transferStatus = element('p', 'wallet-status registry-address', '');
@@ -77,7 +81,6 @@ document.addEventListener('DOMContentLoaded', () => {
   function showTransfer(progress) {
     clearTimeout(transferTimer);
     const pending = ['pending', 'unknown'].includes(progress.state);
-    transferPending = pending;
     const messages = {
       none: '', pending: 'Transfer pending confirmation.', unknown: 'Transfer outcome unknown. Check your wallet before retrying.',
       reverted: 'Transfer reverted.', success: 'Transfer confirmed.'
@@ -93,7 +96,6 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function showTransferError(error) {
-    transferPending = true;
     transferStatus.hidden = false;
     transferStatus.textContent = error.message;
     checkTransfer.hidden = false;
@@ -106,11 +108,17 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const version = ++transferVersion;
+    const session = getWalletSession();
     try {
       const progress = await recoverTransfer();
       if (version === transferVersion) showTransfer(progress);
     } catch (error) {
-      if (version === transferVersion) showTransferError(error);
+      if (version !== transferVersion || session !== getWalletSession()) return;
+      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+        transferTimer = setTimeout(checkTransferProgress, recoveryRetryDelay);
+        return;
+      }
+      showTransferError(error);
     }
   }
   checkTransfer.addEventListener('click', checkTransferProgress);
@@ -152,11 +160,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     clearTimeout(renewalTimer);
     const version = ++renewalVersion;
+    const session = getWalletSession();
     try {
       const progress = await recoverRenewal();
       if (version === renewalVersion) showRenewal(progress);
     } catch (error) {
-      if (version !== renewalVersion) return;
+      if (version !== renewalVersion || session !== getWalletSession()) return;
+      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+        renewalTimer = setTimeout(checkRenewalProgress, recoveryRetryDelay);
+        return;
+      }
       renewalStatus.textContent = error.message;
       renewalStatus.hidden = false;
       checkRenewal.hidden = false;
@@ -192,15 +205,19 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const version = ++addressVersion;
+    const session = getWalletSession();
     clearTimeout(addressTimer);
     try {
       const progress = await recoverAddressChange();
       if (version === addressVersion) showAddressProgress(progress);
     } catch (error) {
-      if (version === addressVersion) {
-        addressStatus.textContent = 'Local Anvil · ' + error.message;
-        checkAddress.hidden = false;
+      if (version !== addressVersion || session !== getWalletSession()) return;
+      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+        addressTimer = setTimeout(checkAddressProgress, recoveryRetryDelay);
+        return;
       }
+      addressStatus.textContent = 'Local Anvil · ' + error.message;
+      checkAddress.hidden = false;
     }
   }
   checkAddress.addEventListener('click', checkAddressProgress);
@@ -324,7 +341,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!lastProgress) setCommitMessage('Local Anvil · Checking the latest blockchain state…');
     try {
       const progress = await checkPendingCommitment();
-      if (version === commitStatusVersion) showCommitment(progress, feedback);
+      if (version === commitStatusVersion && !commitmentStorageChanged) showCommitment(progress, feedback);
     } catch (error) {
       if (version === commitStatusVersion) {
         complete.hidden = true;
@@ -337,15 +354,35 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } finally {
       checkingStatus = false;
+      syncStoredCommitment();
     }
   }
+  function syncStoredCommitment() {
+    if (!commitmentStorageChanged || checkingStatus || commitBusy) return;
+    commitmentStorageChanged = false;
+    refreshCommitment();
+  }
+  window.addEventListener('storage', event => {
+    const session = getWalletSession();
+    if (!isCurrentLocalSession(session) || !localRegistry.address) return;
+    const key = pendingOperationKey('registration', {
+      contract: localRegistry.address.toLowerCase(), account: session.account.toLowerCase()
+    });
+    if (event.key !== key || event.storageArea !== window.localStorage) return;
+    // Storage only signals a change. Recovery verifies the current record under the shared lock.
+    commitmentStorageChanged = true;
+    syncStoredCommitment();
+  });
   checkCommit.addEventListener('click', () => refreshCommitment());
   function registrationDetails(quote) {
     return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply. Local Anvil only.';
   }
 
   complete.addEventListener('click', async () => {
-    if (commitBusy) return;
+    if (submissionInProgress()) {
+      setCommitMessage(busyMessage);
+      return;
+    }
     commitBusy = true;
     stopStatusPolling();
     stopCountdown();
@@ -370,7 +407,7 @@ document.addEventListener('DOMContentLoaded', () => {
           retry = true;
         } else {
           setCommitMessage('Local Anvil · ' + error.message);
-          statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
+          statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
         }
       }
     } finally {
@@ -382,6 +419,8 @@ document.addEventListener('DOMContentLoaded', () => {
         complete.hidden = true;
       }
       complete.disabled = checkCommit.disabled = discardCommit.disabled = false;
+      updateRegistrationControls();
+      syncStoredCommitment();
     }
   });
   discardCommit.addEventListener('click', async () => {
@@ -398,15 +437,21 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === commitStatusVersion) {
         discardCommit.hidden = complete.hidden = true;
         setCommitMessage('Local Anvil · ' + error.message);
+        if (error instanceof TransactionLockBusyError) {
+          statusTimer = setTimeout(refreshCommitment, recoveryRetryDelay);
+        }
       }
     } finally {
       commitBusy = false;
       discardCommit.disabled = checkCommit.disabled = complete.disabled = false;
+      updateRegistrationControls();
+      syncStoredCommitment();
     }
   });
   onWalletSessionChange(() => {
+    commitmentStorageChanged = false;
     managementForms.clear();
-    addressPending = transferPending = false;
+    addressPending = false;
     ++transferVersion;
     clearTimeout(transferTimer);
     transferStatus.hidden = checkTransfer.hidden = true;
@@ -449,6 +494,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
   if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
   window.addEventListener('pagehide', () => {
+    commitmentStorageChanged = false;
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();
@@ -632,8 +678,8 @@ document.addEventListener('DOMContentLoaded', () => {
         event.preventDefault();
         validationStarted = true;
         if (!validateDestination()) { destination.focus(); return; }
-        if (managementSubmissionBlocked()) {
-          validation.textContent = 'Check the pending operation before submitting another management transaction.';
+        if (submissionInProgress()) {
+          validation.textContent = busyMessage;
           return;
         }
         addressBusy = true;
@@ -653,7 +699,7 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         } catch (error) {
           if (version === addressVersion) {
-            addressPending = error instanceof PendingAddressChangeError;
+            addressPending ||= error instanceof PendingAddressChangeError;
             validation.textContent = error.message;
             addressStatus.textContent = 'Local Anvil · ' + error.message;
             checkAddress.hidden = !addressPending;
@@ -747,7 +793,11 @@ document.addEventListener('DOMContentLoaded', () => {
     duration.addEventListener('change', refreshPrice);
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (button.disabled || commitBusy) return;
+      if (button.disabled) return;
+      if (submissionInProgress()) {
+        setCommitMessage(busyMessage);
+        return;
+      }
       const numYears = Number(duration.value);
       commitBusy = true;
       stopStatusPolling();
@@ -762,11 +812,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (version === commitStatusVersion) showCommitment(progress);
       } catch (error) {
         if (version === commitStatusVersion) setCommitMessage('Local Anvil · ' + error.message);
-        if (version === commitStatusVersion) statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
+        if (version === commitStatusVersion) {
+          statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
+        }
       } finally {
         commitBusy = false;
         checkCommit.disabled = discardCommit.disabled = false;
         updateRegistrationControls();
+        syncStoredCommitment();
       }
     });
     return form;
@@ -809,8 +862,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (managementSubmissionBlocked()) {
-        notice.textContent = 'Check the pending operation before submitting another management transaction.';
+      if (submissionInProgress()) {
+        notice.textContent = busyMessage;
         return;
       }
       let destination;
@@ -896,8 +949,8 @@ document.addEventListener('DOMContentLoaded', () => {
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (!quote) return;
-      if (managementSubmissionBlocked()) {
-        details.textContent = 'Check the pending operation before submitting another management transaction.';
+      if (submissionInProgress()) {
+        details.textContent = busyMessage;
         return;
       }
       renewalBusy = true;
@@ -911,18 +964,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (version === renewalVersion) showRenewal(progress);
       } catch (error) {
         if (version === renewalVersion) {
-          renewalPending = true;
+          renewalPending ||= error instanceof PendingTransactionError;
           renewalStatus.textContent = error.message;
-          checkRenewal.hidden = false;
-          if (/submission is unresolved|no valid hash/.test(error.message)) {
-            renewalPending = true;
-            renewalTimer = setTimeout(checkRenewalProgress, 3000);
-          }
+          checkRenewal.hidden = !renewalPending;
+          if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
         }
       } finally {
         renewalBusy = false;
         duration.disabled = cancel.disabled = false;
-        if (version === renewalVersion && !renewalPending) refreshQuote();
+        if (version === renewalVersion) refreshQuote();
       }
     });
     return controls;

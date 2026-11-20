@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-const source = readFileSync(new URL('../src/js/renewal.js', import.meta.url), 'utf8');
+const sourceUrl = new URL('../src/js/renewal.js', import.meta.url);
+const source = readFileSync(sourceUrl, 'utf8');
 const abi = JSON.parse(readFileSync(new URL('../src/js/abi/GL1Names.json', import.meta.url)));
 const word = n => BigInt(n).toString(16).padStart(64, '0');
 const year = 365n * 86400n;
@@ -19,8 +20,9 @@ const stub = 'data:text/javascript,' + encodeURIComponent(
     'validateRegistrationParameters', 'localRegistryRpc'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
 );
 const moduleSource = source
-  .replace(/^import (.+) from '.+?';$/gm, (_, rest) => 'import ' + rest + ' from ' + JSON.stringify(stub) + ';')
-  .replace('import.meta.url', JSON.stringify(new URL('../src/js/renewal.js', import.meta.url).href));
+  .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
+    'import ' + bindings + ' from ' + JSON.stringify(path === './transaction-coordination.js' ? new URL(path, sourceUrl).href : stub) + ';')
+  .replace('import.meta.url', JSON.stringify(sourceUrl.href));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(moduleSource);
 
 test('local renewal quotes, payments, receipts and recovery', async t => {

@@ -21,7 +21,8 @@ const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validat
 const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
-  .replace(/^import (.+) from '.+?';$/gm, (_, bindings) => 'import ' + bindings + ' from ' + JSON.stringify(stub) + ';')
+  .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
+    'import ' + bindings + ' from ' + JSON.stringify(path === './transaction-coordination.js' ? new URL(path, sourceUrl).href : stub) + ';')
   .replace('import.meta.url', JSON.stringify(sourceUrl.href)));
 
 test('local safe transfers, receiver callbacks, and receipt recovery', async t => {

@@ -2,6 +2,7 @@ import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -9,7 +10,7 @@ const HASH = /^0x[0-9a-f]{64}$/i;
 const WORD = /^0x[0-9a-f]{64}$/i;
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
-const key = ({ contract, account }) => 'helyx.transfer.31337:' + contract + ':' + account;
+const key = context => pendingOperationKey('transfer', context);
 const addressWord = address => address.slice(2).toLowerCase().padStart(64, '0');
 
 export function validateTransferRecipient(value, owner) {
@@ -99,11 +100,12 @@ function calldata(record, abi) {
 }
 
 export async function submitTransfer(accepted) {
-  if (!navigator.locks) throw new Error('Web Locks are required for safe transfers.');
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
-  return navigator.locks.request(key(context), { ifAvailable: true }, async lock => {
-    if (!lock || read(context)) throw new Error('A transfer is already pending. Check its status before retrying.');
+  return withTransactionLock(context, async () => {
+    assertSession(session);
+    if (read(context)) throw new PendingTransactionError('A transfer is already pending. Check its status before retrying.');
+    await assertNoOtherPendingTransactions(context, session, 'transfer');
     assertSession(session);
     const label = validateRegistrationParameters({ label: accepted.label, numYears: 1 }).label;
     const recipient = validateTransferRecipient(accepted.recipient, context.account);
@@ -136,16 +138,22 @@ export async function submitTransfer(accepted) {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] });
     } catch (error) {
       if ([error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001)) {
+        assertPendingRecordUnchanged(read, record);
         localStorage.removeItem(key(context));
         throw new Error('Transfer declined.');
       }
       return { state: 'unknown', label };
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) return { state: 'unknown', label };
-    const submitted = { ...record, hash: hash.toLowerCase() };
-    save(submitted);
-    assertSession(session);
-    return reconcile(submitted, abi, session);
+    try {
+      assertPendingRecordUnchanged(read, record);
+      const submitted = { ...record, hash: hash.toLowerCase() };
+      save(submitted);
+      assertSession(session);
+      return await reconcile(submitted, abi, session);
+    } catch (error) {
+      throw new PendingTransactionError(error.message);
+    }
   });
 }
 
@@ -156,7 +164,7 @@ function matchesTransaction(tx, record, abi, hash) {
     && tx.value === '0x0' && QUANTITY.test(tx.chainId) && BigInt(tx.chainId) === 31337n;
 }
 
-async function reconcile(record, abi, session) {
+async function reconcile(record, abi, session, settle = true) {
   const anchor = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
   if (anchor?.hash?.toLowerCase() !== record.anchorBlockHash) throw new Error('Local chain history changed. Review the pending transfer.');
   const topics = [abi.topic, '0x' + addressWord(record.account), '0x' + addressWord(record.recipient), record.tokenId];
@@ -201,7 +209,8 @@ async function reconcile(record, abi, session) {
   }
   await validateLocalTransactionContext();
   assertSession(session);
-  localStorage.removeItem(key(record));
+  assertPendingRecordUnchanged(read, record);
+  if (settle) localStorage.removeItem(key(record));
   return { ...summary, state: success ? 'success' : 'reverted', ...final };
 }
 
@@ -209,11 +218,11 @@ export async function recoverTransfer() {
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
   if (!read(context)) return { state: 'none' };
-  if (!navigator.locks) throw new Error('Web Locks are required to check the saved transfer.');
-  return navigator.locks.request(key(context), { ifAvailable: true }, async lock => {
-    assertSession(session);
-    if (!lock) return { state: 'pending' };
-    const record = read(context);
-    return record ? reconcile(record, await metadata(), session) : { state: 'none' };
-  });
+  return withTransactionLock(context, () => reconcileTransferUnderLock(context, session));
+}
+
+export async function reconcileTransferUnderLock(context, session, settle = true) {
+  assertSession(session);
+  const record = read(context);
+  return record ? reconcile(record, await metadata(), session, settle) : { state: 'none' };
 }

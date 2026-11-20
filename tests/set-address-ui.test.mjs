@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
 class Element {
   children = [];
@@ -78,6 +79,70 @@ test('Set address displays preflight failures and preserves pending submission l
   assert.equal(feedback.textContent, error.message);
   assert.equal(checkPending.hidden, false);
   await form.handlers.submit(event);
-  assert.equal(attempts, 3);
-  assert.match(feedback.textContent, /Check the pending operation/);
+  assert.equal(attempts, 4, 'the durable gate checks the latest pending state');
+  assert.equal(feedback.textContent, error.message);
+  assert.equal(checkPending.hidden, false);
+});
+
+test('management recovery preserves pending status on lock contention and drops stale retries', async () => {
+  const results = new Element();
+  const account = '0x' + 'a'.repeat(40);
+  let session = { account, chainId: '0x7a69' };
+  let changeSession;
+  const timers = new Map();
+  let nextTimer = 0;
+  const operations = [
+    ['checkAddressProgress', 'Check pending address update'],
+    ['checkRenewalProgress', 'Check pending renewal'],
+    ['checkTransferProgress', 'Check pending transfer']
+  ];
+  let recover = async () => ({ state: 'pending', hash: '0x123' });
+  runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
+    document: {
+      getElementById: id => id === 'search-result-area' ? results : new Element(),
+      querySelector: () => null, querySelectorAll: () => [], createElement: () => new Element(),
+      addEventListener: (_name, handler) => handler()
+    },
+    window: { addEventListener() {}, location: { href: 'http://localhost/' } },
+    localRegistry: { address: account },
+    URL, clearInterval() {}, TransactionLockBusyError,
+    setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    getWalletSession: () => session,
+    onWalletSessionChange: handler => { changeSession = handler; },
+    checkPendingCommitment: async () => ({ state: 'none' }),
+    recoverAddressChange: () => recover(),
+    recoverRenewal: () => recover(),
+    recoverTransfer: () => recover()
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const retries = name => [...timers.values()].filter(({ fn }) => fn.name === name);
+  const statuses = results.siblings.filter(node => node.textContent?.includes('0x123'));
+  const pendingMessages = statuses.map(node => node.textContent);
+  assert.equal(statuses.length, 3);
+  recover = async () => { throw new TransactionLockBusyError(); };
+  for (const [timerName, buttonLabel] of operations) {
+    assert.equal(retries(timerName).length, 1);
+    await retries(timerName)[0].fn();
+    const button = results.siblings.find(node => node.textContent === buttonLabel);
+    assert.equal(button.hidden, false);
+    await button.handlers.click();
+    assert.deepEqual(retries(timerName).map(({ delay }) => delay), [3000]);
+  }
+  assert.deepEqual(statuses.map(node => node.textContent), pendingMessages);
+
+  recover = async () => ({ state: 'none' });
+  for (const [timerName] of operations) {
+    await retries(timerName)[0].fn();
+    assert.equal(retries(timerName).length, 0);
+  }
+
+  const response = Promise.withResolvers();
+  recover = () => response.promise;
+  const checks = operations.map(([, label]) => results.siblings.find(node => node.textContent === label).handlers.click());
+  session = { account, chainId: '0x1d' };
+  changeSession();
+  response.reject(new TransactionLockBusyError());
+  await Promise.all(checks);
+  assert.equal(timers.size, 0);
 });

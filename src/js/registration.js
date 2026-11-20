@@ -2,6 +2,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry, verifyRegistryRuntime } from './registry.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -80,10 +81,24 @@ async function validateContext(abi, expectedContext) {
     throw new Error('Connect a disposable local EVM wallet account.');
   }
   async function walletRead(method, params = []) {
+    let timer;
+    let timedOut = false;
     try {
-      return await session.provider.request({ method, params });
+      // Only wallet reads can time out. Signing must keep its lock until the wallet responds.
+      return await Promise.race([
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error());
+          }, 10000);
+        }),
+        session.provider.request({ method, params })
+      ]);
     } catch {
+      if (timedOut) throw new Error('Wallet verification timed out (' + method + '). Check the wallet RPC and retry.');
       throw new Error('Wallet could not verify Local Anvil (' + method + '). Check the wallet RPC and retry.');
+    } finally {
+      clearTimeout(timer);
     }
   }
   async function checkWalletAndChain() {
@@ -162,7 +177,7 @@ async function validateContext(abi, expectedContext) {
 }
 
 function storageKey(context) {
-  return 'helyx.local.registration.v1:' + context.chainId + ':' + context.contract + ':' + context.account;
+  return pendingOperationKey('registration', context);
 }
 
 function validateRecord(record, context) {
@@ -186,6 +201,7 @@ function validateRecord(record, context) {
       || BigInt(record.reveal.price) >= 1n << 256n))
     || (record.commitment !== null && (typeof record.commitment !== 'string' || !HASH.test(record.commitment)))
     || !['prepared', 'requesting', 'submitted', 'rejected', 'uncertain'].includes(record.commitState)
+    || (['prepared', 'rejected'].includes(record.commitState) && record.commitTxHash !== null)
     || (record.commitNonce !== null && !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(record.commitNonce))
     || (record.commitState !== 'prepared' && (record.commitment === null || record.commitNonce === null))
     || (record.commitState === 'submitted' && record.commitTxHash === null)) {
@@ -246,11 +262,9 @@ export async function recoverPendingRegistration() {
 }
 
 async function withRegistrationLock(action) {
-  if (!navigator.locks) throw new Error('Web Locks are required to safely recover this registration.');
   const session = getWalletSession();
   const context = await validateRegistrationContext();
-  return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
-    if (!lock) throw new Error('A registration operation is already in progress in another tab. Check again shortly.');
+  return withTransactionLock(context, async () => {
     assertSession(session);
     return action(context, session);
   });
@@ -270,6 +284,9 @@ export function discardPendingRegistration() {
       throw new Error('This attempt is still live or unresolved. Check its status before discarding.');
     }
     assertSession(session);
+    const checked = record.commitTxHash === null && progress.hash
+      ? { ...record, commitTxHash: progress.hash, commitState: 'submitted' } : record;
+    assertPendingRecordUnchanged(storedRecord, checked);
     try { localStorage.removeItem(storageKey(context)); } catch {
       throw new Error('Browser storage unavailable. Pending registration could not be discarded.');
     }
@@ -337,21 +354,19 @@ function assertSession(session) {
 }
 
 export async function submitCommitment(parameters) {
-  if (!navigator.locks) throw new Error('This browser must support Web Locks for safe local commitment submission.');
-  const context = await validateRegistrationContext();
-  const session = getWalletSession();
-  return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
-    if (!lock) throw new Error('A commitment request is already open in another tab.');
+  return withRegistrationLock(async (context, session) => {
+    const abi = await metadata();
+    await verifyRuntimeCode(context, abi);
+    await assertNoOtherPendingTransactions(context, session, 'registration');
     assertSession(session);
     const record = prepareRegistration(context, parameters);
-    const abi = await metadata();
-    await verifyRuntimeCode(record, abi);
     const commitment = await calculateCommitment(record, abi);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local account nonce.');
     await validateWalletTransactionContext(record);
     const requesting = { ...record, commitment, commitNonce: nonce, commitState: 'requesting' };
     assertSession(session);
+    assertPendingRecordUnchanged(storedRecord, record);
     save(requesting);
     let hash;
     try {
@@ -363,10 +378,12 @@ export async function submitCommitment(parameters) {
       });
     } catch (error) {
       const rejected = [error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001);
+      assertPendingRecordUnchanged(storedRecord, requesting);
       save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain' });
       assertSession(session);
       return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears };
     }
+    assertPendingRecordUnchanged(storedRecord, requesting);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       save({ ...requesting, commitState: 'uncertain' });
       assertSession(session);
@@ -380,17 +397,21 @@ export async function submitCommitment(parameters) {
 }
 
 export function checkPendingCommitment() {
-  return withRegistrationLock((context, session) => checkCommitment(storedRecord(context), session));
+  return withRegistrationLock(reconcileRegistrationUnderLock);
 }
 
-async function checkCommitment(record, session) {
+export function reconcileRegistrationUnderLock(context, session, settle = true) {
+  return checkCommitment(storedRecord(context), session, settle);
+}
+
+async function checkCommitment(record, session, settle = true) {
   if (!record) return Object.freeze({ state: 'none' });
   await verifyAnchor(record);
   assertSession(session);
   if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
     const abi = await metadata();
     await verifyRuntimeCode(record, abi);
-    return reconcileReveal(record, abi, session);
+    return reconcileReveal(record, abi, session, settle);
   }
   if (record.commitState === 'prepared' || record.commitState === 'rejected') {
     return Object.freeze({ state: record.commitState, label: record.label, numYears: record.numYears });
@@ -414,8 +435,13 @@ async function checkCommitment(record, session) {
       return Object.freeze({ state: 'unknown', label: record.label, numYears: record.numYears });
     }
     if (!HASH.test(logs[0].transactionHash)) throw new Error('Invalid commitment transaction hash.');
-    record = { ...record, commitTxHash: logs[0].transactionHash.toLowerCase(), commitState: 'submitted' };
-    save(record);
+    assertSession(session);
+    const recovered = { ...record, commitTxHash: logs[0].transactionHash.toLowerCase(), commitState: 'submitted' };
+    if (settle) {
+      assertPendingRecordUnchanged(storedRecord, record);
+      save(recovered);
+    }
+    record = recovered;
   }
   const hash = record.commitTxHash;
   const tx = await rpc('eth_getTransactionByHash', [hash]);
@@ -549,20 +575,18 @@ function requireRegistrationQuote(accepted, current) {
 }
 
 export async function completeRegistration(acceptedQuote) {
-  if (!navigator.locks) throw new Error('Web Locks are required for safe registration.');
-  const context = await validateRegistrationContext();
-  const session = getWalletSession();
-  return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
-    if (!lock) throw new Error('A registration request is already open in another tab.');
+  return withRegistrationLock(async (context, session) => {
+    const abi = await metadata();
+    await verifyRuntimeCode(context, abi);
+    await assertNoOtherPendingTransactions(context, session, 'registration');
     assertSession(session);
-    const record = storedRecord(context);
+    let record = storedRecord(context);
     const progress = await checkCommitment(record, session);
     if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
+    if (!record.commitTxHash) record = { ...record, commitTxHash: progress.hash, commitState: 'submitted' };
     const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
     const quote = await readRegistrationQuote(record, progress, session, reader);
     requireRegistrationQuote(acceptedQuote, quote);
-    const abi = await metadata();
-    await verifyRuntimeCode(record, abi);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local nonce.');
     const transaction = { from: record.account, to: record.contract, chainId: CHAIN_ID, nonce,
@@ -579,6 +603,7 @@ export async function completeRegistration(acceptedQuote) {
     requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
     await validateWalletTransactionContext(record);
     assertSession(session);
+    assertPendingRecordUnchanged(storedRecord, record);
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price } };
     save(pending);
     let hash;
@@ -586,12 +611,14 @@ export async function completeRegistration(acceptedQuote) {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [transaction] });
     } catch (error) {
       const codes = [error?.code, error?.data?.originalError?.code].map(Number);
+      assertPendingRecordUnchanged(storedRecord, pending);
       // Insufficient-funds errors can be ambiguous across providers. Preserve them for reconciliation.
       pending.reveal.state = codes.includes(4001) ? 'rejected' : 'uncertain';
       save(pending);
       assertSession(session);
       return { state: codes.includes(4001) ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
     }
+    assertPendingRecordUnchanged(storedRecord, pending);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       pending.reveal.state = 'uncertain'; save(pending);
       assertSession(session);
@@ -604,7 +631,7 @@ export async function completeRegistration(acceptedQuote) {
   });
 }
 
-async function reconcileReveal(record, abi, session) {
+async function reconcileReveal(record, abi, session, settle = true) {
   const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
   const id = await reader.idOf(record.label);
   const topic = abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'];
@@ -635,7 +662,10 @@ async function reconcileReveal(record, abi, session) {
     || tx.blockHash?.toLowerCase() !== receipt.blockHash?.toLowerCase()) throw new Error('Invalid registration receipt.');
   assertSession(session);
   if (receipt.status === '0x0') {
-    save({ ...record, reveal: null, revealTxHash: null });
+    if (settle) {
+      assertPendingRecordUnchanged(storedRecord, record);
+      save({ ...record, reveal: null, revealTxHash: null });
+    }
     return { ...summary, state: 'revealReverted' };
   }
   if (receipt.status !== '0x1' || !Array.isArray(receipt.logs)) throw new Error('Invalid registration receipt status.');
@@ -651,11 +681,10 @@ async function reconcileReveal(record, abi, session) {
   const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
   await validateRegistrationContext();
   assertSession(session);
-  // Delete only after verified receipt/event and refreshed state. Failure retains recovery material.
-  const saved = storedRecord(record);
-  if (saved && (saved.secret !== record.secret || saved.commitment !== record.commitment)) {
-    throw new Error('Pending registration changed in another tab. Refresh its status.');
+  if (settle) {
+    // Delete only after verified receipt/event and refreshed state.
+    assertPendingRecordUnchanged(storedRecord, record);
+    try { localStorage.removeItem(storageKey(record)); } catch { throw new Error('Registration confirmed; secret cleanup failed. Check status again.'); }
   }
-  try { localStorage.removeItem(storageKey(record)); } catch { throw new Error('Registration confirmed; secret cleanup failed. Check status again.'); }
   return { ...summary, state: 'registered', owner, resolved, expiry: expiry.toString() };
 }

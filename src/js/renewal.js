@@ -2,6 +2,7 @@ import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 
 const YEAR = 365n * 86400n;
 const GRACE = 30n * 86400n;
@@ -13,7 +14,7 @@ const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const METHOD = 'renew(string,uint256,uint256)';
 const EVENT = 'NameRenewed(uint256,string,uint256)';
 const word = number => BigInt(number).toString(16).padStart(64, '0');
-const key = ({ contract, account }) => 'helyx.renewal.31337:' + contract + ':' + account;
+const key = context => pendingOperationKey('renewal', context);
 
 async function metadata() {
   const response = await fetch(new URL('./abi/GL1Names.json', import.meta.url), { credentials: 'omit', signal: AbortSignal.timeout(10000) });
@@ -90,11 +91,12 @@ function requireSameQuote(accepted, fresh) {
 }
 
 export async function submitRenewal(accepted) {
-  if (!navigator.locks) throw new Error('Web Locks are required for safe renewals.');
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
-  return navigator.locks.request(key(context), { ifAvailable: true }, async lock => {
-    if (!lock || read(context)) throw new Error('A renewal is already pending. Check its status before retrying.');
+  return withTransactionLock(context, async () => {
+    assertSession(session);
+    if (read(context)) throw new PendingTransactionError('A renewal is already pending. Check its status before retrying.');
+    await assertNoOtherPendingTransactions(context, session, 'renewal');
     assertSession(session);
     const { label, numYears } = validateRegistrationParameters(accepted);
     const quote = await quoteAt(context, label, numYears);
@@ -124,16 +126,22 @@ export async function submitRenewal(accepted) {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] });
     } catch (error) {
       if ([error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001)) {
+        assertPendingRecordUnchanged(read, record);
         localStorage.removeItem(key(context));
         throw new Error('Renewal declined.');
       }
-      throw new Error('Renewal submission is unresolved. Check pending status before retrying.');
+      throw new PendingTransactionError('Renewal submission is unresolved. Check pending status before retrying.');
     }
-    if (typeof hash !== 'string' || !HASH.test(hash)) throw new Error('Wallet returned no valid hash. Check pending status before retrying.');
-    const submitted = { ...record, hash: hash.toLowerCase() };
-    save(submitted);
-    assertSession(session);
-    return reconcile(submitted, abi, session);
+    if (typeof hash !== 'string' || !HASH.test(hash)) throw new PendingTransactionError('Wallet returned no valid hash. Check pending status before retrying.');
+    try {
+      assertPendingRecordUnchanged(read, record);
+      const submitted = { ...record, hash: hash.toLowerCase() };
+      save(submitted);
+      assertSession(session);
+      return await reconcile(submitted, abi, session);
+    } catch (error) {
+      throw new PendingTransactionError(error.message);
+    }
   });
 }
 
@@ -144,7 +152,7 @@ function matchesTransaction(tx, record, abi, hash) {
     && BigInt(tx.nonce) === BigInt(record.nonce) && BigInt(tx.value) === BigInt(record.price);
 }
 
-async function reconcile(record, abi, session) {
+async function reconcile(record, abi, session, settle = true) {
   const anchor = await rpc('eth_getBlockByNumber', [record.anchorBlockNumber, false]);
   if (anchor?.hash?.toLowerCase() !== record.anchorBlockHash) throw new Error('Local chain history changed. Check the saved renewal before retrying.');
   const topics = [abi.topic, '0x' + word(record.id)];
@@ -184,7 +192,8 @@ async function reconcile(record, abi, session) {
   }
   await validateLocalTransactionContext();
   assertSession(session);
-  localStorage.removeItem(key(record));
+  assertPendingRecordUnchanged(read, record);
+  if (settle) localStorage.removeItem(key(record));
   return { ...summary, state: receipt.status === '0x1' ? 'success' : 'reverted' };
 }
 
@@ -192,11 +201,11 @@ export async function recoverRenewal() {
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
   if (!read(context)) return { state: 'none' };
-  if (!navigator.locks) throw new Error('Web Locks are required to reconcile the saved renewal.');
-  return navigator.locks.request(key(context), { ifAvailable: true }, async lock => {
-    assertSession(session);
-    if (!lock) return { state: 'pending' };
-    const record = read(context);
-    return record ? reconcile(record, await metadata(), session) : { state: 'none' };
-  });
+  return withTransactionLock(context, () => reconcileRenewalUnderLock(context, session));
+}
+
+export async function reconcileRenewalUnderLock(context, session, settle = true) {
+  assertSession(session);
+  const record = read(context);
+  return record ? reconcile(record, await metadata(), session, settle) : { state: 'none' };
 }

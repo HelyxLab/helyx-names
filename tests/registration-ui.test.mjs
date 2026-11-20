@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { pendingOperationKey, TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
 class Element {
   children = [];
@@ -17,7 +18,7 @@ class Element {
   removeAttribute() {}
 }
 
-test('registration duration selects an exact contract quote and restores the submitted choice', async () => {
+test('registration duration and pending status stay in sync', async t => {
   const source = readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
   const zero = '0x' + '0'.repeat(40);
   const session = { account: '0x' + 'a'.repeat(40), chainId: '0x7a69' };
@@ -28,12 +29,17 @@ test('registration duration selects an exact contract quote and restores the sub
   const requestedYears = [];
   let saved = { state: 'none' };
   let commitOutcome = 'pending';
+  let commitRequest;
+  let walletOpen = false;
+  let discardBusy = false;
   let checks = 0;
   let countdownStarts = 0;
   let registeredOwner = null;
   let available = true;
   let expiry = 0n;
   let blockTime = 1n;
+  const storage = {};
+  const storageKey = pendingOperationKey('registration', { account: session.account, contract: session.account });
   async function openPage() {
     const results = new Element();
     const nav = new Element();
@@ -45,6 +51,7 @@ test('registration duration selects an exact contract quote and restores the sub
     toggle.getAttribute = () => expanded;
     toggle.setAttribute = (_name, value) => { expanded = value; };
     const media = new Element();
+    const windowEvents = new Element();
     const timers = new Map();
     let nextTimer = 0;
     const nodes = { 'search-form': new Element(), 'search-input': new Element(), 'search-result-area': results,
@@ -57,7 +64,8 @@ test('registration duration selects an exact contract quote and restores the sub
     firstLink.focus = () => { document.activeElement = firstLink; };
     runInNewContext(source, {
       document,
-      window: { confirm: () => true, addEventListener() {}, matchMedia: () => media,
+      window: { confirm: () => true, addEventListener: windowEvents.addEventListener.bind(windowEvents),
+        localStorage: storage, matchMedia: () => media,
         location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} } },
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
@@ -73,11 +81,28 @@ test('registration duration selects an exact contract quote and restores the sub
           return years === 5 ? 9n * unit + 1n : 2n * unit;
         }
       }) }),
-      checkPendingCommitment: async () => { checks++; return saved; },
+      pendingOperationKey, TransactionLockBusyError,
+      checkPendingCommitment: async () => {
+        checks++;
+        if (walletOpen) throw new TransactionLockBusyError();
+        return saved;
+      },
       recoverAddressChange: async () => ({ state: 'none' }),
       recoverRenewal: async () => ({ state: 'none' }),
       recoverTransfer: async () => ({ state: 'none' }),
-      submitCommitment: async ({ label, numYears }) => (saved = { state: commitOutcome, label, numYears }),
+      submitCommitment: async ({ label, numYears }) => {
+        if (walletOpen) throw new TransactionLockBusyError();
+        if (commitRequest) {
+          walletOpen = true;
+          try { await commitRequest; } finally { walletOpen = false; }
+        }
+        return (saved = { state: commitOutcome, label, numYears });
+      },
+      discardPendingRegistration: async () => {
+        if (discardBusy) throw new TransactionLockBusyError();
+        assert.equal(saved.state, 'rejected');
+        saved = { state: 'none' };
+      },
       quoteRegistration: async () => ({ ...saved, price: '1' }),
       completeRegistration: async () => {
         saved = { ...saved, revealRejected: true };
@@ -90,7 +115,7 @@ test('registration duration selects an exact contract quote and restores the sub
     return { form, duration: find(form, node => node.children.length === 10),
       price: find(form, node => node.id === 'registration-price'),
       commit: find(form, node => node.type === 'submit'), panel, timers, searchStatus: nodes['search-status'],
-      toggle, nav, firstLink, media, document, results };
+      toggle, nav, firstLink, media, document, results, windowEvents };
   }
   const page = await openPage();
   assert.equal(page.searchStatus.textContent, 'lucas.gl1. Available.');
@@ -134,6 +159,53 @@ test('registration duration selects an exact contract quote and restores the sub
   assert.match(rejected.panel.children[0].textContent, /Wallet request declined/);
   assert.equal(find(rejected.panel, node => node.textContent === 'Discard unsubmitted attempt').hidden, false);
   assert.match((await openPage()).panel.children[0].textContent, /Wallet request declined/);
+
+  await t.test('rejection and discard re-enable Commit in both open tabs without reload', async () => {
+    saved = { state: 'none' };
+    const first = await openPage();
+    const second = await openPage();
+    const reply = Promise.withResolvers();
+    commitRequest = reply.promise;
+    const submitted = first.form.handlers.submit(event);
+    await second.form.handlers.submit(event);
+    assert.match(second.panel.children[0].textContent, /operation is in progress/);
+    reply.resolve();
+    await submitted;
+    commitRequest = null;
+    assert.match(first.panel.children[0].textContent, /Wallet request declined/);
+    assert.equal(first.commit.disabled, true);
+
+    const stored = { key: storageKey, storageArea: storage };
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    const before = checks;
+    second.windowEvents.handlers.storage({ ...stored, key: storageKey + ':other' });
+    second.windowEvents.handlers.storage({ ...stored, storageArea: {} });
+    assert.equal(checks, before);
+    second.windowEvents.handlers.storage({ ...stored, newValue: null });
+    await flush();
+    assert.match(second.panel.children[0].textContent, /Wallet request declined/);
+    assert.doesNotMatch(second.panel.children[0].textContent, /operation is in progress/);
+    assert.equal(second.commit.disabled, true, 'a storage event does not override the verified record');
+
+    const discard = find(first.panel, node => node.textContent === 'Discard unsubmitted attempt');
+    discardBusy = true;
+    await discard.handlers.click();
+    assert.equal(first.commit.disabled, true);
+    assert.equal(first.timers.size, 1);
+    discardBusy = false;
+    await first.timers.values().next().value();
+    assert.equal(discard.hidden, false, 'contention retries the status check, not discard');
+    assert.equal(saved.state, 'rejected');
+    await discard.handlers.click();
+    assert.equal(first.commit.disabled, false);
+    assert.equal(first.duration.disabled, false);
+    assert.equal(discard.hidden, true);
+    second.windowEvents.handlers.storage({ ...stored, newValue: null });
+    await flush();
+    assert.equal(second.commit.disabled, false);
+    assert.equal(second.duration.disabled, false);
+    assert.match(second.panel.children[0].textContent, /No pending commitment/);
+  });
 
   saved = { state: 'committed', label: 'lucas', numYears: 5 };
   const reveal = await openPage();
