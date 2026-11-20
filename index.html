@@ -65,7 +65,7 @@
         <div class="hero-badge-wrap">
           <div class="hero-badge">
             <span class="pulse-indicator"></span>
-            <span>Genesis L1 Ecosystem · Chain ID 29</span>
+            <span>Genesis L1 · Development preview</span>
           </div>
         </div>
 
@@ -75,7 +75,7 @@
         </h1>
 
         <p class="hero-description">
-          Replace complex blockchain addresses with simple, human-readable names. Register a <strong>.gl1</strong> name and make your identity easier to recognize across the Genesis ecosystem.
+          Replace complex blockchain addresses with simple, human-readable names. Register your .gl1 name, own it on-chain, and connect it to your Genesis L1 EVM address.
         </p>
 
         <!-- Search Form -->
@@ -94,6 +94,7 @@
                 id="search-input" 
                 class="search-input" 
                 placeholder="Search or register your .gl1 name"
+                aria-describedby="search-rules"
                 required
               >
             </div>
@@ -108,13 +109,13 @@
               </svg>
             </button>
           </form>
-
+          <p id="search-rules" class="search-helper">3–63 characters before .gl1 · a–z, 0–9, hyphens · No leading or trailing hyphen.</p>
         </div>
 
         <!-- Dynamic Search Result Area -->
         <div class="search-result-area" id="search-result-area" role="status" aria-live="polite">
           <div class="search-result-card">
-            <p class="demo-disclaimer-banner">Local Anvil · Configure a local registry to search .gl1 names.</p>
+            <p class="demo-disclaimer-banner">Search for a .gl1 name to check its availability.</p>
           </div>
         </div>
       </div>
@@ -124,10 +125,10 @@
     <section class="section" id="how-it-works">
       <div class="container">
         <div class="section-header">
-          <span class="section-label">Seamless Protocol</span>
+          <span class="section-label">Getting Started</span>
           <h2 class="section-title">How Helyx Names Works</h2>
           <p class="section-desc">
-            Bridging human identity with decentralized cryptographic infrastructure across Genesis L1.
+            Find a name, register it with your wallet, and manage it on-chain.
           </p>
         </div>
 
@@ -136,10 +137,10 @@
             <div class="step-number">01</div>
             <h3 class="step-title">Choose your name</h3>
             <p class="step-text">
-              Select your unique <strong>.gl1</strong> username. Naming rules enforce minimum lengths, character sets, and protection against front-running during registration.
+              Search for an available <strong>.gl1</strong> name, then choose a registration duration and review the price.
             </p>
             <div class="step-note">
-              Names are uniquely minted as transferable on-chain ownership tokens.
+              You can check availability without connecting a wallet.
             </div>
           </div>
 
@@ -147,35 +148,35 @@
             <div class="step-number">02</div>
             <h3 class="step-title">Connect your EVM wallet</h3>
             <p class="step-text">
-              Connect MetaMask, Rabby, or another injected EVM wallet and select Genesis L1 (chain ID 29).
+              Connect MetaMask, Rabby, or another browser EVM wallet. For this development preview, select Local Anvil (chain ID 31337).
             </p>
             <div class="step-note">
-              Wallet connection and network selection are available in this preview.
+              Submit your commitment, then wait for the 60-second minimum before completing registration.
             </div>
           </div>
 
           <div class="step-card">
             <div class="step-number">03</div>
-            <h3 class="step-title">Use across Genesis</h3>
+            <h3 class="step-title">Complete registration</h3>
             <p class="step-text">
-              The MVP associates .gl1 names with EVM addresses (<code style="color: var(--accent-cyan);">0x...</code>) for applications integrating Genesis L1 naming.
+              Review the price and confirm registration in your wallet. Your name initially resolves to your wallet address.
             </p>
             <div class="step-note">
-              Search reads the configured Local Anvil registry (chain ID 31337).
+              Complete registration within 24 hours of the commitment.
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Planned Features Section -->
+    <!-- Features Section -->
     <section class="section" id="features">
       <div class="container">
         <div class="section-header">
           <span class="section-label">Core Capabilities</span>
-          <h2 class="section-title">Designed as Public Infrastructure</h2>
+          <h2 class="section-title">What You Can Do</h2>
           <p class="section-desc">
-            Helyx Names is engineered as an open resolution protocol for all dApps, explorers, and services on Genesis L1.
+            Register, resolve, and manage .gl1 names through an EVM registry.
           </p>
         </div>
 
@@ -188,11 +189,10 @@
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">Human-Readable Names</h3>
-              <span class="feature-badge-dev">Planned</span>
+              <h3 class="feature-title">Register</h3>
             </div>
             <p class="feature-desc">
-              Clean, canonical identifiers formatted as <code style="color: var(--accent-cyan);">name.gl1</code>. Eliminates hex copy-paste errors and establishes verifiable digital identities.
+              Register an available .gl1 name for one to ten years.
             </p>
           </div>
 
@@ -204,11 +204,10 @@
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">EVM Address Association</h3>
-              <span class="feature-badge-dev">Planned</span>
+              <h3 class="feature-title">Set Address</h3>
             </div>
             <p class="feature-desc">
-              Associate a .gl1 name with an EVM address on Genesis L1. The MVP focuses on the EVM address format.
+              Choose the EVM address that your active .gl1 name resolves to.
             </p>
           </div>
 
@@ -222,10 +221,9 @@
             </div>
             <div class="feature-header-row">
               <h3 class="feature-title">On-Chain Ownership</h3>
-              <span class="feature-badge-dev">Planned</span>
             </div>
             <p class="feature-desc">
-              Domain rights represented as standard, transferable NFT tokens on the Genesis EVM layer. True non-custodial ownership secured by decentralized consensus.
+              Each registration is represented by an ERC-721 token held in the owner’s wallet.
             </p>
           </div>
 
@@ -239,11 +237,10 @@
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">Trustless Name Transfers</h3>
-              <span class="feature-badge-dev">Planned</span>
+              <h3 class="feature-title">Transfer</h3>
             </div>
             <p class="feature-desc">
-              Transfer names between accounts safely. When transferred, existing resolution records are cleanly detached to ensure the new owner configures their own addresses.
+              Transfer an active name to another account. The contract automatically resets resolution to the recipient’s address.
             </p>
           </div>
 
@@ -256,28 +253,25 @@
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">Public Name Resolution</h3>
-              <span class="feature-badge-dev">Planned</span>
+              <h3 class="feature-title">Resolve</h3>
             </div>
             <p class="feature-desc">
-              Open JavaScript/TypeScript SDK for any project to resolve names directly against on-chain smart contracts without centralized API gatekeepers.
+              Look up the EVM address linked to an active .gl1 name.
             </p>
           </div>
 
           <div class="feature-card">
             <div class="feature-icon-wrap">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="9" cy="21" r="1"></circle>
-                <circle cx="20" cy="21" r="1"></circle>
-                <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"></path>
+                <circle cx="12" cy="12" r="9"></circle>
+                <path d="M12 7v5l3 2"></path>
               </svg>
             </div>
             <div class="feature-header-row">
-              <h3 class="feature-title">Secondary Marketplace</h3>
-              <span class="feature-badge-dev">Planned</span>
+              <h3 class="feature-title">Renew</h3>
             </div>
             <p class="feature-desc">
-              Buy and sell valuable domain labels in a trustless escrow marketplace with atomic swaps and an innovative buy-and-renew flow in a single transaction.
+              Extend a registration before it expires or during the 30-day grace period.
             </p>
           </div>
         </div>
@@ -288,16 +282,16 @@
             <span class="section-label">Architecture Preview</span>
             <h3>EVM-First Architecture</h3>
             <p>
-              Helyx Names uses the Genesis L1 EVM (chain ID 29) for .gl1 ownership and EVM address resolution. Cosmos compatibility remains a possible future extension.
+              Helyx Names is being developed for the Genesis L1 EVM. The registry records .gl1 ownership, expiry, and EVM address records on-chain.
             </p>
             <p style="font-size: 0.88rem; color: var(--text-muted);">
-              Current frontend supports EVM wallet connection and network selection. Name searches read a separately configured Local Anvil registry (chain ID 31337).
+              The development preview uses a local registry for searches and transactions.
             </p>
           </div>
 
           <div class="arch-visual-box">
             <div class="arch-tree-line">
-              <span class="tag">Network:</span>
+              <span class="tag">Target network:</span>
               <span class="val">Genesis L1</span>
             </div>
             <div class="arch-tree-line">
@@ -314,7 +308,7 @@
             </div>
             <div class="arch-tree-line">
               <span class="tag">Status:</span>
-              <span class="val" style="color: var(--accent-amber);">Wallet Connection · Local Anvil Search</span>
+              <span class="val" style="color: var(--accent-amber);">Development preview</span>
             </div>
           </div>
         </div>
@@ -336,7 +330,7 @@
       <p class="modal-desc">Choose an installed EVM wallet.</p>
       <div class="wallet-options-list" id="wallet-options"></div>
       <p id="wallet-status" class="wallet-status" role="status" aria-live="polite"></p>
-      <button type="button" id="wallet-switch" class="btn btn-outline" hidden>Switch to Genesis L1</button>
+      <button type="button" id="wallet-switch" class="btn btn-outline" hidden>Switch network</button>
 
     </div>
   </div>
@@ -356,7 +350,7 @@
             <strong style="font-size: 1.1rem; color: #ffffff;">Helyx Names</strong>
           </div>
           <p>
-            Human-readable names for the Genesis blockchain. Your identity on Genesis L1.
+            A naming service being developed for Genesis L1.
           </p>
         </div>
 
@@ -381,7 +375,7 @@
         <div>
           <h4 class="footer-col-title">Project</h4>
           <ul class="footer-links-list">
-            <li><a href="./docs/helyx-names-technical-plan.md" class="footer-link">Technical Plan</a></li>
+            <li><a href="./docs/helyx-names-technical-plan.md" class="footer-link">Historical Technical Plan</a></li>
             <li><a href="#" class="footer-link btn-connect-wallet">Connect Wallet</a></li>
           </ul>
         </div>

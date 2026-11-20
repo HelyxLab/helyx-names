@@ -1,7 +1,7 @@
 import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
-import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration } from './registration.js';
+import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
@@ -22,6 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let countdownTimer = null;
   let countdownAnchor = null;
   let lastProgress = null;
+  let updateRegistrationControls = () => {};
   let addressBusy = false;
   let addressPending = false;
   let addressTimer = null;
@@ -232,13 +233,14 @@ document.addEventListener('DOMContentLoaded', () => {
   commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions);
   searchResultArea.after(commitPanel);
 
-  function showCommitment(progress) {
+  function showCommitment(progress, feedback = '') {
     stopStatusPolling();
     lastProgress = progress;
+    updateRegistrationControls();
     const description = {
       none: 'No pending commitment for this local account.',
       prepared: 'Preparation saved; no wallet submission was started.',
-      rejected: 'Wallet request declined.',
+      rejected: 'Wallet request declined. Discard this attempt to start again.',
       unknown: 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
       pending: 'Commit transaction pending. Check again after it is mined.',
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
@@ -249,33 +251,40 @@ document.addEventListener('DOMContentLoaded', () => {
       inactive: 'Commitment is no longer active. Check your wallet for a completed registration.',
       revealPending: 'Registration transaction pending. Check again after mining.',
       revealUnknown: 'Registration outcome unknown. Check the wallet; another submission is blocked.',
-      revealReverted: 'Registration reverted. Check status to review and retry.',
+      revealRejected: 'Wallet request declined. Rechecking the commitment…',
+      revealReverted: 'Registration reverted. Rechecking the commitment…',
       registered: 'Registration confirmed. Ownership, resolution and expiry refreshed.'
     };
-    commitMessage.textContent = 'Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + progress.numYears + ' year(s) · ' : '')
-      + description[progress.state];
+    commitMessage.textContent = 'Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
+      + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
+      + (feedback ? ' ' + feedback : '');
     commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
       + (progress.expires ? ' · Deadline: ' + formatDate(BigInt(progress.expires)) : '')
       + (progress.blockTimestamp ? ' · Checked block time: ' + formatDate(BigInt(progress.blockTimestamp)) : '');
-    stopCountdown();
     countdown.hidden = progress.state !== 'waiting';
     countdownExplanation.hidden = progress.state !== 'waiting';
-    countdownNote.textContent = '';
     if (progress.state === 'waiting' && progress.blockTimestamp && progress.revealAfter) {
       const key = progress.blockTimestamp + ':' + progress.revealAfter;
-      if (countdownAnchor?.key !== key) countdownAnchor = { key, started: performance.now(),
-        seconds: Number(BigInt(progress.revealAfter) - BigInt(progress.blockTimestamp)) };
-      const tick = () => {
-        const seconds = Math.max(0, Math.ceil(countdownAnchor.seconds - (performance.now() - countdownAnchor.started) / 1000));
-        const display = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
-        if (countdown.textContent !== display) countdown.textContent = display;
-        countdownNote.textContent = seconds ? 'Estimated wait. Eligibility is verified on-chain.'
-          : 'Waiting for a new blockchain timestamp. Anvil must mine a block to verify readiness.';
-        if (!seconds) stopCountdown();
-      };
-      tick();
-      if (countdown.textContent !== '00:00') countdownTimer = setInterval(tick, 1000);
-    } else countdownAnchor = null;
+      if (countdownAnchor?.key !== key) {
+        stopCountdown();
+        countdownAnchor = { key, started: performance.now(),
+          seconds: Number(BigInt(progress.revealAfter) - BigInt(progress.blockTimestamp)) };
+        const tick = () => {
+          const seconds = Math.max(0, Math.ceil(countdownAnchor.seconds - (performance.now() - countdownAnchor.started) / 1000));
+          const display = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+          if (countdown.textContent !== display) countdown.textContent = display;
+          countdownNote.textContent = seconds ? 'Estimated wait. Eligibility is verified on-chain.'
+            : 'Waiting for a new blockchain timestamp. Anvil must mine a block to verify readiness.';
+          if (!seconds) stopCountdown();
+        };
+        tick();
+        if (countdown.textContent !== '00:00') countdownTimer = setInterval(tick, 1000);
+      }
+    } else {
+      stopCountdown();
+      countdownAnchor = null;
+      countdownNote.textContent = '';
+    }
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted'].includes(progress.state);
@@ -283,6 +292,8 @@ document.addEventListener('DOMContentLoaded', () => {
     complete.hidden = progress.state !== 'committed';
     if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'committed'].includes(progress.state)) {
       statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
+    } else if (['revealRejected', 'revealReverted'].includes(progress.state)) {
+      statusTimer = setTimeout(() => refreshCommitment(progress.state === 'revealReverted' ? 'Registration reverted.' : ''), 0);
     }
     if (progress.state === 'registered') {
       searchInput.value = progress.label + '.gl1';
@@ -290,12 +301,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function refreshCommitment() {
+  async function refreshCommitment(feedback = '') {
     if (checkingStatus || commitBusy) {
       const session = getWalletSession();
       if (session.account && session.chainId === '0x7a69') {
         stopStatusPolling();
-        statusTimer = setTimeout(refreshCommitment, 500);
+        statusTimer = setTimeout(() => refreshCommitment(feedback), 500);
       }
       return;
     }
@@ -305,42 +316,63 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!lastProgress) commitMessage.textContent = 'Local Anvil · Checking the latest blockchain state…';
     try {
       const progress = await checkPendingCommitment();
-      if (version === commitStatusVersion) showCommitment(progress);
+      if (version === commitStatusVersion) showCommitment(progress, feedback);
     } catch (error) {
       if (version === commitStatusVersion) {
-        stopCountdown();
-        countdownExplanation.hidden = true;
         complete.hidden = true;
         discardCommit.hidden = true;
-        countdownNote.textContent = 'Status check failed. Check pending commitment to retry.';
-        commitMessage.textContent = 'Local Anvil · ' + error.message;
+        commitMessage.textContent = 'Local Anvil · ' + (feedback ? feedback + ' ' : '') + error.message;
+        const session = getWalletSession();
+        if (session.account && session.chainId === '0x7a69') {
+          statusTimer = setTimeout(() => refreshCommitment(feedback), 3000);
+        }
       }
     } finally {
       checkingStatus = false;
     }
   }
-  checkCommit.addEventListener('click', refreshCommitment);
+  checkCommit.addEventListener('click', () => refreshCommitment());
+  function registrationDetails(quote) {
+    return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply. Local Anvil only.';
+  }
+
   complete.addEventListener('click', async () => {
     if (commitBusy) return;
     commitBusy = true;
     stopStatusPolling();
     stopCountdown();
     const version = ++commitStatusVersion;
+    let retry = false;
     complete.disabled = checkCommit.disabled = discardCommit.disabled = true;
     try {
       const quote = await quoteRegistration();
       if (version !== commitStatusVersion) return;
-      const details = quote.label + '.gl1 · ' + quote.numYears + ' year(s) · ' + formatL1(BigInt(quote.price))
-        + ' (' + quote.price + ' wei), plus gas. Local Anvil only.';
+      const details = registrationDetails(quote);
       commitMessage.textContent = details;
-      if (!window.confirm('Complete registration?\n' + details)) return;
+      if (!window.confirm('Complete registration?\n' + details)) {
+        retry = true;
+        return;
+      }
       const progress = await completeRegistration(quote);
       if (version === commitStatusVersion) showCommitment(progress);
     } catch (error) {
-      if (version === commitStatusVersion) commitMessage.textContent = 'Local Anvil · ' + error.message;
+      if (version === commitStatusVersion) {
+        if (error instanceof RegistrationQuoteChangedError) {
+          commitMessage.textContent = 'Registration quote changed. Review and confirm again. ' + registrationDetails(error.quote);
+          retry = true;
+        } else {
+          commitMessage.textContent = 'Local Anvil · ' + error.message;
+          statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
+        }
+      }
     } finally {
       commitBusy = false;
-      complete.hidden = true;
+      if (version === commitStatusVersion && retry) {
+        complete.hidden = false;
+        statusTimer = setTimeout(refreshCommitment, 15000);
+      } else if (version === commitStatusVersion && lastProgress?.state === 'committed') {
+        complete.hidden = true;
+      }
       complete.disabled = checkCommit.disabled = discardCommit.disabled = false;
     }
   });
@@ -389,6 +421,7 @@ document.addEventListener('DOMContentLoaded', () => {
     countdownExplanation.hidden = true;
     countdownNote.textContent = commitDetails.textContent = '';
     countdownAnchor = lastProgress = null;
+    updateRegistrationControls();
     ++commitStatusVersion;
     discardCommit.hidden = true;
     complete.hidden = true;
@@ -411,6 +444,7 @@ document.addEventListener('DOMContentLoaded', () => {
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();
+    countdownAnchor = null;
     clearTimeout(addressTimer);
     ++addressVersion;
     ++renewalVersion;
@@ -438,6 +472,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function resultCard(label, message) {
     managementForms.clear();
+    updateRegistrationControls = () => {};
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
     header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
@@ -460,6 +495,14 @@ document.addEventListener('DOMContentLoaded', () => {
     return (wei / unit).toString() + (fraction ? '.' + fraction : '') + ' L1';
   }
 
+  function formatYears(years) {
+    return years + (years === 1 ? ' year' : ' years');
+  }
+
+  function formatRegistrationPrice(wei) {
+    return formatL1(wei);
+  }
+
   function formatDate(timestamp) {
     const milliseconds = timestamp * 1000n;
     if (milliseconds > 8640000000000000n) return 'Outside supported date range';
@@ -477,7 +520,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return parts.length ? parts.join(', ') + ' remaining' : 'Less than 1 hour remaining';
   }
 
-  function renderResult(label, state) {
+  function renderResult(label, state, registry) {
     renderedLabel = label;
     const expired = state.owner !== null && state.timestamp > state.expiry;
     const inGrace = expired && !state.available;
@@ -623,28 +666,99 @@ document.addEventListener('DOMContentLoaded', () => {
       card.insertBefore(renewalControls, card.lastElementChild);
     }
     if (state.available) {
-      const button = element('button', 'btn registration-primary', 'Commit name · 1 year · Local Anvil');
-      button.type = 'button';
-      button.addEventListener('click', async () => {
-        if (commitBusy) return;
-        commitBusy = true;
-        stopStatusPolling();
-        stopCountdown();
-        const version = ++commitStatusVersion;
-        button.disabled = checkCommit.disabled = discardCommit.disabled = true;
-        commitMessage.textContent = 'Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.';
-        try {
-          const progress = await submitCommitment({ label, numYears: 1 });
-          if (version === commitStatusVersion) showCommitment(progress);
-        } catch (error) {
-          if (version === commitStatusVersion) commitMessage.textContent = 'Local Anvil · ' + error.message;
-        } finally {
-          commitBusy = false;
-          button.disabled = checkCommit.disabled = discardCommit.disabled = false;
-        }
-      });
-      card.insertBefore(button, card.lastElementChild);
+      card.insertBefore(renderRegistrationForm(label, state.price, registry), card.lastElementChild);
     }
+  }
+
+  function renderRegistrationForm(label, annualPrice, registry) {
+    const form = element('form', 'set-address-form registration-form', '');
+    const field = element('label', 'address-type-tag', 'Registration duration');
+    const duration = element('select', '', '');
+    for (let years = 1; years <= 10; years++) {
+      const option = element('option', '', formatYears(years));
+      option.value = String(years);
+      duration.append(option);
+    }
+    duration.value = '1';
+    field.append(duration);
+    const price = element('p', 'registration-price', '');
+    price.id = 'registration-price';
+    price.setAttribute('role', 'status');
+    const gasNote = element('p', 'result-meta-note', 'Network gas fees apply.');
+    duration.setAttribute('aria-describedby', price.id);
+    const button = element('button', 'btn registration-primary', '');
+    button.type = 'submit';
+    const actions = element('div', 'registration-actions', '');
+    actions.append(button);
+    form.append(field, price, gasNote, actions);
+    let quotedPrice = annualPrice;
+    let request = 0;
+    let hasAttempt = false;
+
+    function renderControls() {
+      button.textContent = 'Commit name · ' + formatYears(Number(duration.value)) + ' · Local Anvil';
+      duration.disabled = commitBusy || hasAttempt;
+      button.disabled = duration.disabled || quotedPrice === null;
+    }
+
+    async function refreshPrice() {
+      const id = ++request;
+      quotedPrice = null;
+      renderControls();
+      price.textContent = 'Checking registration price…';
+      try {
+        const snapshot = await registry.snapshot();
+        const amount = await snapshot.rentPrice(label, Number(duration.value));
+        if (id !== request) return;
+        quotedPrice = amount;
+        price.textContent = 'Registration price ' + formatRegistrationPrice(amount);
+      } catch (error) {
+        if (id !== request) return;
+        price.textContent = 'Registration price unavailable. ' + error.message;
+      }
+      renderControls();
+    }
+
+    updateRegistrationControls = () => {
+      const previouslyHadAttempt = hasAttempt;
+      hasAttempt = Boolean(lastProgress?.label && lastProgress.state !== 'registered');
+      const selected = hasAttempt && lastProgress.label === label ? String(lastProgress.numYears)
+        : previouslyHadAttempt && !hasAttempt ? '1' : duration.value;
+      if (duration.value !== selected) {
+        duration.value = selected;
+        refreshPrice();
+      } else {
+        renderControls();
+      }
+    };
+    price.textContent = 'Registration price ' + formatRegistrationPrice(annualPrice);
+    updateRegistrationControls();
+    duration.addEventListener('change', refreshPrice);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (button.disabled || commitBusy) return;
+      const numYears = Number(duration.value);
+      commitBusy = true;
+      stopStatusPolling();
+      stopCountdown();
+      countdownAnchor = null;
+      const version = ++commitStatusVersion;
+      renderControls();
+      checkCommit.disabled = discardCommit.disabled = true;
+      commitMessage.textContent = 'Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.';
+      try {
+        const progress = await submitCommitment({ label, numYears });
+        if (version === commitStatusVersion) showCommitment(progress);
+      } catch (error) {
+        if (version === commitStatusVersion) commitMessage.textContent = 'Local Anvil · ' + error.message;
+        if (version === commitStatusVersion) statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
+      } finally {
+        commitBusy = false;
+        checkCommit.disabled = discardCommit.disabled = false;
+        updateRegistrationControls();
+      }
+    });
+    return form;
   }
 
   function renderTransferForm(label, owner) {
@@ -847,7 +961,7 @@ document.addEventListener('DOMContentLoaded', () => {
       ]);
       if (version !== searchVersion) return;
       renderResult(label, { available, price, owner, resolved, expiry,
-        timestamp: snapshot.timestamp, blockNumber: snapshot.blockNumber });
+        timestamp: snapshot.timestamp, blockNumber: snapshot.blockNumber }, registry);
     } catch (error) {
       if (version !== searchVersion) return;
       // Adapter errors contain controlled messages, never raw RPC/provider messages.

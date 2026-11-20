@@ -35,11 +35,15 @@ const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
 test('commitment recovery verifies current state before reporting readiness or discarding', async t => {
   const storage = new Map();
-  let head, logs, exists, commitStatus, revealStatus, locked, readError;
-  globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method }) {
+  let head, logs, exists, commitStatus, revealStatus, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
+  globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method, params }) {
     if (method === 'eth_accounts') return [account];
-    assert.equal(method, 'eth_chainId', 'test must never request a wallet transaction');
-    return '0x7a69';
+    if (method === 'eth_chainId') return '0x7a69';
+    if (method === 'eth_getBlockByNumber') return head;
+    if (method === 'eth_getCode') return code;
+    assert.equal(method, 'eth_sendTransaction');
+    walletRequest = params[0];
+    throw { code: 4001 };
   } } };
   t.after(() => { delete globalThis.commitmentTestSession; });
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
@@ -58,6 +62,12 @@ test('commitment recovery verifies current state before reporting readiness or d
     const response = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
     switch (method) {
       case 'eth_chainId': return response('0x7a69');
+      case 'eth_getTransactionCount': return response('0x1');
+      case 'eth_getBalance': return response('0x1000');
+      case 'eth_estimateGas':
+        estimated = params[0];
+        annualPrice = priceAfterEstimate ?? annualPrice;
+        return response('0x100');
       case 'eth_getCode': return response(code);
       case 'eth_getBlockByNumber':
         return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') } : params[0] === '0x2' ? commitBlock : head);
@@ -87,8 +97,15 @@ test('commitment recovery verifies current state before reporting readiness or d
         return response(Array.isArray(params[0].topics[0]) ? logs : params[0].topics[0] === committed ? [commitLog] : []);
       case 'eth_call': {
         const [call, blockRef] = params;
-        if (call.data.startsWith(abi.methodIdentifiers['makeCommitment(address,string,uint256,bytes32)'])) return response(commitment);
+        if (call.data.startsWith(abi.methodIdentifiers['makeCommitment(address,string,uint256,bytes32)'])) {
+          assert.equal(call.data.slice(138, 202), word(JSON.parse(storage.get(key)).numYears));
+          return response(commitment);
+        }
         if (call.data.startsWith(abi.methodIdentifiers['idOf(string)'])) return response('0x' + word(1));
+        if (call.data.startsWith(abi.methodIdentifiers['available(string)'])) return response('0x' + word(1));
+        if (call.data.startsWith(abi.methodIdentifiers['rentPrice(string,uint256)'])) {
+          return response('0x' + word(annualPrice * BigInt('0x' + call.data.slice(74, 138))));
+        }
         if (['ownerOf(uint256)', 'resolve(string)'].some(method => call.data.startsWith(abi.methodIdentifiers[method]))) {
           return response(accountTopic);
         }
@@ -112,6 +129,8 @@ test('commitment recovery verifies current state before reporting readiness or d
       commitStatus = '0x1';
       revealStatus = null;
       readError = locked = false;
+      annualPrice = 7n;
+      estimated = walletRequest = priceAfterEstimate = null;
       storage.clear();
       store();
       await callback(await load());
@@ -178,5 +197,31 @@ test('commitment recovery verifies current state before reporting readiness or d
     assert.equal(progress.state, 'registered');
     assert.equal(progress.resolved, account);
     assert.equal(storage.has(key), false);
+  });
+  await scenario('reveal uses the saved duration and requires a fresh price confirmation', async () => {
+    store({ numYears: 5 });
+    const reloaded = await load();
+    assert.equal((await reloaded.checkPendingCommitment()).numYears, 5);
+    const quote = await reloaded.quoteRegistration();
+    assert.equal(quote.numYears, 5);
+    assert.equal(quote.price, '35');
+    annualPrice = 9n;
+    await assert.rejects(reloaded.completeRegistration(quote),
+      error => error instanceof reloaded.RegistrationQuoteChangedError && error.quote.price === '45');
+    assert.equal(estimated, null);
+    assert.equal(walletRequest, null);
+    priceAfterEstimate = 8n;
+    await assert.rejects(reloaded.completeRegistration(await reloaded.quoteRegistration()),
+      error => error instanceof reloaded.RegistrationQuoteChangedError && error.quote.price === '40');
+    assert.equal(walletRequest, null);
+    const declined = await reloaded.completeRegistration(await reloaded.quoteRegistration());
+    assert.equal(declined.state, 'revealRejected');
+    assert.deepEqual(walletRequest, estimated);
+    assert.equal(walletRequest.value, quantity(40));
+    assert.equal(walletRequest.data.slice(74, 138), word(5));
+    assert.equal(JSON.parse(storage.get(key)).numYears, 5);
+    const recovered = await (await load()).checkPendingCommitment();
+    assert.equal(recovered.state, 'committed');
+    assert.equal(recovered.revealRejected, true);
   });
 });

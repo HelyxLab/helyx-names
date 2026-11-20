@@ -364,13 +364,13 @@ export async function submitCommitment(parameters) {
     } catch (error) {
       const rejected = [error?.code, error?.data?.originalError?.code].some(code => Number(code) === 4001);
       save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain' });
-      throw new Error(rejected
-        ? 'Commitment declined. Discard this rejected attempt before starting a fresh one.'
-        : 'Submission outcome is unknown. Check your wallet and recover pending status; do not submit again.');
+      assertSession(session);
+      return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears };
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       save({ ...requesting, commitState: 'uncertain' });
-      throw new Error('Wallet returned no valid transaction hash. Recover pending status before continuing.');
+      assertSession(session);
+      return { state: 'unknown', label: record.label, numYears: record.numYears };
     }
     const submitted = { ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' };
     save(submitted);
@@ -449,6 +449,7 @@ async function checkCommitment(record, session) {
   if (current.account !== record.account || current.contract !== record.contract) throw new Error('Registration context changed.');
   return Object.freeze({ state,
     label: record.label, numYears: record.numYears, hash,
+    revealRejected: record.reveal?.state === 'rejected',
     ...(expires === null ? {} : { expires: expires.toString(), revealAfter: (expires - 86400n + 60n).toString() }),
     blockTimestamp: BigInt(latest.timestamp).toString(),
     blockNumber: latest.number });
@@ -516,7 +517,11 @@ export function quoteRegistration() {
 async function quoteCommitment(record, session) {
   const progress = await checkCommitment(record, session);
   if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
-  const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+  return readRegistrationQuote(record, progress, session);
+}
+
+async function readRegistrationQuote(record, progress, session, reader) {
+  reader ??= await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
   const snapshot = await reader.snapshot();
   const [available, price] = await Promise.all([
     snapshot.available(record.label), snapshot.rentPrice(record.label, record.numYears)
@@ -530,6 +535,19 @@ async function quoteCommitment(record, session) {
     account: record.account, contract: record.contract, commitment: record.commitment });
 }
 
+export class RegistrationQuoteChangedError extends Error {
+  constructor(quote) {
+    super('Registration details or price changed. Review a fresh quote.');
+    this.quote = quote;
+  }
+}
+
+function requireRegistrationQuote(accepted, current) {
+  if (!accepted || Object.keys(current).some(key => accepted[key] !== current[key])) {
+    throw new RegistrationQuoteChangedError(current);
+  }
+}
+
 export async function completeRegistration(acceptedQuote) {
   if (!navigator.locks) throw new Error('Web Locks are required for safe registration.');
   const context = await validateRegistrationContext();
@@ -538,10 +556,11 @@ export async function completeRegistration(acceptedQuote) {
     if (!lock) throw new Error('A registration request is already open in another tab.');
     assertSession(session);
     const record = storedRecord(context);
-    const quote = await quoteCommitment(record, session);
-    if (!acceptedQuote || Object.keys(quote).some(key => acceptedQuote[key] !== quote[key])) {
-      throw new Error('Registration details or price changed. Review a fresh quote.');
-    }
+    const progress = await checkCommitment(record, session);
+    if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
+    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+    const quote = await readRegistrationQuote(record, progress, session, reader);
+    requireRegistrationQuote(acceptedQuote, quote);
     const abi = await metadata();
     await verifyRuntimeCode(record, abi);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
@@ -551,7 +570,13 @@ export async function completeRegistration(acceptedQuote) {
     const balance = await rpc('eth_getBalance', [record.account, 'pending']);
     if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient local balance for the registration price and gas.');
     // Simulate against the current commitment and price before opening the wallet.
-    await rpc('eth_estimateGas', [transaction]);
+    try {
+      await rpc('eth_estimateGas', [transaction]);
+    } catch (error) {
+      requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
+      throw error;
+    }
+    requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
     await validateWalletTransactionContext(record);
     assertSession(session);
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price } };
@@ -564,12 +589,13 @@ export async function completeRegistration(acceptedQuote) {
       // Insufficient-funds errors can be ambiguous across providers. Preserve them for reconciliation.
       pending.reveal.state = codes.includes(4001) ? 'rejected' : 'uncertain';
       save(pending);
-      throw new Error(codes.includes(4001) ? 'Registration declined. Check pending status before retrying.'
-        : 'Registration submission failed or funds may be insufficient. Check your wallet and pending status before retrying.');
+      assertSession(session);
+      return { state: codes.includes(4001) ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) {
       pending.reveal.state = 'uncertain'; save(pending);
-      throw new Error('Submission outcome unknown. Check pending registration before retrying.');
+      assertSession(session);
+      return { state: 'revealUnknown', label: record.label, numYears: record.numYears };
     }
     pending = { ...pending, revealTxHash: hash.toLowerCase(), reveal: { ...pending.reveal, state: 'submitted' } };
     save(pending);

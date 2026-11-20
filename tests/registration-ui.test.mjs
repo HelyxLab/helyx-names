@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+class Element {
+  children = [];
+  handlers = {};
+  style = {};
+  addEventListener(name, handler) { this.handlers[name] = handler; }
+  append(...nodes) { this.children.push(...nodes); }
+  after(...nodes) { this.siblings = [...(this.siblings ?? []), ...nodes]; }
+  insertBefore(node, before) { this.children.splice(this.children.indexOf(before), 0, node); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  get lastElementChild() { return this.children.at(-1); }
+  setAttribute() {}
+  removeAttribute() {}
+}
+
+test('registration duration selects an exact contract quote and restores the submitted choice', async () => {
+  const source = readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
+  const zero = '0x' + '0'.repeat(40);
+  const session = { account: '0x' + 'a'.repeat(40), chainId: '0x7a69' };
+  const find = (root, predicate) => predicate(root) ? root : root.children.map(node => find(node, predicate)).find(Boolean);
+  const event = { preventDefault() {} };
+  const unit = 10n ** 18n;
+  const requestedYears = [];
+  let saved = { state: 'none' };
+  let commitOutcome = 'pending';
+  let checks = 0;
+  let countdownStarts = 0;
+  async function openPage() {
+    const results = new Element();
+    const timers = new Map();
+    let nextTimer = 0;
+    const nodes = { 'search-form': new Element(), 'search-input': new Element(), 'search-result-area': results };
+    runInNewContext(source, {
+      document: {
+        getElementById: id => nodes[id], querySelector: () => null, querySelectorAll: () => [],
+        createElement: () => new Element(), addEventListener: (_name, handler) => handler()
+      },
+      window: { confirm: () => true, addEventListener() {}, location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} } },
+      URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
+      clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
+      setInterval: () => ++countdownStarts,
+      localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
+      getWalletSession: () => session, onWalletSessionChange() {},
+      createRegistry: async () => ({ snapshot: async () => ({
+        timestamp: 1n, blockNumber: 1n, idOf: async () => 1n, available: async () => true,
+        ownerOf: async () => null, resolve: async () => zero, expiries: async () => 0n,
+        rentPrice: async (label, years) => {
+          assert.equal(label, 'lucas');
+          requestedYears.push(years);
+          return years === 5 ? 9n * unit + 1n : 2n * unit;
+        }
+      }) }),
+      checkPendingCommitment: async () => { checks++; return saved; },
+      recoverAddressChange: async () => ({ state: 'none' }),
+      recoverRenewal: async () => ({ state: 'none' }),
+      recoverTransfer: async () => ({ state: 'none' }),
+      submitCommitment: async ({ label, numYears }) => (saved = { state: commitOutcome, label, numYears }),
+      quoteRegistration: async () => ({ ...saved, price: '1' }),
+      completeRegistration: async () => {
+        saved = { ...saved, revealRejected: true };
+        return { ...saved, state: 'revealRejected', revealRejected: false };
+      }
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const form = find(results, node => node.className === 'set-address-form registration-form');
+    const panel = results.siblings.find(node => node.className === 'search-result-card');
+    return { form, duration: find(form, node => node.children.length === 10),
+      price: find(form, node => node.id === 'registration-price'),
+      commit: find(form, node => node.type === 'submit'), panel, timers };
+  }
+  const page = await openPage();
+  assert.equal(page.duration.value, '1');
+  assert.deepEqual(page.duration.children.map(option => Number(option.value)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  page.duration.value = '5';
+  await page.duration.handlers.change();
+  assert.equal(requestedYears.at(-1), 5);
+  assert.match(page.price.textContent, /9\.000000000000000001 L1/);
+  assert.doesNotMatch(page.price.textContent, /wei/);
+  assert(find(page.form, node => node.textContent === 'Network gas fees apply.'));
+  assert.equal(page.commit.textContent, 'Commit name · 5 years · Local Anvil');
+  await page.form.handlers.submit(event);
+  assert.equal(saved.numYears, 5);
+  const restored = await openPage();
+  assert.equal(restored.duration.value, '5');
+  assert.equal(restored.duration.disabled, true);
+  assert.equal(restored.commit.disabled, true);
+
+  saved = { state: 'none' };
+  commitOutcome = 'rejected';
+  const rejected = await openPage();
+  const before = checks;
+  await rejected.form.handlers.submit(event);
+  assert.equal(checks, before);
+  assert.match(rejected.panel.children[0].textContent, /Wallet request declined/);
+  assert.equal(find(rejected.panel, node => node.textContent === 'Discard unsubmitted attempt').hidden, false);
+  assert.match((await openPage()).panel.children[0].textContent, /Wallet request declined/);
+
+  saved = { state: 'committed', label: 'lucas', numYears: 5 };
+  const reveal = await openPage();
+  const complete = find(reveal.panel, node => node.textContent === 'Complete registration');
+  await complete.handlers.click();
+  assert.match(reveal.panel.children[0].textContent, /Wallet request declined/);
+  assert.equal(complete.hidden, true);
+  assert.equal(reveal.timers.size, 1);
+  await reveal.timers.values().next().value();
+  assert.match(reveal.panel.children[0].textContent, /Wallet request declined.*Ready to register/);
+  assert.equal(complete.hidden, false);
+
+  saved = { state: 'waiting', label: 'lucas', numYears: 5, blockTimestamp: '1000', revealAfter: '1060' };
+  const waiting = await openPage();
+  const starts = countdownStarts;
+  const countdown = find(waiting.panel, node => node.className === 'registration-countdown');
+  assert.equal(countdown.textContent, '01:00');
+  await waiting.timers.values().next().value();
+  assert.equal(countdownStarts, starts);
+  assert.equal(countdown.textContent, '01:00');
+
+  saved = { state: 'none' };
+  commitOutcome = 'unknown';
+  const uncertain = await openPage();
+  await uncertain.form.handlers.submit(event);
+  assert.match(uncertain.panel.children[0].textContent, /Submission outcome unknown/);
+  assert.equal(uncertain.commit.disabled, true);
+  assert.equal(uncertain.timers.size, 1);
+});
