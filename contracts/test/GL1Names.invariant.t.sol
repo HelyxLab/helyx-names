@@ -9,6 +9,7 @@ contract Handler is Test {
     GL1Names public names;
     uint256 public ghostPaid; // soma do que o contrato deveria ter recebido
     bool public ghostResolveBroken;
+    bool public ghostShortReleaseBroken;
     uint256 private _commitNonce;
 
     string[] internal pool;
@@ -24,6 +25,8 @@ contract Handler is Test {
         pool.push("delta");
         pool.push("echo1");
         pool.push("golf");
+        pool.push("q");
+        pool.push("q0");
     }
 
     function poolLength() external view returns (uint256) {
@@ -40,6 +43,7 @@ contract Handler is Test {
         extra = bound(extra, 0, 5 ether);
         address a = actors[who % actors.length];
         uint256 cost = names.rentPrice(n, yrs);
+        uint256 committedAt = block.timestamp;
         bytes32 secret = bytes32(++_commitNonce);
         bytes32 commitment = names.makeCommitment(a, n, yrs, secret);
         vm.prank(a);
@@ -50,6 +54,10 @@ contract Handler is Test {
         vm.prank(a);
         try names.register{value: cost + extra}(n, yrs, secret) {
             ghostPaid += cost;
+            if (bytes(n).length < 3) {
+                uint256 openingTime = names.shortNamesReleaseAt();
+                if (openingTime == 0 || committedAt < openingTime) ghostShortReleaseBroken = true;
+            }
         } catch {
             vm.prank(a);
             names.cancelCommitment(commitment);
@@ -86,6 +94,13 @@ contract Handler is Test {
     function passTime(uint256 dt) external {
         vm.warp(block.timestamp + bound(dt, 0, 400 days));
     }
+
+    function scheduleShortRelease(uint256 delay) external {
+        if (names.shortNamesReleaseAt() != 0) return;
+        uint256 openingTime = block.timestamp + bound(delay, 1, 400 days);
+        vm.prank(names.owner());
+        names.scheduleShortNamesRelease(openingTime);
+    }
 }
 
 contract GL1NamesInvariantTest is Test {
@@ -114,5 +129,14 @@ contract GL1NamesInvariantTest is Test {
     /// transferência nunca deixa a resolução apontando para o dono antigo
     function invariant_TransferNeverLeavesStaleResolution() public view {
         assertFalse(handler.ghostResolveBroken());
+    }
+
+    function invariant_ShortRegistrationRequiresPostOpeningCommit() public view {
+        assertFalse(handler.ghostShortReleaseBroken());
+        uint256 openingTime = names.shortNamesReleaseAt();
+        if (openingTime == 0 || block.timestamp < openingTime) {
+            assertEq(names.registrationVersions(names.idOf("q")), 0);
+            assertEq(names.registrationVersions(names.idOf("q0")), 0);
+        }
     }
 }

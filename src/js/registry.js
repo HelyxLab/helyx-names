@@ -50,6 +50,19 @@ export class RegistryRpcError extends Error {
   }
 }
 
+export async function isShortNameReserved(snapshot, label) {
+  if (label.length >= 3) return false;
+  const openingTime = await snapshot.shortNamesReleaseAt();
+  return openingTime === 0n || snapshot.timestamp < openingTime;
+}
+
+export function normalizeName(label) {
+  if (typeof label !== 'string') return '';
+  const bare = label.endsWith('.gl1') ? label.slice(0, -4) : label;
+  if (!bare || bare.length > 63 || /[^a-z0-9-]/.test(bare) || bare.startsWith('-') || bare.endsWith('-')) return '';
+  return bare;
+}
+
 /**
  * Required configuration: address of a locally deployed GL1Names.
  * Methods accept bare labels, matching Solidity. ownerOf returns null only for
@@ -84,7 +97,7 @@ export async function createRegistry({
     available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
     idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)',
     resolve: 'resolve(string)', expiries: 'expiries(uint256)',
-    registrationVersions: 'registrationVersions(uint256)'
+    registrationVersions: 'registrationVersions(uint256)', shortNamesReleaseAt: 'shortNamesReleaseAt()'
   };
   for (const signature of Object.values(signatures)) {
     if (!/^0x[0-9a-f]{8}$/.test(methodIdentifiers?.[signature])) throw new Error('Invalid registry ABI metadata.');
@@ -133,7 +146,8 @@ export async function createRegistry({
       await verifyChain();
       const selector = methodIdentifiers[signatures[method]];
       let encoded;
-      if (method === 'ownerOf' || method === 'expiries' || method === 'registrationVersions') encoded = uint(args[0]);
+      if (method === 'shortNamesReleaseAt') encoded = '';
+      else if (method === 'ownerOf' || method === 'expiries' || method === 'registrationVersions') encoded = uint(args[0]);
       else if (method === 'rentPrice') encoded = uint(64) + uint(args[1]) + encodeString(args[0]);
       else encoded = uint(32) + encodeString(args[0]);
       let result;
@@ -162,7 +176,7 @@ export async function createRegistry({
       return value;
     }
     return Object.freeze({
-      blockNumber: number, timestamp,
+      blockNumber: number, blockHash: block.hash.toLowerCase(), timestamp,
       ...Object.fromEntries(Object.keys(signatures).map(method => [method, (...args) => read(method, args)]))
     });
   }

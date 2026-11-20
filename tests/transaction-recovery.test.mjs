@@ -54,7 +54,7 @@ test('canonical recovery across the real write modules', async t => {
   const txs = new Map();
   const receipts = new Map();
   const sends = [];
-  let blocks, minedNonce, nextHash, locked, expiry, owner, walletResponse, rpcHook, logReads;
+  let blocks, minedNonce, nextHash, locked, expiry, owner, walletResponse, rpcHook, logReads, openingTime;
   const head = () => blocks.at(-1);
   const blockFor = tag => tag === 'latest' ? head() : blocks.find(block => block.number === tag);
   function reset() {
@@ -67,6 +67,7 @@ test('canonical recovery across the real write modules', async t => {
     owner = account;
     walletResponse = rpcHook = null;
     logReads = 0;
+    openingTime = 0n;
   }
   reset();
   function replaceGlobal(name, value) {
@@ -124,9 +125,12 @@ test('canonical recovery across the real write modules', async t => {
     if (selector === methods['commit(bytes32)']) return { ...log,
       topics: [events['NameCommitted(address,bytes32,uint256)'], indexed(account), '0x' + tx.input.slice(10)],
       data: '0x' + word(BigInt(block.timestamp) + 86400n) };
-    if (selector === methods['register(string,uint256,bytes32)']) return { ...log,
-      topics: [events['NameRegistered(uint256,string,address,uint256)'], token, indexed(account)],
-      data: '0x' + word(64) + word(BigInt(block.timestamp) + year) + labelData };
+    if (selector === methods['register(string,uint256,bytes32)']) {
+      const { label, numYears } = registration();
+      const name = word(label.length) + Buffer.from(label).toString('hex').padEnd(64, '0');
+      return { ...log, topics: [events['NameRegistered(uint256,string,address,uint256)'], token, indexed(account)],
+        data: '0x' + word(64) + word(BigInt(block.timestamp) + year * BigInt(numYears)) + name };
+    }
     if (selector === methods['renew(string,uint256,uint256)']) {
       expiry += year;
       return { ...log, topics: [events['NameRenewed(uint256,string,uint256)'], token],
@@ -184,6 +188,11 @@ test('canonical recovery across the real write modules', async t => {
       }
       case 'eth_call': {
         const selector = args[0].data.slice(0, 10);
+        if (selector === methods['shortNamesReleaseAt()']) {
+          assert.equal(args[0].data, selector);
+          assert.deepEqual(args[1], { blockHash: head().hash, requireCanonical: true });
+          return respond('0x' + word(openingTime));
+        }
         if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond(indexed(owner));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(expiry));
         if ([methods['idOf(string)'], methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
@@ -217,6 +226,64 @@ test('canonical recovery across the real write modules', async t => {
     ['Transfer', async () => first.submitTransfer(await first.quoteTransfer(params.label, recipient)),
       () => second.recoverTransfer(), 'pending', 'success']
   ];
+
+  await scenario('short-name input accepts 1–63 ASCII characters and rejects malformed boundaries', () => {
+    for (const label of ['a', 'a0', 'a-b', 'a'.repeat(63)]) {
+      assert.equal(first.normalizeName(label + '.gl1'), label);
+      assert.equal(first.normalizeName(label), label);
+    }
+    for (const input of ['', '-', 'a-', '-a', 'A', 'é', 'a.gl1\n', 'a\n', 'a.gl1.gl1', 'a'.repeat(64)]) {
+      assert.equal(first.normalizeName(input), '');
+    }
+  });
+
+  for (const label of ['a', 'a0']) {
+    await scenario(label + ' can Commit at the opening block and recover and Reveal with its saved secret', async () => {
+      const request = { label: label + '.gl1', numYears: 2 };
+      await assert.rejects(first.submitCommitment(request), /reserved until the on-chain release/);
+      openingTime = BigInt(head().timestamp) + 1n;
+      await assert.rejects(first.submitCommitment(request), /reserved until the on-chain release/);
+      assert.equal(sends.length, 0);
+      assert.equal(storage.size, 0);
+
+      const openingBlock = advance();
+      assert.equal(BigInt(openingBlock.timestamp), openingTime);
+      assert.equal((await first.submitCommitment(request)).state, 'pending');
+      const saved = registration();
+      assert.equal(saved.anchorBlockHash, openingBlock.hash);
+      assert.equal(saved.label, label);
+      mine(sends.at(-1), { replacement: false });
+      assert.equal((await second.checkPendingCommitment()).state, 'waiting');
+      assert.equal(registration().secret, saved.secret);
+      assert.equal(registration().commitment, saved.commitment);
+      advance(60n);
+      const quote = await second.quoteRegistration();
+      assert.equal(quote.numYears, 2);
+      assert.equal((await second.completeRegistration(quote)).state, 'revealPending');
+      const reveal = mine(sends.at(-1), { replacement: false });
+      assert.equal((await first.verifyRevealTransaction(reveal.hash)).state, 'registered');
+      assert.equal(storage.size, 0);
+      assert.equal(sends.length, 2);
+    });
+  }
+
+  await scenario('short-name submission fails closed if the opening read fails or its block is replaced', async () => {
+    openingTime = BigInt(head().timestamp);
+    const request = { label: 'a', numYears: 1 };
+    rpcHook = (method, [call]) => {
+      if (method === 'eth_call' && call.data === methods['shortNamesReleaseAt()']) throw new Error('RPC unavailable');
+    };
+    await assert.rejects(first.submitCommitment(request), /Registry RPC unavailable/);
+    assert.equal(storage.size, 0);
+    rpcHook = (method, [, tag]) => {
+      if (method === 'eth_getTransactionCount' && tag === 'pending') {
+        blocks[blocks.length - 1] = { ...head(), hash: hashOf('f'), timestamp: hex(openingTime - 1n) };
+      }
+    };
+    await assert.rejects(first.submitCommitment(request), /reset or reorganized/);
+    assert.equal(sends.length, 0);
+  });
+
   for (const [name, submit, recover, pending, confirmed] of operations) {
     await scenario(name + ' verifies a mined speed-up', async () => {
       assert.equal((await submit()).state, pending);

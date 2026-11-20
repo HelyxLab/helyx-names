@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { isShortNameReserved, normalizeName as normalizeInput } from '../src/js/registry.js';
 import { pendingOperationKey, TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
 class Element {
@@ -44,9 +45,12 @@ test('registration duration and pending status stay in sync', async t => {
   let available = true;
   let expiry = 0n;
   let blockTime = 1n;
+  let openingTime = 0n;
+  let shortPrices = { a: 41n * unit + 1n, a0: 23n * unit };
+  const shortPriceRequests = [];
   const storage = {};
   const storageKey = pendingOperationKey('registration', { account: session.account, contract: session.account });
-  async function openPage() {
+  async function openPage(name = 'lucas.gl1') {
     const results = new Element();
     const nav = new Element();
     const firstLink = new Element();
@@ -73,12 +77,13 @@ test('registration duration and pending status stay in sync', async t => {
       document,
       window: { confirm: () => true, addEventListener: windowEvents.addEventListener.bind(windowEvents),
         localStorage: storage, matchMedia: () => media,
-        location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} } },
+        location: { href: 'http://localhost/?name=' + encodeURIComponent(name) }, history: { replaceState() {} } },
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
       localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
+      normalizeInput, isShortNameReserved,
       requireWalletReconnect(expected) {
         assert.equal(expected, session);
         session = { ...session, account: '' };
@@ -86,8 +91,14 @@ test('registration duration and pending status stay in sync', async t => {
       },
       createRegistry: async () => ({ snapshot: async () => ({
         timestamp: blockTime, blockNumber: 1n, idOf: async () => 1n, available: async () => available,
+        shortNamesReleaseAt: async () => openingTime,
         ownerOf: async () => registeredOwner, resolve: async () => zero, expiries: async () => expiry,
         rentPrice: async (label, years) => {
+          if (label.length < 3) {
+            shortPriceRequests.push([label, years]);
+            if (openingTime === 0n || blockTime < openingTime) throw new Error('Reserved quote unavailable');
+            return shortPrices[label] * BigInt(years);
+          }
           assert.equal(label, 'lucas');
           requestedYears.push(years);
           return years === 5 ? 9n * unit + 1n : 2n * unit;
@@ -384,4 +395,32 @@ test('registration duration and pending status stay in sync', async t => {
   blockTime = expiry;
   const active = await openPage();
   assert.equal(active.searchStatus.textContent, 'lucas.gl1. Active.');
+
+  await t.test('short-name search skips reserved quotes and shows live annual prices at opening', async () => {
+    saved = { state: 'none' };
+    registeredOwner = null;
+    available = true;
+    blockTime = 99n;
+    const unscheduled = await openPage('a.gl1');
+    assert.equal(unscheduled.searchStatus.textContent, 'a.gl1. Reserved.');
+    assert.equal(unscheduled.form, undefined);
+    openingTime = 100n;
+    const scheduled = await openPage('a0');
+    assert.equal(scheduled.searchStatus.textContent, 'a0.gl1. Reserved.');
+    assert.equal(scheduled.form, undefined);
+    assert.deepEqual(shortPriceRequests, []);
+
+    blockTime = openingTime;
+    const one = await openPage('a.gl1');
+    assert.equal(one.searchStatus.textContent, 'a.gl1. Available.');
+    assert.equal(one.price.textContent, 'Annual price 41.000000000000000001 L1');
+    assert.equal(one.commit.disabled, false);
+    const two = await openPage('a0.gl1');
+    assert.equal(two.price.textContent, 'Annual price 23 L1');
+    shortPrices = { ...shortPrices, a0: 29n * unit };
+    two.duration.value = '2';
+    await two.duration.handlers.change();
+    assert.equal(two.price.textContent, 'Registration price 58 L1 · Annual price 29 L1');
+    assert.deepEqual(shortPriceRequests, [['a', 1], ['a0', 1], ['a0', 2], ['a0', 1]]);
+  });
 });

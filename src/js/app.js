@@ -1,4 +1,4 @@
-import { createRegistry } from './registry.js';
+import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
@@ -649,11 +649,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  function normalizeInput(raw) {
-    const label = raw.endsWith('.gl1') ? raw.slice(0, -4) : raw;
-    return /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(label) ? label : '';
-  }
-
   function element(tag, className, text) {
     const node = document.createElement(tag);
     node.className = className;
@@ -896,6 +891,12 @@ document.addEventListener('DOMContentLoaded', () => {
       button.disabled = duration.disabled || quotedPrice === null || !isCurrentLocalSession(getWalletSession());
     }
 
+    function showPrice(total, annual = null) {
+      const heading = label.length < 3 && duration.value === '1' ? 'Annual price ' : 'Registration price ';
+      price.textContent = heading + formatRegistrationPrice(total)
+        + (annual === null ? '' : ' · Annual price ' + formatRegistrationPrice(annual));
+    }
+
     async function refreshPrice() {
       const id = ++request;
       quotedPrice = null;
@@ -903,10 +904,17 @@ document.addEventListener('DOMContentLoaded', () => {
       price.textContent = 'Checking registration price…';
       try {
         const snapshot = await registry.snapshot();
-        const amount = await snapshot.rentPrice(label, Number(duration.value));
+        if (await isShortNameReserved(snapshot, label)) {
+          if (id === request) price.textContent = 'Reserved until the on-chain release.';
+          return;
+        }
+        const years = Number(duration.value);
+        const [amount, annual] = await Promise.all([
+          snapshot.rentPrice(label, years), label.length < 3 && years !== 1 ? snapshot.rentPrice(label, 1) : null
+        ]);
         if (id !== request) return;
         quotedPrice = amount;
-        price.textContent = 'Registration price ' + formatRegistrationPrice(amount);
+        showPrice(amount, annual);
       } catch (error) {
         if (id !== request) return;
         price.textContent = 'Registration price unavailable. ' + error.message;
@@ -926,7 +934,7 @@ document.addEventListener('DOMContentLoaded', () => {
         renderControls();
       }
     };
-    price.textContent = 'Registration price ' + formatRegistrationPrice(annualPrice);
+    showPrice(annualPrice);
     updateRegistrationControls();
     duration.addEventListener('change', refreshPrice);
     form.addEventListener('submit', async event => {
@@ -1149,7 +1157,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const label = normalizeInput(searchInput.value);
     if (!label) {
       searchInput.setAttribute('aria-invalid', 'true');
-      resultCard('', 'Use 3–63 lowercase ASCII letters, digits or hyphens, with no leading or trailing hyphen. An optional .gl1 suffix is accepted.');
+      resultCard('', 'Use 1–63 lowercase ASCII letters, digits or hyphens, with no leading or trailing hyphen. An optional .gl1 suffix is accepted.');
       searchInput.focus();
       searchStatus.textContent = 'Invalid .gl1 name. Follow the rules below the search field.';
       return;
@@ -1173,6 +1181,13 @@ document.addEventListener('DOMContentLoaded', () => {
         expectedChainId: 31337n
       });
       const snapshot = await registry.snapshot();
+      if (await isShortNameReserved(snapshot, label)) {
+        if (version !== searchVersion) return;
+        renderedLabel = label;
+        resultCard(label, 'Reserved · Registration opens after the on-chain release.');
+        searchStatus.textContent = label + '.gl1. Reserved.';
+        return;
+      }
       const id = await snapshot.idOf(label);
       const [available, price, owner, resolved, expiry] = await Promise.all([
         snapshot.available(label), snapshot.rentPrice(label, 1),

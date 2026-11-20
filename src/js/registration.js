@@ -2,7 +2,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
-import { createRegistry, verifyRegistryRuntime } from './registry.js';
+import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
@@ -24,9 +24,8 @@ export function generateRegistrationSecret() {
 }
 
 export function validateRegistrationParameters({ label, numYears }) {
-  if (typeof label !== 'string') throw new Error('A valid .gl1 label is required.');
-  const bare = label.endsWith('.gl1') ? label.slice(0, -4) : label;
-  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bare)) throw new Error('Invalid .gl1 label.');
+  const bare = normalizeName(label);
+  if (!bare) throw new Error('Invalid .gl1 label.');
   if (!Number.isInteger(numYears) || numYears < 1 || numYears > 10) {
     throw new Error('Registration duration must be an integer from 1 to 10 years.');
   }
@@ -426,8 +425,17 @@ export async function submitCommitment(parameters, onStage) {
     const abi = await metadata();
     await verifyRuntimeCode(context, abi);
     await assertNoOtherPendingTransactions(context, session, 'registration');
+    const params = validateRegistrationParameters(parameters);
+    let commitContext = context;
+    if (params.label.length < 3) {
+      const reader = await createRegistry({ address: context.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+      const snapshot = await reader.snapshot();
+      if (await isShortNameReserved(snapshot, params.label)) throw new Error('This short name is reserved until the on-chain release.');
+      // Wallet preflight rechecks the exact history that authorized opening.
+      commitContext = { ...context, anchorBlockNumber: '0x' + snapshot.blockNumber.toString(16), anchorBlockHash: snapshot.blockHash };
+    }
     assertSession(session);
-    const record = prepareRegistration(context, parameters);
+    const record = prepareRegistration(commitContext, params);
     const commitment = calculateCommitment(record);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local account nonce.');

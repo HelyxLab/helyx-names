@@ -82,7 +82,7 @@ contract GL1NamesFuzzTest is Test {
     }
 
     function testFuzz_BadLengthRejected(uint256 len, bool tooLong) public {
-        len = tooLong ? bound(len, 64, 300) : bound(len, 0, 2);
+        len = tooLong ? bound(len, 64, 300) : 0;
         bytes memory b = new bytes(len);
         for (uint256 i = 0; i < len; i++) b[i] = "a";
 
@@ -90,6 +90,49 @@ contract GL1NamesFuzzTest is Test {
         vm.prank(alice);
         vm.expectRevert(GL1Names.InvalidName.selector);
         names.register{value: P3}(string(b), 1, SECRET);
+    }
+
+    function testFuzz_ShortNameCommitAndPaymentBoundaries(bool oneCharacter, uint256 yrs, uint256 early, uint256 delay) public {
+        string memory label = oneCharacter ? "9" : "a0";
+        yrs = bound(yrs, 1, 10);
+        early = bound(early, 1, 1 days - 60 seconds);
+        delay = bound(delay, 60 seconds, 1 days + 1);
+        uint256 cost = yrs * (oneCharacter ? 100_000 ether : 20_000 ether);
+        assertEq(names.rentPrice(label, yrs), cost);
+
+        uint256 openingTime = block.timestamp + 1 days;
+        vm.prank(owner);
+        names.scheduleShortNamesRelease(openingTime);
+        vm.warp(openingTime - early);
+        bytes32 earlyCommitment = names.makeCommitment(alice, label, yrs, SECRET);
+        vm.prank(alice);
+        names.commit(earlyCommitment);
+
+        vm.warp(openingTime + 60 seconds);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.ShortNameCommitmentBeforeRelease.selector);
+        names.register(label, yrs, SECRET);
+
+        bytes32 freshSecret = bytes32(uint256(2));
+        bytes32 freshCommitment = names.makeCommitment(alice, label, yrs, freshSecret);
+        vm.prank(alice);
+        names.commit(freshCommitment);
+        vm.warp(block.timestamp + delay);
+        vm.deal(alice, cost + 1);
+        if (delay > 1 days) {
+            vm.prank(alice);
+            vm.expectRevert(GL1Names.CommitmentExpired.selector);
+            names.register{value: cost + 1}(label, yrs, freshSecret);
+        } else {
+            vm.prank(alice);
+            vm.expectRevert(GL1Names.InsufficientPayment.selector);
+            names.register{value: cost - 1}(label, yrs, freshSecret);
+            vm.prank(alice);
+            uint256 id = names.register{value: cost + 1}(label, yrs, freshSecret);
+            assertEq(names.ownerOf(id), alice);
+            assertEq(address(names).balance, cost);
+            assertEq(alice.balance, 1);
+        }
     }
 
     // ------------------------------------------------------------ pagamento

@@ -6,6 +6,8 @@ import {GL1Names} from "../src/GL1Names.sol";
 
 contract GL1NamesTest is Test {
     event PricesChanged(uint256 price3, uint256 price4, uint256 price5);
+    event ShortPricesChanged(uint256 price1, uint256 price2);
+    event ShortNamesReleaseScheduled(uint256 openingTime);
 
     GL1Names names;
 
@@ -265,10 +267,208 @@ contract GL1NamesTest is Test {
         assertEq(names.rentPrice("abcdefgh", 2), P5 * 2);
     }
 
+    function test_ShortNamesStartReservedWithSeparateDefaultQuotes() public {
+        assertTrue(names.isValid("a"));
+        assertTrue(names.isValid("a0"));
+        assertFalse(names.isValid("-"));
+        assertFalse(names.isValid("a-"));
+        assertFalse(names.isValid("-a"));
+        assertEq(names.price1(), 100_000 ether);
+        assertEq(names.price2(), 20_000 ether);
+        assertEq(names.rentPrice("a", 10), 1_000_000 ether);
+        assertEq(names.rentPrice("a0", 10), 200_000 ether);
+        assertEq(names.shortNamesReleaseAt(), 0);
+        assertFalse(names.available("a"));
+        assertFalse(names.available("a0"));
+        assertTrue(names.available("abc"));
+
+        _matureCommitment(alice, "a0", 1);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.ShortNamesReserved.selector);
+        names.register("a0", 1, SECRET);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.NameNotRenewable.selector);
+        names.renew("a0", 1, 0);
+    }
+
+    function test_OnlyOwnerCanScheduleShortNamesAndScheduleCannotChange() public {
+        uint256 openingTime = block.timestamp + 1 hours;
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", alice));
+        names.scheduleShortNamesRelease(openingTime);
+
+        vm.startPrank(owner);
+        vm.expectRevert(GL1Names.InvalidShortNamesReleaseTime.selector);
+        names.scheduleShortNamesRelease(block.timestamp);
+        vm.expectRevert(GL1Names.InvalidShortNamesReleaseTime.selector);
+        names.scheduleShortNamesRelease(block.timestamp - 1);
+        vm.expectEmit(false, false, false, true, address(names));
+        emit ShortNamesReleaseScheduled(openingTime);
+        names.scheduleShortNamesRelease(openingTime);
+        vm.expectRevert(GL1Names.ShortNamesReleaseAlreadyScheduled.selector);
+        names.scheduleShortNamesRelease(openingTime + 1 hours);
+        vm.stopPrank();
+
+        vm.warp(openingTime - 1);
+        assertFalse(names.available("a"));
+        assertFalse(names.available("a0"));
+        vm.warp(openingTime);
+        assertTrue(names.available("a"));
+        assertTrue(names.available("a0"));
+        vm.prank(owner);
+        vm.expectRevert(GL1Names.ShortNamesReleaseAlreadyScheduled.selector);
+        names.scheduleShortNamesRelease(0);
+        assertEq(names.shortNamesReleaseAt(), openingTime);
+    }
+
+    function test_ShortPriceUpdatesAreIndependentAndCannotOpenRegistration() public {
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", alice));
+        names.setShortPrices(10 ether, 9 ether);
+
+        uint256 maxPrice = type(uint256).max / 10;
+        vm.startPrank(owner);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setShortPrices(0, 1);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setShortPrices(1, 0);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setShortPrices(maxPrice + 1, 1);
+        vm.expectRevert(GL1Names.InvalidPrice.selector);
+        names.setShortPrices(1, maxPrice + 1);
+        vm.expectEmit(false, false, false, true, address(names));
+        emit ShortPricesChanged(maxPrice, 9 ether);
+        names.setShortPrices(maxPrice, 9 ether);
+        vm.stopPrank();
+        assertEq(names.rentPrice("a", 10), maxPrice * 10);
+        assertEq(names.rentPrice("a0", 1), 9 ether);
+        assertEq(names.price3(), P3);
+        assertEq(names.price4(), P4);
+        assertEq(names.price5(), P5);
+        assertFalse(names.available("a"));
+        assertFalse(names.available("a0"));
+        assertEq(names.shortNamesReleaseAt(), 0);
+
+        uint256 openingTime = block.timestamp + 1 hours;
+        vm.startPrank(owner);
+        names.scheduleShortNamesRelease(openingTime);
+        names.setPrices(1 ether, 2 ether, 3 ether);
+        assertEq(names.price1(), maxPrice);
+        assertEq(names.price2(), 9 ether);
+        names.setShortPrices(25 ether, 8 ether);
+        vm.stopPrank();
+        assertEq(names.shortNamesReleaseAt(), openingTime);
+        assertFalse(names.available("a0"));
+        vm.warp(openingTime);
+        vm.prank(owner);
+        names.setShortPrices(26 ether, 7 ether);
+        assertEq(names.shortNamesReleaseAt(), openingTime);
+        assertTrue(names.available("a0"));
+        assertEq(names.rentPrice("a0", 1), 7 ether);
+    }
+
+    function test_ShortRevealRequiresCommitAtOrAfterOpeningAndSixtySeconds() public {
+        uint256 openingTime = block.timestamp + 1 hours;
+        vm.prank(owner);
+        names.scheduleShortNamesRelease(openingTime);
+        vm.warp(openingTime - 1);
+        _commit(alice, "a", 1, SECRET);
+        vm.warp(openingTime);
+        bytes32 freshSecret = bytes32(uint256(2));
+        _commit(alice, "a", 1, freshSecret);
+        vm.deal(alice, 100_000 ether);
+
+        vm.warp(openingTime + 59 seconds);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.ShortNameCommitmentBeforeRelease.selector);
+        names.register{value: 100_000 ether}("a", 1, SECRET);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.CommitmentTooNew.selector);
+        names.register{value: 100_000 ether}("a", 1, freshSecret);
+
+        vm.warp(openingTime + 60 seconds);
+        vm.prank(alice);
+        uint256 id = names.register{value: 100_000 ether}("a", 1, freshSecret);
+        assertEq(names.ownerOf(id), alice);
+        assertEq(names.resolve("a"), alice);
+        assertEq(uint256(names.expiries(id)), block.timestamp + YEAR);
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.InvalidCommitment.selector);
+        names.register("a", 1, freshSecret);
+    }
+
+    function test_LongNamesRegisterBeforeOpeningAndKeepEarlierCommitments() public {
+        uint256 openingTime = block.timestamp + 1 hours;
+        vm.prank(owner);
+        names.scheduleShortNamesRelease(openingTime);
+
+        _matureCommitment(alice, "abc", 1);
+        vm.prank(alice);
+        names.register{value: P3}("abc", 1, SECRET);
+        assertEq(names.resolve("abc"), alice);
+
+        vm.warp(openingTime - 1);
+        _commit(alice, "abcd", 1, SECRET);
+        vm.warp(openingTime + 59 seconds);
+        vm.prank(alice);
+        names.register{value: P4}("abcd", 1, SECRET);
+        assertEq(names.resolve("abcd"), alice);
+        assertEq(address(names).balance, P3 + P4);
+    }
+
+    function test_ShortNameLifecyclePreservesTransferRenewalAndGraceRules() public {
+        uint256 openingTime = block.timestamp + 1;
+        vm.prank(owner);
+        names.scheduleShortNamesRelease(openingTime);
+        vm.warp(openingTime);
+        vm.deal(alice, 20_000 ether);
+        vm.deal(bob, 40_000 ether);
+        _matureCommitment(alice, "a0", 1);
+        vm.prank(alice);
+        uint256 id = names.register{value: 20_000 ether}("a0", 1, SECRET);
+        uint256 version = names.registrationVersions(id);
+        uint256 expiry = names.expiries(id);
+        assertEq(id, names.idOf("a0"));
+        assertEq(names.nameOf(id), "a0");
+
+        vm.startPrank(alice);
+        names.setAddr("a0", carol);
+        names.transferFrom(alice, bob, id);
+        vm.stopPrank();
+        assertEq(names.resolve("a0"), bob);
+        assertEq(names.registrationVersions(id), version);
+        assertEq(uint256(names.expiries(id)), expiry);
+
+        vm.warp(expiry + GRACE);
+        assertFalse(names.available("a0"));
+        assertEq(names.resolve("a0"), address(0));
+        vm.prank(bob);
+        vm.expectRevert(GL1Names.NameExpired.selector);
+        names.transferFrom(bob, alice, id);
+        vm.deal(carol, 20_000 ether);
+        vm.prank(carol);
+        names.renew{value: 20_000 ether}("a0", 1, version);
+        assertEq(uint256(names.expiries(id)), expiry + YEAR);
+        assertEq(names.ownerOf(id), bob);
+        assertEq(names.resolve("a0"), bob);
+
+        vm.warp(expiry + YEAR + GRACE + 1);
+        assertTrue(names.available("a0"));
+        vm.expectRevert(GL1Names.NameNotRenewable.selector);
+        names.renew("a0", 1, version);
+        _matureCommitment(bob, "a0", 1);
+        vm.prank(bob);
+        assertEq(names.register{value: 20_000 ether}("a0", 1, SECRET), id);
+        assertEq(names.registrationVersions(id), version + 1);
+        vm.prank(bob);
+        vm.expectRevert(GL1Names.RegistrationChanged.selector);
+        names.renew{value: 20_000 ether}("a0", 1, version);
+    }
+
     function test_RevertInvalidNames() public {
         vm.startPrank(alice);
         vm.expectRevert(GL1Names.InvalidName.selector);
-        names.register{value: P3}("ab", 1, SECRET); // curto demais
+        names.register{value: P3}("", 1, SECRET);
 
         vm.expectRevert(GL1Names.InvalidName.selector);
         names.register{value: P5}("Alice", 1, SECRET); // maiúscula

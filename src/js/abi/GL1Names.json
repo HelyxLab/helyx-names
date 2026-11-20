@@ -613,6 +613,29 @@
           "internalType": "uint256"
         }
       ]
+    },
+    {
+      "type": "function",
+      "name": "shortNamesReleaseAt",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "error",
+      "name": "ShortNamesReserved",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "ShortNameCommitmentBeforeRelease",
+      "inputs": []
     }
   ],
   "methodIdentifiers": {
@@ -632,7 +655,8 @@
     "setAddr(string,address)": "0x213b9eb8",
     "registrationVersions(uint256)": "0x1233c23e",
     "renew(string,uint256,uint256)": "0xa6100fca",
-    "safeTransferFrom(address,address,uint256)": "0x42842e0e"
+    "safeTransferFrom(address,address,uint256)": "0x42842e0e",
+    "shortNamesReleaseAt()": "0x5b261bb6"
   },
   "eventIdentifiers": {
     "CommitmentCancelled(address,bytes32)": "0x9df57495f69da3f02a0bd14f9c6f6fd4ae4967918c3014c2bf58e8e4649a3b85",
@@ -661,7 +685,9 @@
     "NameNotRenewable()": "0x15bd493b",
     "RegistrationChanged()": "0x6c44f456",
     "ERC721IncorrectOwner(address,uint256,address)": "0x64283d7b",
-    "ERC721InsufficientApproval(address,uint256)": "0x177e802f"
+    "ERC721InsufficientApproval(address,uint256)": "0x177e802f",
+    "ShortNamesReserved()": "0x1435740f",
+    "ShortNameCommitmentBeforeRelease()": "0x9c6f0dbe"
   },
-  "runtimeCodeSha256": "0x1351ae8f706194c62d69ac1cab77634752e8a947260f689ce9ef6ba1147dea58"
+  "runtimeCodeSha256": "0x937c5bb409297eb6c39892aa01210aec05b6b565f91e64ca991eba1db5151d6e"
 }

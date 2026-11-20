@@ -15,7 +15,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     using Strings for uint256;
 
     // ---------------------------------------------------------------- constantes
-    uint256 public constant MIN_LENGTH = 3;
+    uint256 public constant MIN_LENGTH = 1;
     uint256 public constant MAX_LENGTH = 63;
     uint256 public constant MAX_YEARS = 10; // limite por compra/renovação e de expiração total
     uint256 public constant YEAR = 365 days;
@@ -39,11 +39,17 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     mapping(uint256 => uint256) public registrationVersions;
     mapping(address => mapping(bytes32 => uint256)) private _commitmentExpiries;
 
+    uint256 public price1 = 100_000 ether;
+    uint256 public price2 = 20_000 ether;
+    uint256 public shortNamesReleaseAt; // zero enquanto não agendado
+
     // ---------------------------------------------------------------- eventos
     event NameRegistered(uint256 indexed id, string name, address indexed owner, uint256 expires);
     event NameRenewed(uint256 indexed id, string name, uint256 expires);
     event AddrChanged(uint256 indexed id, address addr);
     event PricesChanged(uint256 price3, uint256 price4, uint256 price5);
+    event ShortPricesChanged(uint256 price1, uint256 price2);
+    event ShortNamesReleaseScheduled(uint256 openingTime);
     event NameCommitted(address indexed registrant, bytes32 indexed commitment, uint256 expires);
     event CommitmentCancelled(address indexed registrant, bytes32 indexed commitment);
 
@@ -63,6 +69,10 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     error CommitmentExpired();
     error RegistrationChanged();
     error InvalidPrice();
+    error ShortNamesReserved();
+    error ShortNameCommitmentBeforeRelease();
+    error ShortNamesReleaseAlreadyScheduled();
+    error InvalidShortNamesReleaseTime();
 
     constructor(string memory tld_, uint256 p3, uint256 p4, uint256 p5)
         ERC721("GenesisL1 Names", "GL1N")
@@ -74,6 +84,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         price4 = p4;
         price5 = p5;
         emit PricesChanged(p3, p4, p5);
+        emit ShortPricesChanged(price1, price2);
     }
 
     // ---------------------------------------------------------------- consultas
@@ -82,14 +93,15 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         return uint256(keccak256(bytes(name)));
     }
 
-    /// @notice nome válido? (a-z, 0-9 e hífen; 3 a 63 caracteres; sem hífen no início/fim)
+    /// @notice sintaxe válida? (a-z, 0-9 e hífen; 1 a 63 caracteres; sem hífen no início/fim)
     function isValid(string calldata name) external pure returns (bool) {
         return _check(bytes(name));
     }
 
     /// @notice o nome pode ser registrado agora?
     function available(string calldata name) external view returns (bool) {
-        return _check(bytes(name)) && _isAvailable(idOf(name));
+        return _check(bytes(name)) && (bytes(name).length >= 3 || _shortNamesOpen(shortNamesReleaseAt))
+            && _isAvailable(idOf(name));
     }
 
     /// @notice preço total em wei para registrar/renovar `name` por `numYears` anos
@@ -151,11 +163,19 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     {
         if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
         uint256 len = _validate(name);
+        uint256 releaseAt;
+        if (len < 3) {
+            releaseAt = shortNamesReleaseAt;
+            if (!_shortNamesOpen(releaseAt)) revert ShortNamesReserved();
+        }
+
         bytes32 commitment = makeCommitment(msg.sender, name, numYears, secret);
         uint256 expires = _commitmentExpiries[msg.sender][commitment];
         if (expires == 0 || expires == CONSUMED_COMMITMENT) revert InvalidCommitment();
         if (block.timestamp > expires) revert CommitmentExpired();
-        if (block.timestamp < expires - MAX_COMMITMENT_AGE + MIN_COMMITMENT_AGE) revert CommitmentTooNew();
+        uint256 committedAt = expires - MAX_COMMITMENT_AGE;
+        if (committedAt < releaseAt) revert ShortNameCommitmentBeforeRelease();
+        if (block.timestamp < committedAt + MIN_COMMITMENT_AGE) revert CommitmentTooNew();
 
         id = idOf(name);
         if (!_isAvailable(id)) revert NameNotAvailable();
@@ -218,6 +238,22 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         emit PricesChanged(p3, p4, p5);
     }
 
+    function setShortPrices(uint256 p1, uint256 p2) external onlyOwner {
+        _validatePrice(p1);
+        _validatePrice(p2);
+        price1 = p1;
+        price2 = p2;
+        emit ShortPricesChanged(p1, p2);
+    }
+
+    /// @notice Agenda uma única abertura futura para registros de nomes de 1 e 2 caracteres.
+    function scheduleShortNamesRelease(uint256 openingTime) external onlyOwner {
+        if (shortNamesReleaseAt != 0) revert ShortNamesReleaseAlreadyScheduled();
+        if (openingTime <= block.timestamp) revert InvalidShortNamesReleaseTime();
+        shortNamesReleaseAt = openingTime;
+        emit ShortNamesReleaseScheduled(openingTime);
+    }
+
     function withdraw() external onlyOwner {
         (bool ok,) = payable(owner()).call{value: address(this).balance}("");
         if (!ok) revert TransferFailed();
@@ -245,14 +281,23 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         return _ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD;
     }
 
+    function _shortNamesOpen(uint256 releaseAt) private view returns (bool) {
+        return releaseAt != 0 && block.timestamp >= releaseAt;
+    }
+
     function _validatePrices(uint256 p3, uint256 p4, uint256 p5) internal pure {
-        uint256 maxPrice = type(uint256).max / MAX_YEARS;
-        if (p3 == 0 || p4 == 0 || p5 == 0 || p3 > maxPrice || p4 > maxPrice || p5 > maxPrice) {
-            revert InvalidPrice();
-        }
+        _validatePrice(p3);
+        _validatePrice(p4);
+        _validatePrice(p5);
+    }
+
+    function _validatePrice(uint256 price) private pure {
+        if (price == 0 || price > type(uint256).max / MAX_YEARS) revert InvalidPrice();
     }
 
     function _price(uint256 length, uint256 numYears) internal view returns (uint256) {
+        if (length == 1) return price1 * numYears;
+        if (length == 2) return price2 * numYears;
         uint256 perYear = length == 3 ? price3 : (length == 4 ? price4 : price5);
         return perYear * numYears;
     }

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { TransactionLockBusyError } from '../src/js/transaction-coordination.js';
+import { isShortNameReserved, normalizeName as normalizeInput } from '../src/js/registry.js';
 
 class Element {
   children = [];
@@ -45,6 +46,7 @@ test('Set address displays preflight failures and preserves pending submission l
     URL, setTimeout: () => 0, clearTimeout() {}, clearInterval() {},
     localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: owner, chainId: 31337n },
     getWalletSession: () => session, onWalletSessionChange() {},
+    normalizeInput, isShortNameReserved,
     createRegistry: async () => ({ snapshot: async () => ({
       timestamp: 1n, blockNumber: 1n, idOf: async () => 1n, available: async () => false,
       rentPrice: async () => 1n, ownerOf: async () => owner, resolve: async () => owner, expiries: async () => 10n
@@ -115,6 +117,7 @@ test('management recovery preserves pending status on lock contention and drops 
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
     clearTimeout: id => timers.delete(id),
     getWalletSession: () => session,
+    normalizeInput, isShortNameReserved,
     onWalletSessionChange: handler => { changeSession = handler; },
     checkPendingCommitment: async () => ({ state: 'none' }),
     recoverAddressChange: hash => check('address', hash),

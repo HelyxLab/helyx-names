@@ -1,6 +1,6 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry } from './registry.js';
+import { createRegistry, normalizeName } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
@@ -44,7 +44,7 @@ function read(context) {
   let record;
   try { if (raw.length > 4096) throw new Error(); record = JSON.parse(raw); } catch { throw new Error('Invalid saved address update.'); }
   if (!record || record.account !== context.account || record.contract !== context.contract || record.chainId !== '0x7a69'
-    || typeof record.label !== 'string' || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(record.label)
+    || !record.label || normalizeName(record.label) !== record.label
     || typeof record.address !== 'string' || !addressPattern.test(record.address) || record.address === zero
     || typeof record.nonce !== 'string' || !quantity.test(record.nonce)
     || typeof record.anchorBlockNumber !== 'string' || !quantity.test(record.anchorBlockNumber)

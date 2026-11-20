@@ -73,8 +73,9 @@ consulte o recibo e o nonce antes de repetir para evitar uma segunda criação.
 O endereço `DEPLOYER` será o administrador inicial, pois o construtor usa o
 remetente da criação como `owner()`. Ele pode alterar preços e retirar toda a
 receita. Registre o endereço do contrato e o recibo, confira o bytecode com o
-build aprovado e consulte `owner()`, `tld()`, `price3()`, `price4()` e `price5()`
-antes de liberar o serviço.
+build aprovado e consulte `owner()`, `tld()`, os cinco preços e
+`shortNamesReleaseAt()` antes de liberar o serviço. O horário de abertura deve
+começar em zero.
 
 Se o administrador definitivo for outro endereço, o administrador inicial chama
 `transferOwnership(endereçoDefinitivo)`. Confira `pendingOwner()`, então o
@@ -84,11 +85,25 @@ com o administrador inicial até a aceitação.
 
 Aprove o endereço definitivo e verifique previamente que ele consegue executar
 a aceitação e receber L1 nativo enviado por `withdraw()`. A renúncia está
-desativada. Alterações futuras via `setPrices` precisam repetir a revisão dos
-limites, pois essas validações pertencem ao script de deploy.
+desativada. O contrato valida os preços no construtor e nos métodos de ajuste.
+
+### Abertura futura dos nomes curtos
+
+Nomes de 1 e 2 caracteres são reservados no deploy. Seus preços anuais iniciais
+são 100.000 L1 (`100000000000000000000000` wei) e 20.000 L1
+(`20000000000000000000000` wei), respectivamente. O administrador pode
+ajustá-los por `setShortPrices(p1, p2)`, que emite `ShortPricesChanged` e mantém
+os preços existentes de 3, 4 e 5+ caracteres. Os ajustes de preço não abrem o registro.
+
+`scheduleShortNamesRelease(openingTime)` exige o administrador e um timestamp
+Unix futuro. Publica `ShortNamesReleaseScheduled` e define um único horário
+irreversível. A partir desse horário, o registro exige um compromisso criado
+no horário de abertura ou depois dele, com a espera mínima de 60 segundos e
+o prazo de validade de 24 horas. O preço vigente no momento da execução vale
+tanto para novos registros quanto para renovações.
 
 ## Regras
-- Nomes: a-z, 0-9 e hífen; 3 a 63 caracteres; sem hífen no início ou fim (só ASCII, evita nomes parecidos).
+- Sintaxe: a-z, 0-9 e hífen; 1 a 63 caracteres; sem hífen no início ou fim. No lançamento, somente nomes de 3 a 63 caracteres podem ser registrados. `rentPrice` informa o preço mesmo para nomes reservados. Consulte `available` para verificar disponibilidade.
 - Preço por ano (L1): 3 letras = 750, 4 letras = 150, 5+ letras = 15 (ajustável pelo dono com setPrices).
 - Compra de 1 a 10 anos; renovação por qualquer pessoa; expiração total máxima de 10 anos à frente.
 - Após expirar: 30 dias de carência (só renovação), depois o nome fica livre.
@@ -97,7 +112,7 @@ limites, pois essas validações pertencem ao script de deploy.
 
 ## Testes
 ```
-forge test -vv                                         # unitários (21), fuzz e invariantes
+forge test -vv                                         # unitários, fuzz e invariantes
 forge test --match-path test/GL1Names.fuzz.t.sol -vv   # só fuzz
 forge test --match-path test/GL1Names.invariant.t.sol  # só invariantes
 ```
