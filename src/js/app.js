@@ -241,10 +241,12 @@ document.addEventListener('DOMContentLoaded', () => {
       rejected: 'Wallet request declined.',
       unknown: 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
       pending: 'Commit transaction pending. Check again after it is mined.',
-      reverted: 'Commit transaction reverted. This saved attempt requires review.',
+      reverted: 'Commit transaction reverted. Discard this attempt to start again.',
       waiting: 'Commitment confirmed. The minimum wait is 60 seconds from its block timestamp.',
       committed: 'Ready to register',
-      expired: 'Commitment expired after its 24-hour window.',
+      expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
+      cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
+      inactive: 'Commitment is no longer active. Check your wallet for a completed registration.',
       revealPending: 'Registration transaction pending. Check again after mining.',
       revealUnknown: 'Registration outcome unknown. Check the wallet; another submission is blocked.',
       revealReverted: 'Registration reverted. Check status to review and retry.',
@@ -275,7 +277,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (countdown.textContent !== '00:00') countdownTimer = setInterval(tick, 1000);
     } else countdownAnchor = null;
     commitMessage.style.overflowWrap = 'anywhere';
-    discardCommit.hidden = !['prepared', 'rejected'].includes(progress.state);
+    const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
+    discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted'].includes(progress.state);
+    discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
     if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'committed'].includes(progress.state)) {
       statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
@@ -307,6 +311,7 @@ document.addEventListener('DOMContentLoaded', () => {
         stopCountdown();
         countdownExplanation.hidden = true;
         complete.hidden = true;
+        discardCommit.hidden = true;
         countdownNote.textContent = 'Status check failed. Check pending commitment to retry.';
         commitMessage.textContent = 'Local Anvil · ' + error.message;
       }
@@ -341,11 +346,23 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   discardCommit.addEventListener('click', async () => {
     if (commitBusy) return;
-    if (!window.confirm('Discard this unsubmitted local attempt and its secret?')) return;
+    if (!window.confirm('Discard this saved local attempt and its secret?')) return;
+    commitBusy = true;
+    stopStatusPolling();
+    const version = ++commitStatusVersion;
+    discardCommit.disabled = checkCommit.disabled = complete.disabled = true;
     try {
       await discardPendingRegistration();
-      await refreshCommitment();
-    } catch (error) { commitMessage.textContent = 'Local Anvil · ' + error.message; }
+      if (version === commitStatusVersion) showCommitment({ state: 'none' });
+    } catch (error) {
+      if (version === commitStatusVersion) {
+        discardCommit.hidden = complete.hidden = true;
+        commitMessage.textContent = 'Local Anvil · ' + error.message;
+      }
+    } finally {
+      commitBusy = false;
+      discardCommit.disabled = checkCommit.disabled = complete.disabled = false;
+    }
   });
   onWalletSessionChange(() => {
     managementForms.clear();

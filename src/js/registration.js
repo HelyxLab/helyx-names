@@ -213,11 +213,15 @@ async function verifyAnchor(record) {
   if (typeof block?.hash !== 'string' || block.hash.toLowerCase() !== record.anchorBlockHash.toLowerCase()) {
     throw new Error('Local chain was reset or reorganized, or the block is unavailable. Review the action before retrying.');
   }
+  return block;
 }
 
-export async function preparePendingRegistration(parameters) {
+export function preparePendingRegistration(parameters) {
+  return withRegistrationLock(context => prepareRegistration(context, parameters));
+}
+
+function prepareRegistration(context, parameters) {
   const params = validateRegistrationParameters(parameters);
-  const context = await validateRegistrationContext();
   if (storedRecord(context)) throw new Error('Recover or explicitly discard the existing pending registration first.');
   const record = Object.freeze({
     schema: 1, ...context, ...params, secret: generateRegistrationSecret(),
@@ -241,16 +245,35 @@ export async function recoverPendingRegistration() {
   return record;
 }
 
-// Explicit discard loses the secret. A future transaction flow must confirm this with the user.
-export async function discardPendingRegistration() {
+async function withRegistrationLock(action) {
+  if (!navigator.locks) throw new Error('Web Locks are required to safely recover this registration.');
+  const session = getWalletSession();
   const context = await validateRegistrationContext();
-  const record = storedRecord(context);
-  if (record && !['prepared', 'rejected'].includes(record.commitState)) {
-    throw new Error('A commitment may already be submitted. Recover its status before starting again.');
-  }
-  try { localStorage.removeItem(storageKey(context)); } catch {
-    throw new Error('Browser storage unavailable. Pending registration could not be discarded.');
-  }
+  return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
+    if (!lock) throw new Error('A registration operation is already in progress in another tab. Check again shortly.');
+    assertSession(session);
+    return action(context, session);
+  });
+}
+
+const discardableStates = ['prepared', 'rejected', 'expired', 'cancelled', 'reverted'];
+
+export function discardPendingRegistration() {
+  return withRegistrationLock(async (context, session) => {
+    const record = storedRecord(context);
+    if (!record) return;
+    if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
+      throw new Error('A registration may still be submitted. Check its status before discarding.');
+    }
+    const progress = await checkCommitment(record, session);
+    if (!discardableStates.includes(progress.state)) {
+      throw new Error('This attempt is still live or unresolved. Check its status before discarding.');
+    }
+    assertSession(session);
+    try { localStorage.removeItem(storageKey(context)); } catch {
+      throw new Error('Browser storage unavailable. Pending registration could not be discarded.');
+    }
+  });
 }
 
 function save(record) {
@@ -266,10 +289,14 @@ async function metadata() {
   });
   if (!response.ok) throw new Error('Registration ABI unavailable.');
   const data = await response.json();
-  for (const method of ['makeCommitment(address,string,uint256,bytes32)', 'commit(bytes32)']) {
+  for (const method of ['makeCommitment(address,string,uint256,bytes32)', 'commit(bytes32)', 'cancelCommitment(bytes32)']) {
     if (!/^0x[0-9a-f]{8}$/.test(data.methodIdentifiers?.[method])) throw new Error('Invalid registration ABI.');
   }
-  if (!HASH.test(data.eventIdentifiers?.['NameCommitted(address,bytes32,uint256)'])) throw new Error('Invalid commitment event ABI.');
+  if (!HASH.test(data.eventIdentifiers?.['NameCommitted(address,bytes32,uint256)'])
+    || !HASH.test(data.eventIdentifiers?.['CommitmentCancelled(address,bytes32)'])
+    || !/^0x[0-9a-f]{8}$/.test(data.errorIdentifiers?.['InvalidCommitment()'])) {
+    throw new Error('Invalid commitment status ABI.');
+  }
   if (!HASH.test(data.runtimeCodeSha256)) throw new Error('Missing local registry code fingerprint.');
   return data;
 }
@@ -316,7 +343,7 @@ export async function submitCommitment(parameters) {
   return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
     if (!lock) throw new Error('A commitment request is already open in another tab.');
     assertSession(session);
-    const record = await preparePendingRegistration(parameters);
+    const record = prepareRegistration(context, parameters);
     const abi = await metadata();
     await verifyRuntimeCode(record, abi);
     const commitment = await calculateCommitment(record, abi);
@@ -345,22 +372,31 @@ export async function submitCommitment(parameters) {
       save({ ...requesting, commitState: 'uncertain' });
       throw new Error('Wallet returned no valid transaction hash. Recover pending status before continuing.');
     }
-    save({ ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' });
+    const submitted = { ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' };
+    save(submitted);
     assertSession(session);
-    return checkPendingCommitment();
+    return checkCommitment(submitted, session);
   });
 }
 
-export async function checkPendingCommitment() {
-  let record = await recoverPendingRegistration();
+export function checkPendingCommitment() {
+  return withRegistrationLock((context, session) => checkCommitment(storedRecord(context), session));
+}
+
+async function checkCommitment(record, session) {
   if (!record) return Object.freeze({ state: 'none' });
-  const session = getWalletSession();
+  await verifyAnchor(record);
+  assertSession(session);
+  if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
+    const abi = await metadata();
+    await verifyRuntimeCode(record, abi);
+    return reconcileReveal(record, abi, session);
+  }
   if (record.commitState === 'prepared' || record.commitState === 'rejected') {
     return Object.freeze({ state: record.commitState, label: record.label, numYears: record.numYears });
   }
   const abi = await metadata();
   await verifyRuntimeCode(record, abi);
-  if (record.reveal && record.reveal.state !== 'rejected') return reconcileReveal(record, abi, session);
   const commitment = await calculateCommitment(record, abi);
   if (commitment !== record.commitment) throw new Error('Stored commitment does not match the pending registration.');
   const topic = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
@@ -396,7 +432,7 @@ export async function checkPendingCommitment() {
   if (!tx || receipt.transactionHash?.toLowerCase() !== hash || receipt.from?.toLowerCase() !== record.account
     || receipt.to?.toLowerCase() !== record.contract) throw new Error('Invalid commitment receipt.');
   const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
-  if (!block || block.hash?.toLowerCase() !== receipt.blockHash?.toLowerCase()
+  if (!HASH.test(receipt.blockHash) || !block || block.hash?.toLowerCase() !== receipt.blockHash?.toLowerCase()
     || tx.blockHash?.toLowerCase() !== receipt.blockHash?.toLowerCase()) throw new Error('Commitment receipt is not canonical.');
   assertSession(session);
   if (receipt.status === '0x0') return Object.freeze({ state: 'reverted', label: record.label, numYears: record.numYears, hash });
@@ -405,17 +441,66 @@ export async function checkPendingCommitment() {
     && log.removed !== true && log.topics?.length === 3 && log.topics[0]?.toLowerCase() === topic
     && log.topics[1]?.toLowerCase() === accountTopic && log.topics[2]?.toLowerCase() === commitment);
   if (matches.length !== 1 || !/^0x[0-9a-f]{64}$/i.test(matches[0].data)) throw new Error('Matching commitment event missing.');
-  const expires = BigInt(matches[0].data);
-  if (expires !== BigInt(block.timestamp) + 86400n) throw new Error('Invalid commitment event deadline.');
+  if (BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) throw new Error('Invalid commitment event deadline.');
   const latest = await rpc('eth_getBlockByNumber', ['latest', false]);
+  const { state, expires } = await checkLiveCommitment(record, abi, latest, receipt.blockNumber, accountTopic);
   const current = await validateRegistrationContext();
   assertSession(session);
   if (current.account !== record.account || current.contract !== record.contract) throw new Error('Registration context changed.');
-  const now = BigInt(latest.timestamp);
-  return Object.freeze({ state: now > expires ? 'expired' : now < expires - 86400n + 60n ? 'waiting' : 'committed',
-    label: record.label, numYears: record.numYears, hash, expires: expires.toString(),
-    revealAfter: (expires - 86400n + 60n).toString(), blockTimestamp: now.toString(),
+  return Object.freeze({ state,
+    label: record.label, numYears: record.numYears, hash,
+    ...(expires === null ? {} : { expires: expires.toString(), revealAfter: (expires - 86400n + 60n).toString() }),
+    blockTimestamp: BigInt(latest.timestamp).toString(),
     blockNumber: latest.number });
+}
+
+async function checkLiveCommitment(record, abi, block, fromBlock, accountTopic) {
+  const committed = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
+  const cancelled = abi.eventIdentifiers['CommitmentCancelled(address,bytes32)'];
+  if (!HASH.test(block?.hash) || ![block.number, block.timestamp].every(value => /^0x[0-9a-f]+$/i.test(value))
+    || BigInt(block.number) < BigInt(fromBlock)) throw new Error('Commitment status block unavailable.');
+
+  // The mapping is private. Simulate cancellation against the canonical state
+  // to check whether the entry still exists. This call carries no secret and makes no changes.
+  const blockRef = { blockHash: block.hash, requireCanonical: true };
+  await verifyRegistryRuntime(await rpc('eth_getCode', [record.contract, blockRef]), abi.runtimeCodeSha256, 'Local RPC');
+  let exists;
+  try {
+    const data = abi.methodIdentifiers['cancelCommitment(bytes32)'] + record.commitment.slice(2);
+    exists = await rpc('eth_call', [{ from: record.account, to: record.contract, data }, blockRef], true) === '0x';
+    if (!exists) throw new Error('Invalid commitment status response.');
+  } catch (error) {
+    const revert = typeof error.data === 'string' ? error.data : error.data?.data;
+    if (typeof revert !== 'string' || revert.toLowerCase() !== abi.errorIdentifiers['InvalidCommitment()']) throw error;
+    exists = false;
+  }
+  // A cancellation or recommit can occur in the same block as the receipt.
+  const logs = await rpc('eth_getLogs', [{ address: record.contract, fromBlock, toBlock: block.number,
+    topics: [[committed, cancelled], accountTopic, record.commitment] }]);
+  if (!Array.isArray(logs) || logs.length === 0) throw new Error('Commitment history unavailable.');
+  let last;
+  for (const log of logs) {
+    if (log.removed || log.address?.toLowerCase() !== record.contract || log.topics?.length !== 3
+      || ![committed, cancelled].includes(log.topics[0]) || log.topics[1] !== accountTopic || log.topics[2] !== record.commitment
+      || !HASH.test(log.blockHash)
+      || ![log.blockNumber, log.logIndex].every(value => /^0x[0-9a-f]+$/i.test(value))
+      || BigInt(log.blockNumber) < BigInt(fromBlock) || BigInt(log.blockNumber) > BigInt(block.number)) {
+      throw new Error('Invalid commitment history.');
+    }
+    if (!last || BigInt(log.blockNumber) > BigInt(last.blockNumber)
+      || (BigInt(log.blockNumber) === BigInt(last.blockNumber) && BigInt(log.logIndex) > BigInt(last.logIndex))) last = log;
+  }
+  const lastBlock = await verifyAnchor({ anchorBlockNumber: last.blockNumber, anchorBlockHash: last.blockHash });
+  if (last.blockNumber !== block.number || last.blockHash !== block.hash) {
+    await verifyAnchor({ anchorBlockNumber: block.number, anchorBlockHash: block.hash });
+  }
+  const wasCancelled = last.topics[0] === cancelled;
+  if (wasCancelled && !exists && last.data === '0x') return { state: 'cancelled', expires: null };
+  if (wasCancelled || !/^0x[0-9a-f]{64}$/i.test(last.data)) throw new Error('Commitment state and history disagree.');
+  const expires = BigInt(last.data);
+  if (expires !== BigInt(lastBlock.timestamp) + 86400n) throw new Error('Invalid current commitment deadline.');
+  const now = BigInt(block.timestamp);
+  return { state: !exists ? 'inactive' : now > expires ? 'expired' : now < expires - 86400n + 60n ? 'waiting' : 'committed', expires };
 }
 
 function registrationInput(record, abi) {
@@ -424,11 +509,13 @@ function registrationInput(record, abi) {
     + record.secret.slice(2) + word(record.label.length) + label.padEnd(Math.ceil(record.label.length / 32) * 64, '0');
 }
 
-export async function quoteRegistration() {
-  const progress = await checkPendingCommitment();
+export function quoteRegistration() {
+  return withRegistrationLock((context, session) => quoteCommitment(storedRecord(context), session));
+}
+
+async function quoteCommitment(record, session) {
+  const progress = await checkCommitment(record, session);
   if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
-  const record = await recoverPendingRegistration();
-  const session = getWalletSession();
   const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
   const snapshot = await reader.snapshot();
   const [available, price] = await Promise.all([
@@ -449,11 +536,12 @@ export async function completeRegistration(acceptedQuote) {
   const session = getWalletSession();
   return navigator.locks.request(storageKey(context), { ifAvailable: true }, async lock => {
     if (!lock) throw new Error('A registration request is already open in another tab.');
-    const quote = await quoteRegistration();
+    assertSession(session);
+    const record = storedRecord(context);
+    const quote = await quoteCommitment(record, session);
     if (!acceptedQuote || Object.keys(quote).some(key => acceptedQuote[key] !== quote[key])) {
       throw new Error('Registration details or price changed. Review a fresh quote.');
     }
-    const record = await recoverPendingRegistration();
     const abi = await metadata();
     await verifyRuntimeCode(record, abi);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
