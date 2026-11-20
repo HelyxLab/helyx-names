@@ -238,6 +238,137 @@ test('canonical recovery across the real write modules', async t => {
     });
   }
 
+  const manualOperations = [second.verifyRevealTransaction, second.recoverAddressChange, second.recoverRenewal, second.recoverTransfer];
+  for (const [index, verify] of manualOperations.entries()) {
+    const [name, submit, recover, pending, confirmed] = operations[index + 1];
+    await scenario(name + ' manually recovers an older speed-up at the verified wallet-edited nonce', async () => {
+      walletResponse = tx => {
+        if (!tx.input.startsWith(methods['commit(bytes32)'])) tx.nonce = hex(BigInt(tx.nonce) + 1n);
+        return tx.hash;
+      };
+      assert.equal((await submit()).state, pending);
+      const original = sends.at(-1);
+      const [saved] = storage.values();
+      const wrongNonce = mine(original, { changes: { nonce: hex(BigInt(original.nonce) - 1n) }, status: '0x0' });
+      await assert.rejects(verify(wrongNonce.hash), /does not match the saved intent/);
+      assert.deepEqual([...storage.values()], [saved]);
+      const replacement = mine(original);
+      txs.delete(original.hash);
+      for (let index = 0; index < 17; index++) advance();
+      assert.match((await recover()).state, /unknown/i);
+      const result = await verify(replacement.hash);
+      assert.equal(result.state, confirmed);
+      assert.equal(result.hash, replacement.hash);
+      assert.equal(storage.size, 0);
+      assert.equal(sends.length, name === 'reveal' ? 2 : 1);
+    });
+  }
+
+  await scenario('pasting an identical paid renewal can show chain evidence without unlocking a hashless payment', async () => {
+    const quote = await first.quoteRenewal(params);
+    walletResponse = () => undefined;
+    await assert.rejects(first.submitRenewal(quote), /no valid hash/);
+    const [saved] = storage.values();
+    const request = sends.at(-1);
+    const mined = mine(request, { changes: { nonce: '0x2' } });
+    const reverted = mine(request, { status: '0x0' });
+    const withoutEvent = mine(request, { changes: { nonce: '0x3' }, event: false });
+    assert.equal((await second.recoverRenewal(request.hash)).state, 'candidatePending');
+    await assert.rejects(second.recoverRenewal(withoutEvent.hash), /Matching NameRenewed event missing/);
+    assert.equal((await second.recoverRenewal(mined.hash)).state, 'candidateConfirmed');
+    assert.equal((await second.recoverRenewal(reverted.hash)).state, 'candidateReverted');
+    assert.deepEqual([...storage.values()], [saved]);
+    await assert.rejects(second.submitRenewal(quote), /already pending/);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('the original wallet hash can bind an edited nonce for later manual cancellation', async () => {
+    let original;
+    walletResponse = tx => {
+      original = { ...tx, nonce: '0x2' };
+      txs.delete(tx.hash);
+      return tx.hash;
+    };
+    assert.equal((await renew()).state, 'unknown');
+    txs.set(original.hash, original);
+    assert.equal((await second.recoverRenewal(original.hash)).state, 'candidatePending');
+    assert.equal(JSON.parse([...storage.values()][0]).submittedNonce, '0x2');
+    const cancelled = mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' });
+    assert.equal((await second.recoverRenewal(cancelled.hash)).state, 'transactionCancelled');
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+  });
+
+  for (const outcome of ['reverted', 'cancelled']) {
+    await scenario('manual Reveal recovery preserves the secret after a verified ' + outcome + ' transaction', async () => {
+      const quote = await matureCommitment();
+      const { secret } = registration();
+      await first.completeRegistration(quote);
+      const original = sends.at(-1);
+      const candidate = outcome === 'cancelled'
+        ? mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' })
+        : mine(original, { status: '0x0' });
+      const result = await second.verifyRevealTransaction(candidate.hash);
+      assert.equal(result.state, outcome === 'cancelled' ? 'revealCancelled' : 'revealReverted');
+      assert.equal(registration().secret, secret);
+      assert.equal(registration().reveal, null);
+      assert.equal(sends.length, 2);
+    });
+  }
+
+  await scenario('manual verification rejects malformed, unlinked cancellation, and noncanonical candidates', async () => {
+    walletResponse = () => undefined;
+    await assert.rejects(renew(), /no valid hash/);
+    const [saved] = storage.values();
+    const original = sends.at(-1);
+    const cancellation = mine(original, { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208' });
+    await assert.rejects(second.recoverRenewal('0x1234'), /64 hexadecimal digits/);
+    await assert.rejects(second.recoverRenewal(original.hash + '\n'), /64 hexadecimal digits/);
+    await assert.rejects(second.recoverRenewal(cancellation.hash), /does not match the saved intent/);
+    await assert.rejects(second.recoverRenewal(hashOf('f')), /was not found/);
+    const mined = mine(original);
+    rpcHook = method => { if (method === 'eth_getTransactionReceipt') throw new Error('RPC unavailable'); };
+    await assert.rejects(second.recoverRenewal(mined.hash), /RPC unavailable/);
+    rpcHook = null;
+    blocks.pop();
+    nextHash++;
+    advance();
+    assert.notEqual(head().hash, mined.blockHash);
+    await assert.rejects(second.recoverRenewal(mined.hash), /no canonical receipt/);
+    assert.deepEqual([...storage.values()], [saved]);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('an unlinked Reveal candidate stays unresolved without sending its secret to the RPC', async () => {
+    const quote = await matureCommitment();
+    walletResponse = () => undefined;
+    assert.equal((await first.completeRegistration(quote)).state, 'revealUnknown');
+    const [saved] = storage.values();
+    const { secret } = registration();
+    const mined = mine(sends.at(-1));
+    rpcHook = (_method, args) => assert.ok(!JSON.stringify(args).includes(secret.slice(2)));
+    assert.equal((await second.verifyRevealTransaction(mined.hash)).state, 'candidateConfirmed');
+    assert.deepEqual([...storage.values()], [saved]);
+    await assert.rejects(second.discardPendingRegistration(), /may still be submitted/);
+    assert.equal(sends.length, 2);
+  });
+
+  await scenario('manual Reveal verification rechecks the signing anchor before clearing the secret', async () => {
+    await first.completeRegistration(await matureCommitment());
+    const [saved] = storage.values();
+    const { anchorBlockNumber } = registration().reveal.anchor;
+    const mined = mine(sends.at(-1));
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') {
+        const index = blocks.findIndex(block => block.number === anchorBlockNumber);
+        blocks[index] = { ...blocks[index], hash: hashOf('f') };
+      }
+    };
+    await assert.rejects(second.verifyRevealTransaction(mined.hash), /Local chain reset, reorganized/);
+    assert.deepEqual([...storage.values()], [saved]);
+    assert.equal(sends.length, 2);
+  });
+
   for (const [name, submit, recover] of operations.filter(([name]) => ['Set Address', 'Transfer'].includes(name))) {
     await scenario(name + ' remains unresolved after a matching transaction at the requested nonce', async () => {
       walletResponse = tx => {
@@ -865,6 +996,29 @@ test('canonical recovery across the real write modules', async t => {
     await assert.rejects(second.submitRenewal(oldQuote), /renewal quote changed/i);
     assert.equal(sends.length, 1);
     assert.equal(storage.size, 0);
+  });
+
+  await scenario('manual renewal verification holds the shared lock and cannot bypass a changed saved record', async () => {
+    await renew();
+    const [key] = storage.keys();
+    const replacement = mine(sends.at(-1));
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    rpcHook = (method, [hash]) => {
+      if (method === 'eth_getTransactionReceipt' && hash === replacement.hash) { entered.resolve(); return reply.promise; }
+    };
+    const checked = assert.rejects(first.recoverRenewal(replacement.hash), /saved operation changed/);
+    await Promise.race([entered.promise, checked.then(() => assert.fail('Receipt check did not start'))]);
+    const changed = JSON.stringify({ ...JSON.parse(storage.get(key)), hash: hashOf('f') });
+    try {
+      await assert.rejects(second.submitCommitment(params), second.TransactionLockBusyError);
+      storage.set(key, changed);
+    } finally {
+      reply.resolve();
+      await checked;
+    }
+    assert.equal(storage.get(key), changed);
+    assert.equal(sends.length, 1);
   });
 });
 

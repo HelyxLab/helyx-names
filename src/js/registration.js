@@ -3,7 +3,7 @@ import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
+import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -478,15 +478,23 @@ export function checkPendingCommitment() {
 }
 
 export async function verifyCommitmentTransaction(hash) {
-  if (typeof hash !== 'string' || !HASH.test(hash) || hash.length !== 66) {
-    throw new Error('Enter a transaction hash with 0x followed by 64 hexadecimal digits.');
-  }
+  const candidateHash = normalizeCandidateHash(hash);
   return withRegistrationLock((context, session) => {
     const record = storedRecord(context);
     if (!record || record.reveal || record.commitHistory || !['requesting', 'uncertain', 'submitted'].includes(record.commitState)) {
       throw new Error('Manual hash verification requires a pending Commit with no reveal attempt.');
     }
-    return checkCommitment(record, session, { candidateHash: hash.toLowerCase() });
+    return checkCommitment(record, session, { candidateHash });
+  });
+}
+
+export async function verifyRevealTransaction(hash) {
+  const candidateHash = normalizeCandidateHash(hash);
+  return withRegistrationLock(async (context, session) => {
+    const record = storedRecord(context);
+    if (!record?.reveal || record.reveal.state === 'rejected') throw new Error('No pending Reveal for this wallet.');
+    const budget = createRecoveryBudget(rpc);
+    return reconcileReveal(record, await budget.read(0, metadata), session, true, budget, candidateHash);
   });
 }
 
@@ -870,11 +878,12 @@ export async function completeRegistration(acceptedQuote) {
   });
 }
 
-async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc)) {
+async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
   const request = budget.request;
   // Verify both histories for immediate and reload recovery.
   await verifyRecoveryAnchor(request, record);
   if (!record.reveal.anchor) {
+    if (candidateHash !== undefined) throw new Error('This saved Reveal has no signing anchor and remains unresolved.');
     assertSession(session);
     return { label: record.label, numYears: record.numYears, hash: record.revealTxHash,
       state: 'revealUnknown', detail: 'This saved reveal has no signing anchor. Check the original transaction in your wallet.' };
@@ -882,32 +891,31 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   const { anchorBlockNumber, anchorBlockHash } = record.reveal.anchor;
   const signingContext = { ...record, anchorBlockNumber, anchorBlockHash };
   await verifyRuntimeCode(record, abi, request);
-  const result = await recoverTransaction(request, signingContext, {
+  const result = await recoverOperation(request, signingContext, {
     hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
     submittedNonce: record.reveal.submittedNonce, input: registrationInput(record, abi), value: record.reveal.price
-  });
+  }, candidateHash);
   const { state, hash, receipt, block } = result;
   const summary = { label: record.label, numYears: record.numYears, hash, detail: result.detail };
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified) {
+    const bindNonce = settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified;
+    if (candidateHash !== undefined || bindNonce) {
       await verifyRecoveryAnchor(request, record);
       await recheckRecovery(request, signingContext, result);
       assertSession(session);
       assertPendingRecordUnchanged(storedRecord, record);
-      save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
     }
-    return { ...summary, state: state === 'pending' ? 'revealPending' : 'revealUnknown' };
+    if (bindNonce) save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
+    return { ...summary, state: result.reviewState ?? (state === 'pending' ? 'revealPending' : 'revealUnknown') };
   }
   if (state !== 'success') {
     await verifyRecoveryAnchor(request, record);
     await recheckRecovery(request, signingContext, result);
     assertSession(session);
-    if (settle) {
-      assertPendingRecordUnchanged(storedRecord, record);
-      save({ ...record, reveal: null, revealTxHash: null });
-    }
-    return { ...summary, state: state === 'reverted' ? 'revealReverted' : 'revealCancelled' };
+    assertPendingRecordUnchanged(storedRecord, record);
+    if (settle && !result.reviewState) save({ ...record, reveal: null, revealTxHash: null });
+    return { ...summary, state: result.reviewState ?? (state === 'reverted' ? 'revealReverted' : 'revealCancelled') };
   }
   if (!Array.isArray(receipt.logs)) throw new Error('Invalid registration receipt logs.');
   const final = await budget.read(20, async () => {
@@ -931,9 +939,9 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   await verifyRecoveryAnchor(request, record);
   await recheckRecovery(request, signingContext, result);
   assertSession(session);
-  if (settle) {
-    assertPendingRecordUnchanged(storedRecord, record);
+  assertPendingRecordUnchanged(storedRecord, record);
+  if (settle && !result.reviewState) {
     try { localStorage.removeItem(storageKey(record)); } catch { throw new Error('Registration confirmed; secret cleanup failed. Check status again.'); }
   }
-  return { ...summary, state: 'registered', ...final };
+  return { ...summary, state: result.reviewState ?? 'registered', ...final };
 }

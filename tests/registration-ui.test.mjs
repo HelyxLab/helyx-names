@@ -35,6 +35,7 @@ test('registration duration and pending status stay in sync', async t => {
   let pendingCheck;
   let authorizationRequired = false;
   let verifyHash;
+  let verifyReveal;
   let walletOpen = false;
   let discardBusy = false;
   let checks = 0;
@@ -94,6 +95,7 @@ test('registration duration and pending status stay in sync', async t => {
       }) }),
       pendingOperationKey, TransactionLockBusyError,
       verifyCommitmentTransaction: hash => verifyHash(hash),
+      verifyRevealTransaction: hash => verifyReveal(hash),
       checkPendingCommitment: async () => {
         checks++;
         if (walletOpen) throw new TransactionLockBusyError();
@@ -310,7 +312,7 @@ test('registration duration and pending status stay in sync', async t => {
   assert.equal(uncertain.timers.size, 1);
   assert.equal(uncertain.panel.className, 'search-result-card');
 
-  await t.test('only unresolved Commits expose manual hash verification', async () => {
+  await t.test('unresolved Commit and Reveal share the hash form and keep unlinked candidates pending', async () => {
     let checks = 0;
     const hash = '0x' + 'a'.repeat(64);
     verifyHash = async candidate => {
@@ -335,7 +337,20 @@ test('registration duration and pending status stay in sync', async t => {
     assert.equal(find(uncertain.panel, node => node.textContent === 'Discard invalid attempt').hidden, true);
     saved = { label: 'lucas', numYears: 1, state: 'revealUnknown' };
     const reveal = await openPage();
-    assert.equal(find(reveal.panel, node => node.textContent === 'Verify transaction hash').hidden, true);
+    const verifyRevealButton = find(reveal.panel, node => node.textContent === 'Verify transaction hash');
+    assert.equal(verifyRevealButton.hidden, false);
+    verifyRevealButton.handlers.click();
+    verifyReveal = async candidate => {
+      assert.equal(candidate, hash);
+      return { state: 'candidateConfirmed' };
+    };
+    const revealForm = find(reveal.panel, node => node.id === 'commit-hash-verification');
+    find(revealForm, node => node.type === 'text').value = hash;
+    await revealForm.handlers.submit(event);
+    assert.match(find(revealForm, node => node.id === 'commit-hash-feedback').textContent, /confirmed.*still unresolved/);
+    assert.equal(checks, 1, 'Reveal verification did not use the Commit handler');
+    assert.equal(find(reveal.panel, node => node.textContent === 'Complete registration').hidden, true);
+    assert.equal(verifyRevealButton.hidden, false);
   });
 
   await t.test('automatic discovery reports progress without unlocking an unresolved Commit', async () => {

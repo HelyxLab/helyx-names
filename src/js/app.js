@@ -1,7 +1,7 @@
 import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
-import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
+import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
@@ -18,6 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const zeroAddress = '0x' + '0'.repeat(40);
   let searchVersion = 0;
   let commitBusy = false;
+  let hashVerificationBusy = false;
   let commitStatusVersion = 0;
   let statusTimer = null;
   let checkingStatus = false;
@@ -35,6 +36,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let transferTimer;
   let transferVersion = 0;
   let transferBusy = false;
+  let transferPending = false;
   const managementForms = new Map();
 
   function bindManagementForm(action, form, focusTarget, cancel, onOpen = () => {}, onClose = () => {}) {
@@ -62,13 +64,105 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function submissionInProgress() {
-    return addressBusy || transferBusy || renewalBusy || commitBusy;
+    return addressBusy || transferBusy || renewalBusy || commitBusy || hashVerificationBusy;
   }
   const busyMessage = 'Another wallet operation is in progress. Check its status before trying again.';
   const recoveryRetryDelay = 3000;
   function isCurrentLocalSession(session) {
     return Boolean(session.account) && session.chainId === '0x7a69' && session === getWalletSession();
   }
+  function createHashVerification(id, verify, onSettled, getVersion) {
+    const button = element('button', 'btn registration-secondary name-action', 'Verify transaction hash');
+    button.type = 'button';
+    button.setAttribute('aria-expanded', 'false');
+    const controls = element('div', 'set-address-controls', '');
+    const form = element('form', 'set-address-form', '');
+    form.id = id + '-hash-verification';
+    form.hidden = true;
+    button.setAttribute('aria-controls', form.id);
+    const label = element('label', 'address-type-tag', 'Transaction hash');
+    const input = element('input', 'search-input', '');
+    input.type = 'text';
+    input.placeholder = '0x…';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    const feedback = element('p', 'result-meta-note registry-address', '');
+    feedback.id = id + '-hash-feedback';
+    feedback.setAttribute('role', 'status');
+    input.setAttribute('aria-describedby', feedback.id);
+    const submit = element('button', 'btn registration-secondary', 'Check hash');
+    submit.type = 'submit';
+    label.append(input);
+    form.append(label, submit, feedback);
+    controls.append(form);
+
+    let operation;
+    function close() {
+      form.hidden = true;
+      button.setAttribute('aria-expanded', 'false');
+      input.value = feedback.textContent = '';
+      input.removeAttribute('aria-invalid');
+    }
+    function show(nextOperation) {
+      if (operation !== nextOperation) close();
+      operation = nextOperation;
+      button.hidden = !operation;
+      controls.hidden = !operation;
+      if (operation) button.setAttribute('aria-label', 'Verify transaction hash for ' + operation);
+    }
+    show(null);
+    button.addEventListener('click', () => {
+      if (!form.hidden) { close(); return; }
+      form.hidden = false;
+      button.setAttribute('aria-expanded', 'true');
+      input.focus();
+    });
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      feedback.textContent = '';
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!operation || form.hidden || submit.disabled) return;
+      const hash = input.value;
+      if (hash.length !== 66 || !/^0x[0-9a-f]{64}$/i.test(hash)) {
+        input.setAttribute('aria-invalid', 'true');
+        feedback.textContent = 'Enter a transaction hash with 0x followed by 64 hexadecimal digits.';
+        input.focus();
+        return;
+      }
+      if (submissionInProgress() || checkingStatus) {
+        feedback.textContent = 'Another wallet or status check is in progress. Try again when it finishes.';
+        return;
+      }
+      const session = getWalletSession();
+      const version = getVersion();
+      const current = operation;
+      const isCurrent = () => isCurrentLocalSession(session) && version === getVersion() && current === operation;
+      hashVerificationBusy = true;
+      submit.disabled = button.disabled = input.disabled = true;
+      feedback.textContent = 'Verifying the ' + current + ' transaction on Local Anvil…';
+      try {
+        const progress = await verify(hash, current);
+        if (!isCurrent()) return;
+        const message = {
+          candidatePending: 'This candidate is pending. Check its hash again after it is mined.',
+          candidateReverted: 'This candidate reverted. The original wallet submission is still unresolved.',
+          candidateConfirmed: 'This candidate was confirmed. The original wallet submission is still unresolved. Check its hash in your wallet.'
+        }[progress.state];
+        if (message) feedback.textContent = message;
+        else onSettled(progress);
+      } catch (error) {
+        if (isCurrent()) feedback.textContent = error.message;
+      } finally {
+        hashVerificationBusy = false;
+        submit.disabled = button.disabled = input.disabled = false;
+        syncStoredCommitment();
+      }
+    });
+    return { button, controls, show };
+  }
+
   let transferControls;
   const transferStatus = element('p', 'wallet-status registry-address', '');
   transferStatus.hidden = true;
@@ -76,11 +170,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const checkTransfer = element('button', 'btn registration-secondary', 'Check pending transfer');
   checkTransfer.type = 'button';
   checkTransfer.hidden = true;
-  searchResultArea.after(transferStatus, checkTransfer);
+  const transferVerification = createHashVerification('transfer', hash => recoverTransfer(hash), showTransfer, () => transferVersion);
+  searchResultArea.after(transferStatus, checkTransfer, transferVerification.button, transferVerification.controls);
 
   function showTransfer(progress) {
     clearTimeout(transferTimer);
-    const pending = ['pending', 'unknown'].includes(progress.state);
+    transferPending = ['pending', 'unknown'].includes(progress.state);
     const messages = {
       none: '', pending: 'Transfer pending confirmation.', unknown: 'Transfer outcome unknown. Check your wallet before retrying.',
       reverted: 'Transfer reverted.', transactionCancelled: 'Transfer cancelled in the wallet.', success: 'Transfer confirmed.'
@@ -88,8 +183,9 @@ document.addEventListener('DOMContentLoaded', () => {
     transferStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
       + (progress.hash ? ' Transaction: ' + progress.hash : '');
     transferStatus.hidden = progress.state === 'none';
-    checkTransfer.hidden = !pending;
-    if (pending) transferTimer = setTimeout(checkTransferProgress, 3000);
+    checkTransfer.hidden = !transferPending;
+    transferVerification.show(transferPending ? 'Transfer' : null);
+    if (transferPending) transferTimer = setTimeout(checkTransferProgress, 3000);
     if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
@@ -100,11 +196,13 @@ document.addEventListener('DOMContentLoaded', () => {
     transferStatus.hidden = false;
     transferStatus.textContent = error.message;
     checkTransfer.hidden = false;
+    transferPending ||= error instanceof PendingTransactionError;
+    transferVerification.show(transferPending ? 'Transfer' : null);
   }
 
   async function checkTransferProgress() {
     clearTimeout(transferTimer);
-    if (transferBusy) {
+    if (transferBusy || hashVerificationBusy) {
       transferTimer = setTimeout(checkTransferProgress, 500);
       return;
     }
@@ -134,12 +232,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const checkRenewal = element('button', 'btn registration-secondary', 'Check pending renewal');
   checkRenewal.type = 'button';
   checkRenewal.hidden = true;
-  searchResultArea.after(renewalStatus, checkRenewal);
+  const renewalVerification = createHashVerification('renewal', hash => recoverRenewal(hash), showRenewal, () => renewalVersion);
+  searchResultArea.after(renewalStatus, checkRenewal, renewalVerification.button, renewalVerification.controls);
 
   function showRenewal(progress) {
     clearTimeout(renewalTimer);
     renewalPending = ['pending', 'unknown'].includes(progress.state);
     checkRenewal.hidden = !renewalPending;
+    renewalVerification.show(renewalPending ? 'Renewal' : null);
     const messages = {
       none: '', pending: 'Renewal pending confirmation.', unknown: 'Renewal outcome unknown. Check your wallet before retrying.',
       reverted: 'Renewal reverted. Review a fresh quote before retrying.',
@@ -156,7 +256,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function checkRenewalProgress() {
-    if (renewalBusy) {
+    if (renewalBusy || hashVerificationBusy) {
       clearTimeout(renewalTimer);
       renewalTimer = setTimeout(checkRenewalProgress, 500);
       return;
@@ -185,7 +285,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const checkAddress = element('button', 'btn registration-secondary', 'Check pending address update');
   checkAddress.type = 'button';
   checkAddress.hidden = true;
-  searchResultArea.after(addressStatus, checkAddress);
+  const addressVerification = createHashVerification('address', hash => recoverAddressChange(hash), showAddressProgress, () => addressVersion);
+  searchResultArea.after(addressStatus, checkAddress, addressVerification.button, addressVerification.controls);
   function showAddressProgress(progress) {
     addressPending = ['pending', 'unknown'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
@@ -193,7 +294,8 @@ document.addEventListener('DOMContentLoaded', () => {
       transactionCancelled: 'Address update cancelled in the wallet.' };
     addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
       + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : '');
-    checkAddress.hidden = !['pending', 'unknown'].includes(progress.state);
+    checkAddress.hidden = !addressPending;
+    addressVerification.show(addressPending ? 'Set Address' : null);
     clearTimeout(addressTimer);
     if (['pending', 'unknown'].includes(progress.state)) addressTimer = setTimeout(checkAddressProgress, 3000);
     if (progress.state === 'success' || progress.state === 'reverted') {
@@ -202,7 +304,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   async function checkAddressProgress() {
-    if (addressBusy) {
+    if (addressBusy || hashVerificationBusy) {
       if (getWalletSession().chainId === '0x7a69') {
         clearTimeout(addressTimer);
         addressTimer = setTimeout(checkAddressProgress, 500);
@@ -246,30 +348,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const countdownNote = element('p', 'result-meta-note', '');
   const commitDetails = element('p', 'result-meta-note registry-address', '');
   const checkCommit = element('button', 'btn registration-secondary name-action', 'Check pending commitment');
-  const verifyHash = element('button', 'btn registration-secondary name-action', 'Verify transaction hash');
-  verifyHash.type = 'button';
-  verifyHash.hidden = true;
-  verifyHash.setAttribute('aria-expanded', 'false');
-  const verificationControls = element('div', 'set-address-controls', '');
-  const verificationForm = element('form', 'set-address-form', '');
-  verificationForm.id = 'commit-hash-verification';
-  verificationForm.hidden = true;
-  verifyHash.setAttribute('aria-controls', verificationForm.id);
-  const hashLabel = element('label', 'address-type-tag', 'Commit transaction hash');
-  const hashInput = element('input', 'search-input', '');
-  hashInput.type = 'text';
-  hashInput.placeholder = '0x…';
-  hashInput.autocomplete = 'off';
-  hashInput.spellcheck = false;
-  const verifyFeedback = element('p', 'result-meta-note registry-address', '');
-  verifyFeedback.id = 'commit-hash-feedback';
-  verifyFeedback.setAttribute('role', 'status');
-  hashInput.setAttribute('aria-describedby', verifyFeedback.id);
-  const verifySubmit = element('button', 'btn registration-secondary', 'Check hash');
-  verifySubmit.type = 'submit';
-  hashLabel.append(hashInput);
-  verificationForm.append(hashLabel, verifySubmit, verifyFeedback);
-  verificationControls.append(verificationForm);
+  const registrationVerification = createHashVerification('commit', (hash, operation) => operation === 'Reveal'
+    ? verifyRevealTransaction(hash) : verifyCommitmentTransaction(hash), showCommitment, () => commitStatusVersion);
   const discardCommit = element('button', 'btn registration-destructive', 'Discard unsubmitted attempt');
   const complete = element('button', 'btn registration-primary', 'Complete registration');
   complete.type = 'button';
@@ -277,20 +357,13 @@ document.addEventListener('DOMContentLoaded', () => {
   checkCommit.type = discardCommit.type = 'button';
   discardCommit.hidden = true;
   const actions = element('div', 'registration-actions', '');
-  actions.append(checkCommit, verifyHash, discardCommit, complete);
-  commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions, verificationControls);
+  actions.append(checkCommit, registrationVerification.button, discardCommit, complete);
+  commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions, registrationVerification.controls);
   searchResultArea.after(commitPanel);
 
   function setCommitMessage(message) {
     commitPanel.className = 'search-result-card';
     if (commitMessage.textContent !== message) commitMessage.textContent = message;
-  }
-
-  function closeHashVerification() {
-    verificationForm.hidden = true;
-    verifyHash.setAttribute('aria-expanded', 'false');
-    hashInput.value = verifyFeedback.textContent = '';
-    hashInput.removeAttribute('aria-invalid');
   }
 
   function showCommitment(progress, feedback = '') {
@@ -357,8 +430,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
-    verifyHash.hidden = !['unknown', 'pending'].includes(progress.state);
-    if (verifyHash.hidden) closeHashVerification();
+    const pendingCommit = ['unknown', 'pending'].includes(progress.state);
+    const pendingReveal = ['revealUnknown', 'revealPending'].includes(progress.state);
+    registrationVerification.show(pendingCommit ? 'Commit' : pendingReveal ? 'Reveal' : null);
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
@@ -375,7 +449,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function refreshCommitment(feedback = '') {
-    if (checkingStatus || commitBusy) {
+    if (checkingStatus || commitBusy || hashVerificationBusy) {
       const session = getWalletSession();
       if (session.account && session.chainId === '0x7a69') {
         stopStatusPolling();
@@ -406,7 +480,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   function syncStoredCommitment() {
-    if (!commitmentStorageChanged || checkingStatus || commitBusy) return;
+    if (!commitmentStorageChanged || checkingStatus || commitBusy || hashVerificationBusy) return;
     commitmentStorageChanged = false;
     refreshCommitment();
   }
@@ -422,57 +496,6 @@ document.addEventListener('DOMContentLoaded', () => {
     syncStoredCommitment();
   });
   checkCommit.addEventListener('click', () => refreshCommitment());
-  verifyHash.addEventListener('click', () => {
-    if (!verificationForm.hidden) { closeHashVerification(); return; }
-    verificationForm.hidden = false;
-    verifyHash.setAttribute('aria-expanded', 'true');
-    hashInput.focus();
-  });
-  hashInput.addEventListener('input', () => {
-    hashInput.removeAttribute('aria-invalid');
-    verifyFeedback.textContent = '';
-  });
-  verificationForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    if (verifyHash.hidden || verificationForm.hidden || verifySubmit.disabled) return;
-    const hash = hashInput.value;
-    if (hash.length !== 66 || !/^0x[0-9a-f]{64}$/i.test(hash)) {
-      hashInput.setAttribute('aria-invalid', 'true');
-      verifyFeedback.textContent = 'Enter a transaction hash with 0x followed by 64 hexadecimal digits.';
-      hashInput.focus();
-      return;
-    }
-    if (submissionInProgress() || checkingStatus) {
-      verifyFeedback.textContent = 'Another wallet or status check is in progress. Try again when it finishes.';
-      return;
-    }
-    commitBusy = true;
-    stopStatusPolling();
-    const version = ++commitStatusVersion;
-    verifySubmit.disabled = verifyHash.disabled = hashInput.disabled = true;
-    verifyFeedback.textContent = 'Verifying the Commit on Local Anvil…';
-    try {
-      const progress = await verifyCommitmentTransaction(hash);
-      if (version !== commitStatusVersion) return;
-      if (progress.state === 'candidatePending') {
-        verifyFeedback.textContent = 'This Commit matches and is pending. Check the hash again after it is mined.';
-      } else if (progress.state === 'candidateReverted') {
-        verifyFeedback.textContent = 'This matching Commit reverted. The original wallet submission is still unresolved.';
-      } else {
-        showCommitment(progress);
-      }
-    } catch (error) {
-      if (version === commitStatusVersion) verifyFeedback.textContent = error.message;
-    } finally {
-      commitBusy = false;
-      verifySubmit.disabled = verifyHash.disabled = hashInput.disabled = false;
-      updateRegistrationControls();
-      if (version === commitStatusVersion && statusTimer === null && ['unknown', 'pending'].includes(lastProgress?.state)) {
-        statusTimer = setTimeout(refreshCommitment, recoveryRetryDelay);
-      }
-      syncStoredCommitment();
-    }
-  });
   function registrationDetails(quote) {
     return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply. Local Anvil only.';
   }
@@ -523,7 +546,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
   discardCommit.addEventListener('click', async () => {
-    if (commitBusy) return;
+    if (commitBusy || hashVerificationBusy) return;
     if (!window.confirm('Discard this saved local attempt and its secret?')) return;
     commitBusy = true;
     stopStatusPolling();
@@ -549,8 +572,11 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   onWalletSessionChange(() => {
     commitmentStorageChanged = false;
-    verifyHash.hidden = true;
-    closeHashVerification();
+    registrationVerification.show(null);
+    transferVerification.show(null);
+    renewalVerification.show(null);
+    addressVerification.show(null);
+    transferPending = false;
     managementForms.clear();
     addressPending = false;
     ++transferVersion;
@@ -599,7 +625,10 @@ document.addEventListener('DOMContentLoaded', () => {
   if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
   window.addEventListener('pagehide', () => {
     commitmentStorageChanged = false;
-    closeHashVerification();
+    registrationVerification.show(null);
+    transferVerification.show(null);
+    renewalVerification.show(null);
+    addressVerification.show(null);
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();
@@ -613,8 +642,11 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted && getWalletSession().account) refreshCommitment();
-    if (event.persisted && getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
-    if (event.persisted && getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
+    if (event.persisted && isCurrentLocalSession(getWalletSession())) {
+      checkAddressProgress();
+      checkRenewalProgress();
+      checkTransferProgress();
+    }
   });
 
   function normalizeInput(raw) {
@@ -808,6 +840,7 @@ document.addEventListener('DOMContentLoaded', () => {
             validation.textContent = error.message;
             addressStatus.textContent = 'Local Anvil · ' + error.message;
             checkAddress.hidden = !addressPending;
+            addressVerification.show(addressPending ? 'Set Address' : null);
           }
         } finally {
           addressBusy = false;
@@ -1088,6 +1121,7 @@ document.addEventListener('DOMContentLoaded', () => {
           renewalPending ||= error instanceof PendingTransactionError;
           renewalStatus.textContent = error.message;
           checkRenewal.hidden = !renewalPending;
+          renewalVerification.show(renewalPending ? 'Renewal' : null);
           if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
         }
       } finally {

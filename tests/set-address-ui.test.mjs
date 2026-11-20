@@ -92,11 +92,17 @@ test('management recovery preserves pending status on lock contention and drops 
   const timers = new Map();
   let nextTimer = 0;
   const operations = [
-    ['checkAddressProgress', 'Check pending address update'],
-    ['checkRenewalProgress', 'Check pending renewal'],
-    ['checkTransferProgress', 'Check pending transfer']
+    ['checkAddressProgress', 'Check pending address update', 'address'],
+    ['checkRenewalProgress', 'Check pending renewal', 'renewal'],
+    ['checkTransferProgress', 'Check pending transfer', 'transfer']
   ];
   let recover = async () => ({ state: 'pending', hash: '0x123' });
+  const verified = [];
+  const check = (operation, hash) => {
+    if (hash === undefined) return recover();
+    verified.push([operation, hash]);
+    return { state: 'candidateConfirmed' };
+  };
   runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
     document: {
       getElementById: id => id === 'search-result-area' ? results : new Element(),
@@ -111,9 +117,9 @@ test('management recovery preserves pending status on lock contention and drops 
     getWalletSession: () => session,
     onWalletSessionChange: handler => { changeSession = handler; },
     checkPendingCommitment: async () => ({ state: 'none' }),
-    recoverAddressChange: () => recover(),
-    recoverRenewal: () => recover(),
-    recoverTransfer: () => recover()
+    recoverAddressChange: hash => check('address', hash),
+    recoverRenewal: hash => check('renewal', hash),
+    recoverTransfer: hash => check('transfer', hash)
   });
   await new Promise(resolve => setImmediate(resolve));
   const retries = name => [...timers.values()].filter(({ fn }) => fn.name === name);
@@ -131,6 +137,23 @@ test('management recovery preserves pending status on lock contention and drops 
   }
   assert.deepEqual(statuses.map(node => node.textContent), pendingMessages);
 
+  const hash = '0x' + 'f'.repeat(64);
+  for (const [, , operation] of operations) {
+    const index = results.siblings.findIndex(node => node.children[0]?.id === operation + '-hash-verification');
+    const button = results.siblings[index - 1];
+    const [form] = results.siblings[index].children;
+    const [label, , feedback] = form.children;
+    const [input] = label.children;
+    assert.equal(button.hidden, false);
+    button.handlers.click();
+    input.value = hash;
+    await form.handlers.submit({ preventDefault() {} });
+    assert.match(feedback.textContent, /confirmed.*still unresolved/);
+    assert.equal(button.hidden, false);
+  }
+  assert.deepEqual(verified, operations.map(([, , operation]) => [operation, hash]));
+  assert.deepEqual(statuses.map(node => node.textContent), pendingMessages);
+
   recover = async () => ({ state: 'none' });
   for (const [timerName] of operations) {
     await retries(timerName)[0].fn();
@@ -145,4 +168,5 @@ test('management recovery preserves pending status on lock contention and drops 
   response.reject(new TransactionLockBusyError());
   await Promise.all(checks);
   assert.equal(timers.size, 0);
+  assert(results.siblings.filter(node => node.textContent === 'Verify transaction hash').every(node => node.hidden));
 });

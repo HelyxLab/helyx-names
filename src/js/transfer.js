@@ -3,7 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
-import { createRecoveryBudget, recoverTransaction, recheckRecovery } from './transaction-recovery.js';
+import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -162,18 +162,19 @@ export async function submitTransfer(accepted) {
   });
 }
 
-async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc)) {
-  const result = await recoverTransaction(budget.request, record, { ...record, input: calldata(record, abi), value: 0n });
+async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
+  const result = await recoverOperation(budget.request, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
-  const summary = { label: record.label, hash, state, detail: result.detail };
+  const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified) {
+    const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
+    if (candidateHash !== undefined || bindNonce) {
       await recheckRecovery(budget.request, record, result);
       assertSession(session);
       assertPendingRecordUnchanged(read, record);
-      save({ ...record, submittedNonce: result.submittedNonce });
     }
+    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
     return summary;
   }
   const topics = [abi.topic, '0x' + addressWord(record.account), '0x' + addressWord(record.recipient), record.tokenId];
@@ -196,21 +197,23 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
-  if (settle) localStorage.removeItem(key(record));
+  if (settle && !result.reviewState) localStorage.removeItem(key(record));
   return { ...summary, ...final };
 }
 
-export async function recoverTransfer() {
+export async function recoverTransfer(hash) {
+  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
-  if (!read(context)) return { state: 'none' };
-  return withTransactionLock(context, () => reconcileTransferUnderLock(context, session));
+  if (candidateHash === undefined && !read(context)) return { state: 'none' };
+  return withTransactionLock(context, () => reconcileTransferUnderLock(context, session, true, candidateHash));
 }
 
-export async function reconcileTransferUnderLock(context, session, settle = true) {
+export async function reconcileTransferUnderLock(context, session, settle = true, candidateHash) {
   assertSession(session);
   const record = read(context);
+  if (!record && candidateHash !== undefined) throw new Error('No pending transfer for this wallet.');
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
-  return reconcile(record, await budget.read(0, metadata), session, settle, budget);
+  return reconcile(record, await budget.read(0, metadata), session, settle, budget, candidateHash);
 }

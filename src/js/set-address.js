@@ -3,7 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, recoverTransaction, recheckRecovery } from './transaction-recovery.js';
+import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
 
 const addressPattern = /^0x[0-9a-f]{40}$/i;
 const hashPattern = /^0x[0-9a-f]{64}$/i;
@@ -127,30 +127,33 @@ export async function submitAddressChange(accepted) {
   });
 }
 
-export async function recoverAddressChange() {
+export async function recoverAddressChange(hash) {
+  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
-  if (!read(context)) return { state: 'none' };
-  return withTransactionLock(context, () => reconcileAddressUnderLock(context, session));
+  if (candidateHash === undefined && !read(context)) return { state: 'none' };
+  return withTransactionLock(context, () => reconcileAddressUnderLock(context, session, true, candidateHash));
 }
 
-export async function reconcileAddressUnderLock(context, session, settle = true) {
+export async function reconcileAddressUnderLock(context, session, settle = true, candidateHash) {
   sameSession(session);
   const record = read(context);
+  if (!record && candidateHash !== undefined) throw new Error('No pending address update for this wallet.');
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
   const abi = await budget.read(0, metadata);
-  const result = await recoverTransaction(budget.request, record, { ...record, input: input(record, abi), value: 0n });
+  const result = await recoverOperation(budget.request, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
-  const summary = { label: record.label, hash, state, detail: result.detail };
+  const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
   sameSession(session);
   if (state === 'pending' || state === 'unknown') {
-    if (settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified) {
+    const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
+    if (candidateHash !== undefined || bindNonce) {
       await recheckRecovery(budget.request, record, result);
       sameSession(session);
       assertPendingRecordUnchanged(read, record);
-      save({ ...record, submittedNonce: result.submittedNonce });
     }
+    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
     return summary;
   }
   let final;
@@ -173,6 +176,6 @@ export async function reconcileAddressUnderLock(context, session, settle = true)
   await recheckRecovery(budget.request, record, result);
   sameSession(session);
   assertPendingRecordUnchanged(read, record);
-  if (settle) localStorage.removeItem(key(context));
+  if (settle && !result.reviewState) localStorage.removeItem(key(context));
   return { ...summary, ...final };
 }
