@@ -4,6 +4,7 @@ import { getWalletSession, onWalletSessionChange } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
+import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
@@ -22,10 +23,95 @@ document.addEventListener('DOMContentLoaded', () => {
   let countdownAnchor = null;
   let lastProgress = null;
   let addressBusy = false;
+  let addressPending = false;
   let addressTimer = null;
   let addressVersion = 0;
   let addressControls = null;
   let renderedLabel = '';
+  let transferTimer;
+  let transferVersion = 0;
+  let transferBusy = false;
+  let transferPending = false;
+  const managementForms = new Map();
+
+  function bindManagementForm(action, form, focusTarget, cancel, onOpen = () => {}, onClose = () => {}) {
+    const entry = { action, form, onClose };
+    managementForms.set(form, entry);
+    action.setAttribute('aria-expanded', 'false');
+    function close() {
+      form.hidden = true;
+      action.setAttribute('aria-expanded', 'false');
+      onClose();
+    }
+    action.addEventListener('click', () => {
+      if (!form.hidden) { close(); return; }
+      for (const other of managementForms.values()) {
+        other.form.hidden = true;
+        other.action.setAttribute('aria-expanded', 'false');
+        other.onClose();
+      }
+      form.hidden = false;
+      action.setAttribute('aria-expanded', 'true');
+      focusTarget.focus();
+      onOpen();
+    });
+    cancel.addEventListener('click', () => { close(); action.focus(); });
+  }
+
+  function managementSubmissionBlocked() {
+    return addressBusy || transferBusy || renewalBusy || commitBusy
+      || addressPending || transferPending || renewalPending
+      || ['pending', 'unknown', 'revealPending', 'revealUnknown'].includes(lastProgress?.state);
+  }
+  let transferControls;
+  const transferStatus = element('p', 'wallet-status registry-address', '');
+  transferStatus.hidden = true;
+  transferStatus.setAttribute('role', 'status');
+  const checkTransfer = element('button', 'btn registration-secondary', 'Check pending transfer');
+  checkTransfer.type = 'button';
+  checkTransfer.hidden = true;
+  searchResultArea.after(transferStatus, checkTransfer);
+
+  function showTransfer(progress) {
+    clearTimeout(transferTimer);
+    const pending = ['pending', 'unknown'].includes(progress.state);
+    transferPending = pending;
+    const messages = {
+      none: '', pending: 'Transfer pending confirmation.', unknown: 'Transfer outcome unknown. Check your wallet before retrying.',
+      reverted: 'Transfer reverted.', success: 'Transfer confirmed.'
+    };
+    transferStatus.textContent = messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    transferStatus.hidden = progress.state === 'none';
+    checkTransfer.hidden = !pending;
+    if (pending) transferTimer = setTimeout(checkTransferProgress, 3000);
+    if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
+      searchInput.value = progress.label + '.gl1';
+      search('replace');
+    }
+  }
+
+  function showTransferError(error) {
+    transferPending = true;
+    transferStatus.hidden = false;
+    transferStatus.textContent = error.message;
+    checkTransfer.hidden = false;
+  }
+
+  async function checkTransferProgress() {
+    clearTimeout(transferTimer);
+    if (transferBusy) {
+      transferTimer = setTimeout(checkTransferProgress, 500);
+      return;
+    }
+    const version = ++transferVersion;
+    try {
+      const progress = await recoverTransfer();
+      if (version === transferVersion) showTransfer(progress);
+    } catch (error) {
+      if (version === transferVersion) showTransferError(error);
+    }
+  }
+  checkTransfer.addEventListener('click', checkTransferProgress);
   let renewalTimer;
   let renewalVersion = 0;
   let renewalBusy = false;
@@ -83,6 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
   checkAddress.hidden = true;
   searchResultArea.after(addressStatus, checkAddress);
   function showAddressProgress(progress) {
+    addressPending = ['pending', 'unknown'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
       success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.' };
     addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state] + (progress.hash ? ' Transaction: ' + progress.hash : '');
@@ -133,7 +220,7 @@ document.addEventListener('DOMContentLoaded', () => {
   countdownExplanation.hidden = true;
   const countdownNote = element('p', 'result-meta-note', '');
   const commitDetails = element('p', 'result-meta-note registry-address', '');
-  const checkCommit = element('button', 'btn registration-secondary', 'Check pending commitment');
+  const checkCommit = element('button', 'btn registration-secondary name-action', 'Check pending commitment');
   const discardCommit = element('button', 'btn registration-destructive', 'Discard unsubmitted attempt');
   const complete = element('button', 'btn registration-primary', 'Complete registration');
   complete.type = 'button';
@@ -261,6 +348,12 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) { commitMessage.textContent = 'Local Anvil · ' + error.message; }
   });
   onWalletSessionChange(() => {
+    managementForms.clear();
+    addressPending = transferPending = false;
+    ++transferVersion;
+    clearTimeout(transferTimer);
+    transferStatus.hidden = checkTransfer.hidden = true;
+    if (transferControls) transferControls.hidden = true;
     ++renewalVersion;
     clearTimeout(renewalTimer);
     renewalPending = false;
@@ -289,12 +382,14 @@ document.addEventListener('DOMContentLoaded', () => {
       statusTimer = setTimeout(refreshCommitment, 100);
       addressTimer = setTimeout(checkAddressProgress, 100);
       renewalTimer = setTimeout(checkRenewalProgress, 100);
+      transferTimer = setTimeout(checkTransferProgress, 100);
       if (renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
     }
   });
   if (getWalletSession().account) refreshCommitment();
   if (getWalletSession().chainId === '0x7a69') checkAddressProgress();
   if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
+  if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
   window.addEventListener('pagehide', () => {
     ++commitStatusVersion;
     stopStatusPolling();
@@ -303,10 +398,13 @@ document.addEventListener('DOMContentLoaded', () => {
     ++addressVersion;
     ++renewalVersion;
     clearTimeout(renewalTimer);
+    ++transferVersion;
+    clearTimeout(transferTimer);
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted && getWalletSession().account) refreshCommitment();
     if (event.persisted && getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
+    if (event.persisted && getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
   });
 
   function normalizeInput(raw) {
@@ -322,6 +420,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function resultCard(label, message) {
+    managementForms.clear();
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
     header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
@@ -408,7 +507,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!expired && state.owner && wallet.chainId === '0x7a69'
       && wallet.account?.toLowerCase() === state.owner.toLowerCase()) {
       addressControls = element('div', 'set-address-controls', '');
-      const open = element('button', 'btn registration-secondary', 'Set address');
+      const open = element('button', 'btn registration-secondary name-action', 'Set address');
       open.type = 'button';
       const form = element('form', 'set-address-form', '');
       form.hidden = true;
@@ -457,13 +556,15 @@ document.addEventListener('DOMContentLoaded', () => {
       const buttons = element('div', 'registration-actions', '');
       buttons.append(save, cancel);
       form.append(field, validation, proposed, buttons);
-      open.addEventListener('click', () => { open.hidden = true; form.hidden = false; destination.focus(); });
-      cancel.addEventListener('click', () => { form.hidden = true; open.hidden = false; open.focus(); });
+      bindManagementForm(open, form, destination, cancel);
       form.addEventListener('submit', async event => {
         event.preventDefault();
         validationStarted = true;
         if (!validateDestination()) { destination.focus(); return; }
-        if (addressBusy) return;
+        if (managementSubmissionBlocked()) {
+          addressStatus.textContent = 'Check the pending operation before submitting another management transaction.';
+          return;
+        }
         addressBusy = true;
         clearTimeout(addressTimer);
         const version = ++addressVersion;
@@ -478,6 +579,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (version === addressVersion) showAddressProgress(progress);
         } catch (error) {
           if (version === addressVersion) {
+            addressPending = true;
             addressStatus.textContent = 'Local Anvil · ' + error.message;
             checkAddress.hidden = false;
           }
@@ -488,7 +590,12 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       addressControls.append(open, form);
       card.insertBefore(addressControls, card.lastElementChild);
-    } else addressControls = null;
+      transferControls = renderTransferForm(label, state.owner);
+      card.insertBefore(transferControls, card.lastElementChild);
+    } else {
+      addressControls = null;
+      transferControls = null;
+    }
     renewalControls = null;
     if (state.owner && !state.available) {
       renewalControls = renderRenewalForm(label);
@@ -519,9 +626,82 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function renderTransferForm(label, owner) {
+    const controls = element('div', 'set-address-controls', '');
+    const open = element('button', 'btn registration-secondary name-action', 'Transfer name');
+    open.type = 'button';
+    const form = element('form', 'set-address-form', '');
+    form.hidden = true;
+    const field = element('label', 'address-type-tag', 'Recipient EVM address');
+    const recipient = element('input', 'search-input', '');
+    recipient.type = 'text';
+    recipient.placeholder = '0x…';
+    recipient.autocomplete = 'off';
+    recipient.spellcheck = false;
+    recipient.setAttribute('aria-describedby', 'transfer-recipient-error');
+    field.append(recipient);
+    const notice = element('p', 'result-meta-note set-address-error', '');
+    notice.id = 'transfer-recipient-error';
+    notice.setAttribute('aria-live', 'polite');
+    const confirm = element('button', 'btn registration-destructive', 'Confirm transfer');
+    confirm.type = 'submit';
+    const cancel = element('button', 'btn registration-secondary', 'Cancel');
+    cancel.type = 'button';
+    const actions = element('div', 'registration-actions', '');
+    actions.append(confirm, cancel);
+    form.append(
+      element('p', 'result-meta-note registry-address', 'Current owner: ' + owner),
+      field, notice,
+      element('p', 'result-meta-note', 'The recipient will own this name and you will lose control. Resolution resets to the recipient.'),
+      actions
+    );
+    controls.append(open, form);
+    bindManagementForm(open, form, recipient, cancel);
+    recipient.addEventListener('input', () => {
+      notice.textContent = '';
+      recipient.removeAttribute('aria-invalid');
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (managementSubmissionBlocked()) {
+        notice.textContent = 'Check the pending operation before submitting another management transaction.';
+        return;
+      }
+      let destination;
+      try {
+        destination = validateTransferRecipient(recipient.value, owner);
+      } catch (error) {
+        notice.textContent = error.message;
+        recipient.setAttribute('aria-invalid', 'true');
+        recipient.focus();
+        return;
+      }
+      transferBusy = true;
+      clearTimeout(transferTimer);
+      const version = ++transferVersion;
+      confirm.disabled = cancel.disabled = recipient.disabled = true;
+      try {
+        const quote = await quoteTransfer(label, destination);
+        if (version !== transferVersion) return;
+        if (!window.confirm('Transfer ' + label + '.gl1 to ' + quote.recipient
+          + '? This moves ownership and resets resolution. Local Anvil, gas only.')) return;
+        transferStatus.hidden = false;
+        transferStatus.textContent = 'Checking the transfer before opening your wallet.';
+        const progress = await submitTransfer(quote);
+        if (version === transferVersion) showTransfer(progress);
+      } catch (error) {
+        if (version === transferVersion) showTransferError(error);
+      } finally {
+        transferBusy = false;
+        confirm.disabled = cancel.disabled = recipient.disabled = false;
+      }
+    });
+    return controls;
+  }
+
   function renderRenewalForm(label) {
     const controls = element('div', 'set-address-controls', '');
-    const open = element('button', 'btn registration-secondary', 'Renew name');
+    const open = element('button', 'btn registration-secondary name-action', 'Renew name');
     open.type = 'button';
     const form = element('form', 'set-address-form', '');
     form.hidden = true;
@@ -566,23 +746,12 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     duration.addEventListener('change', refreshQuote);
-    open.addEventListener('click', () => {
-      form.hidden = false;
-      open.hidden = true;
-      duration.focus();
-      refreshQuote();
-    });
-    cancel.addEventListener('click', () => {
-      ++request;
-      form.hidden = true;
-      open.hidden = false;
-      open.focus();
-    });
+    bindManagementForm(open, form, duration, cancel, refreshQuote, () => { ++request; });
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (!quote || renewalBusy) return;
-      if (renewalPending) {
-        details.textContent = 'A renewal is pending. Check its status before submitting again.';
+      if (!quote) return;
+      if (managementSubmissionBlocked()) {
+        details.textContent = 'Check the pending operation before submitting another management transaction.';
         return;
       }
       renewalBusy = true;
@@ -596,6 +765,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (version === renewalVersion) showRenewal(progress);
       } catch (error) {
         if (version === renewalVersion) {
+          renewalPending = true;
           renewalStatus.textContent = error.message;
           checkRenewal.hidden = false;
           if (/submission is unresolved|no valid hash/.test(error.message)) {

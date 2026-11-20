@@ -553,6 +553,66 @@
       "type": "error",
       "name": "RegistrationChanged",
       "inputs": []
+    },
+    {
+      "type": "function",
+      "name": "safeTransferFrom",
+      "inputs": [
+        {
+          "name": "from",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "to",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "tokenId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "error",
+      "name": "ERC721IncorrectOwner",
+      "inputs": [
+        {
+          "name": "sender",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "tokenId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "owner",
+          "type": "address",
+          "internalType": "address"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "name": "ERC721InsufficientApproval",
+      "inputs": [
+        {
+          "name": "operator",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "tokenId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ]
     }
   ],
   "methodIdentifiers": {
@@ -571,7 +631,8 @@
     "resolve(string)": "0x461a4478",
     "setAddr(string,address)": "0x213b9eb8",
     "registrationVersions(uint256)": "0x1233c23e",
-    "renew(string,uint256,uint256)": "0xa6100fca"
+    "renew(string,uint256,uint256)": "0xa6100fca",
+    "safeTransferFrom(address,address,uint256)": "0x42842e0e"
   },
   "eventIdentifiers": {
     "CommitmentCancelled(address,bytes32)": "0x9df57495f69da3f02a0bd14f9c6f6fd4ae4967918c3014c2bf58e8e4649a3b85",
@@ -598,7 +659,9 @@
     "NameExpired()": "0x6c80f2e3",
     "NotAuthorized()": "0xea8e4eb5",
     "NameNotRenewable()": "0x15bd493b",
-    "RegistrationChanged()": "0x6c44f456"
+    "RegistrationChanged()": "0x6c44f456",
+    "ERC721IncorrectOwner(address,uint256,address)": "0x64283d7b",
+    "ERC721InsufficientApproval(address,uint256)": "0x177e802f"
   },
   "runtimeCodeSha256": "0x1351ae8f706194c62d69ac1cab77634752e8a947260f689ce9ef6ba1147dea58"
 }

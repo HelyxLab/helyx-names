@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+const sourceUrl = new URL('../src/js/transfer.js', import.meta.url);
+const source = readFileSync(sourceUrl, 'utf8');
+const abi = JSON.parse(readFileSync(new URL('../src/js/abi/GL1Names.json', import.meta.url)));
+const address = digit => '0x' + digit.repeat(40);
+const hashOf = digit => '0x' + digit.repeat(64);
+const [owner, recipient, registryAddress, forwarded] = ['a', 'b', 'c', 'd'].map(address);
+const hash = hashOf('1');
+const blockHash = hashOf('2');
+const id = (1n << 255n) + 123n;
+const tokenWord = '0x' + id.toString(16).padStart(64, '0');
+const indexedAddress = value => '0x' + value.slice(2).padStart(64, '0');
+const topic = abi.eventIdentifiers['Transfer(address,address,uint256)'];
+const selector = abi.methodIdentifiers['safeTransferFrom(address,address,uint256)'];
+const input = selector + indexedAddress(owner).slice(2) + indexedAddress(recipient).slice(2) + tokenWord.slice(2);
+const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext',
+  'validateRegistrationParameters', 'localRegistryRpc'];
+const stub = 'data:text/javascript,' + encodeURIComponent(exports
+  .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
+const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
+  .replace(/^import (.+) from '.+?';$/gm, (_, bindings) => 'import ' + bindings + ' from ' + JSON.stringify(stub) + ';')
+  .replace('import.meta.url', JSON.stringify(sourceUrl.href)));
+
+test('local safe transfers, receiver callbacks, and receipt recovery', async t => {
+  let state, session, transaction, storage, failure, mined, sends, locked, successful, receiver;
+  const provider = { async request({ method, params: [tx] }) {
+    assert.equal(method, 'eth_sendTransaction');
+    assert.deepEqual(tx, { from: owner, to: registryAddress, chainId: '0x7a69', nonce: '0x2', value: '0x0', data: input });
+    const saved = JSON.parse([...storage.values()][0]);
+    assert.equal(saved.hash, null);
+    assert.equal(saved.tokenId, tokenWord);
+    assert(!Object.hasOwn(saved, 'secret'));
+    sends++;
+    if (failure === 'declined') throw { code: 4001 };
+    transaction = { ...tx, hash, blockHash, input: tx.data };
+    if (failure === 'unknown') throw new Error('Wallet response interrupted');
+    return hash;
+  } };
+  function reset() {
+    state = { owner, expiry: 1000n, now: 1000n, version: 1n };
+    session = { provider, account: owner };
+    storage = new Map();
+    transaction = null;
+    failure = '';
+    receiver = 'eoa';
+    mined = true;
+    successful = true;
+    sends = 0;
+    locked = false;
+  }
+  reset();
+
+  const transferLog = (from = owner, to = recipient) => ({
+    address: registryAddress, topics: [topic, indexedAddress(from), indexedAddress(to), tokenWord], data: '0x'
+  });
+
+  globalThis.transferFixture = {
+    getWalletSession: () => session,
+    localRegistry: { rpcUrl: 'http://127.0.0.1:8545' },
+    createRegistry: async () => ({ snapshot: async () => ({
+      timestamp: state.now,
+      idOf: async label => { assert.equal(label, 'lucas'); return id; },
+      ownerOf: async () => mined && transaction && successful ? (receiver === 'forwarding' ? forwarded : recipient) : state.owner,
+      resolve: async () => receiver === 'forwarding' ? forwarded : recipient,
+      expiries: async () => state.expiry,
+      registrationVersions: async () => state.version
+    }) }),
+    validateLocalTransactionContext: async () => {
+      if (failure === 'chain') throw new Error('Wrong chain');
+      if (failure === 'runtime') throw new Error('Runtime code mismatch');
+      return { account: session.account, contract: registryAddress, chainId: '0x7a69',
+        anchorBlockNumber: '0x10', anchorBlockHash: blockHash };
+    },
+    validateRegistrationParameters: ({ label }) => ({ label: label.replace(/\.gl1$/, '') }),
+    localRegistryRpc: async (method, params) => {
+      switch (method) {
+        case 'eth_getTransactionCount': return '0x2';
+        case 'eth_call':
+          assert.equal(params[0].from, owner);
+          assert.equal(params[0].data, input);
+          if (receiver === 'rejecting') {
+            throw Object.assign(new Error('Revert'), { data: abi.errorIdentifiers['ERC721InvalidReceiver(address)'] + indexedAddress(recipient).slice(2) });
+          }
+          if (failure === 'session') session = { ...session, account: forwarded };
+          if (failure === 'version') state.version++;
+          return '0x';
+        case 'eth_getBlockByNumber': return { hash: blockHash };
+        case 'eth_getTransactionByHash': return transaction;
+        case 'eth_getLogs': return mined && transaction ? [{ ...transferLog(), transactionHash: hash }] : [];
+        case 'eth_getTransactionReceipt':
+          if (!mined) return null;
+          return { transactionHash: hash, from: owner, to: registryAddress, blockNumber: '0x11',
+            blockHash: failure === 'canonical' ? hash : blockHash, status: successful ? '0x1' : '0x0',
+            logs: [failure === 'event' ? transferLog(owner, forwarded) : transferLog(),
+              ...(receiver === 'forwarding' ? [transferLog(recipient, forwarded)] : [])] };
+        default: throw new Error('Unexpected mock RPC ' + method);
+      }
+    }
+  };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => abi }));
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key)
+  } });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: {
+    async request(key, options, callback) {
+      if (locked) return callback(null);
+      locked = true;
+      try { return await callback({}); } finally { locked = false; }
+    }
+  } } });
+
+  const api = await import(moduleUrl);
+  const quote = value => api.quoteTransfer('lucas.gl1', value ?? recipient);
+  for (const kind of ['eoa', 'accepting', 'forwarding']) {
+    reset();
+    receiver = kind;
+    const accepted = await quote();
+    assert.equal(accepted.tokenId, tokenWord);
+    const result = await api.submitTransfer(accepted);
+    assert.equal(result.state, 'success');
+    const finalOwner = kind === 'forwarding' ? forwarded : recipient;
+    assert.equal(result.owner, finalOwner);
+    assert.equal(result.resolved, finalOwner);
+    assert.equal(result.expiry, 1000n);
+    assert.equal(storage.size, 0);
+  }
+  reset();
+  session.account = forwarded;
+  await assert.rejects(quote(), /current owner/);
+  reset();
+  for (const value of ['', '0xab', address('0'), owner]) await assert.rejects(quote(value));
+  for (const timestamp of [1001n, 1000n + 30n * 86400n, 1001n + 30n * 86400n]) {
+    state.now = timestamp;
+    await assert.rejects(quote(), /expired/);
+  }
+  for (const reason of ['chain', 'runtime', 'session', 'version']) {
+    reset();
+    const accepted = await quote();
+    failure = reason;
+    await assert.rejects(api.submitTransfer(accepted));
+    assert.equal(sends, 0);
+  }
+  reset();
+  receiver = 'rejecting';
+  await assert.rejects(api.submitTransfer(await quote()), /does not accept ERC-721/);
+  assert.equal(sends, 0);
+
+  reset();
+  mined = false;
+  const accepted = await quote();
+  const competing = await Promise.allSettled([api.submitTransfer(accepted), api.submitTransfer(accepted)]);
+  assert.equal(competing.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(sends, 1);
+  await assert.rejects(api.submitTransfer(accepted), /already pending/);
+  const reloaded = await import(moduleUrl + '#reload');
+  assert.equal((await reloaded.recoverTransfer()).state, 'pending');
+  mined = true;
+  for (const reason of ['event', 'canonical']) {
+    failure = reason;
+    await assert.rejects(reloaded.recoverTransfer());
+    assert.equal(storage.size, 1);
+  }
+  failure = '';
+  assert.equal((await reloaded.recoverTransfer()).state, 'success');
+  assert.equal(sends, 1);
+  reset();
+  failure = 'unknown';
+  assert.equal((await api.submitTransfer(await quote())).state, 'unknown');
+  assert.equal((await reloaded.recoverTransfer()).state, 'success');
+  assert.equal(sends, 1);
+  reset();
+  successful = false;
+  assert.equal((await api.submitTransfer(await quote())).state, 'reverted');
+  assert.equal(storage.size, 0);
+  reset();
+  failure = 'declined';
+  await assert.rejects(api.submitTransfer(await quote()), /declined/);
+  assert.equal(storage.size, 0);
+});

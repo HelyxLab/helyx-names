@@ -38,7 +38,7 @@ function localEndpoint() {
   return url.href;
 }
 
-async function rpc(method, params) {
+async function rpc(method, params, includeRevertData = false) {
   const endpoint = localEndpoint();
   const id = ++requestId;
   let payload;
@@ -54,7 +54,13 @@ async function rpc(method, params) {
     throw new Error('Local registration RPC unavailable.');
   }
   if (payload?.jsonrpc !== '2.0' || payload.id !== id || payload.error
-    || !Object.hasOwn(payload, 'result')) throw new Error('Invalid local registration RPC response.');
+    || !Object.hasOwn(payload, 'result')) {
+    const error = new Error('Invalid local registration RPC response.');
+    if (includeRevertData && payload?.jsonrpc === '2.0' && payload.id === id) {
+      error.data = payload.error?.data;
+    }
+    throw error;
+  }
   return payload.result;
 }
 
