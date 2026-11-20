@@ -23,6 +23,7 @@ test('Set address displays preflight failures and preserves pending submission l
   const searchForm = new Element();
   const searchInput = new Element();
   const results = new Element();
+  const searchStatus = new Element();
   const owner = '0x' + 'a'.repeat(40);
   const session = { account: owner, chainId: '0x7a69' };
   const event = { preventDefault() {} };
@@ -32,7 +33,7 @@ test('Set address displays preflight failures and preserves pending submission l
   let attempts = 0;
   runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
     document: {
-      getElementById: id => ({ 'search-form': searchForm, 'search-input': searchInput, 'search-result-area': results })[id],
+      getElementById: id => ({ 'search-form': searchForm, 'search-input': searchInput, 'search-result-area': results, 'search-status': searchStatus })[id],
       querySelector: () => null, querySelectorAll: () => [], createElement: () => new Element(),
       addEventListener: (_name, handler) => handler()
     },

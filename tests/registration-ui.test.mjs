@@ -31,15 +31,29 @@ test('registration duration selects an exact contract quote and restores the sub
   let countdownStarts = 0;
   async function openPage() {
     const results = new Element();
+    const nav = new Element();
+    const firstLink = new Element();
+    nav.querySelector = () => firstLink;
+    nav.contains = node => node === firstLink;
+    const toggle = new Element();
+    let expanded = 'false';
+    toggle.getAttribute = () => expanded;
+    toggle.setAttribute = (_name, value) => { expanded = value; };
+    const media = new Element();
     const timers = new Map();
     let nextTimer = 0;
-    const nodes = { 'search-form': new Element(), 'search-input': new Element(), 'search-result-area': results };
+    const nodes = { 'search-form': new Element(), 'search-input': new Element(), 'search-result-area': results,
+      'search-status': new Element(), 'mobile-toggle': toggle };
+    const document = {
+      getElementById: id => nodes[id], querySelector: selector => selector === '.nav-links' ? nav : null,
+      querySelectorAll: () => [], createElement: () => new Element(), addEventListener: (_name, handler) => handler()
+    };
+    toggle.focus = () => { document.activeElement = toggle; };
+    firstLink.focus = () => { document.activeElement = firstLink; };
     runInNewContext(source, {
-      document: {
-        getElementById: id => nodes[id], querySelector: () => null, querySelectorAll: () => [],
-        createElement: () => new Element(), addEventListener: (_name, handler) => handler()
-      },
-      window: { confirm: () => true, addEventListener() {}, location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} } },
+      document,
+      window: { confirm: () => true, addEventListener() {}, matchMedia: () => media,
+        location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} } },
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
@@ -70,9 +84,23 @@ test('registration duration selects an exact contract quote and restores the sub
     const panel = results.siblings.find(node => node.className === 'search-result-card');
     return { form, duration: find(form, node => node.children.length === 10),
       price: find(form, node => node.id === 'registration-price'),
-      commit: find(form, node => node.type === 'submit'), panel, timers };
+      commit: find(form, node => node.type === 'submit'), panel, timers, searchStatus: nodes['search-status'],
+      toggle, nav, firstLink, media, document };
   }
   const page = await openPage();
+  assert.equal(page.searchStatus.textContent, 'lucas.gl1. Available.');
+  page.toggle.handlers.click();
+  assert.equal(page.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(page.document.activeElement, page.firstLink);
+  page.nav.handlers.keydown({ key: 'Escape' });
+  assert.equal(page.toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(page.document.activeElement, page.toggle);
+  page.toggle.handlers.click();
+  page.media.handlers.change({ matches: false });
+  assert.equal(page.toggle.getAttribute('aria-expanded'), 'false');
+  page.media.handlers.change({ matches: true });
+  assert.equal(page.document.activeElement, page.toggle);
+  assert.deepEqual(page.nav.style, {});
   assert.equal(page.duration.value, '1');
   assert.deepEqual(page.duration.children.map(option => Number(option.value)), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   page.duration.value = '5';

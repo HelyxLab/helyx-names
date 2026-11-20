@@ -29,7 +29,7 @@
   /* Typography */
   --text-primary: #f8fafc;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #8d9cb0;
   --text-code: #38bdf8;
 
   /* Fonts */
@@ -100,6 +100,17 @@ body {
   padding: 0 24px;
   position: relative;
   z-index: 1;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* -------------------------------------------------------------------
@@ -203,7 +214,7 @@ body {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+  background: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
   color: #07080c;
   font-weight: 700;
   border: 1px solid rgba(255, 255, 255, 0.2);
@@ -250,6 +261,14 @@ body {
   color: var(--text-secondary);
   padding: 8px;
   cursor: pointer;
+}
+
+.mobile-toggle:focus-visible,
+.nav-link:focus-visible,
+.btn-wallet:focus-visible,
+.btn-copy:focus-visible {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 3px;
 }
 
 /* -------------------------------------------------------------------
@@ -368,6 +387,7 @@ body {
 
 .search-input::placeholder {
   color: var(--text-muted);
+  opacity: 1;
   font-weight: 400;
 }
 
@@ -474,6 +494,8 @@ body {
 }
 
 .result-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 1.6rem;
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -573,6 +595,7 @@ body {
 }
 
 .address-val {
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: 0.88rem;
   color: var(--text-primary);
@@ -1252,9 +1275,25 @@ button.wallet-option-item {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 900px) {
   .nav-links {
     display: none;
+    position: absolute;
+    inset: 100% 0 auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 16px;
+    padding: 16px 24px;
+    background: var(--bg-dark);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .header-inner:has(.mobile-toggle[aria-expanded="true"]) .nav-links {
+    display: flex;
+  }
+
+  .nav-link {
+    display: block;
   }
 
   .mobile-toggle {
@@ -1273,8 +1312,33 @@ button.wallet-option-item {
 
   .wallet-network {
     max-width: 64px;
+    overflow-wrap: anywhere;
   }
+}
 
+@media (max-width: 480px) {
+  .site-header > .container { padding-inline: 12px; }
+  .brand-link { gap: 8px; }
+  .brand-name { font-size: 1rem; }
+  .brand-tag { display: none; }
+  .header-actions {
+    display: grid;
+    grid-template-columns: auto auto;
+    gap: 2px 8px;
+  }
+  .wallet-network {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-width: none;
+    text-align: center;
+  }
+  .wallet-network:empty { display: none; }
+  .search-result-card { padding: 18px; }
+  .architecture-callout { padding: 20px; }
+  .arch-tree-line { flex-wrap: wrap; }
+}
+
+@media (max-width: 768px) {
   .steps-grid, .features-grid {
     grid-template-columns: 1fr;
   }

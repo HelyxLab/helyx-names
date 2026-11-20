@@ -9,6 +9,7 @@ import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransf
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
   const searchInput = document.getElementById('search-input');
+  const searchStatus = document.getElementById('search-status');
   const searchResultArea = document.getElementById('search-result-area');
   const suggestionPills = document.querySelectorAll('.pill-suggestion');
   const mobileToggle = document.getElementById('mobile-toggle');
@@ -213,6 +214,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const commitPanel = element('div', 'search-result-card', '');
   const commitMessage = element('p', 'wallet-status', 'Local Anvil commitments require a connected disposable wallet on chain 31337.');
+  commitMessage.setAttribute('role', 'status');
   const countdown = element('div', 'registration-countdown', '');
   countdown.hidden = true;
   countdown.setAttribute('aria-label', 'Estimated wait until blockchain maturity');
@@ -232,6 +234,10 @@ document.addEventListener('DOMContentLoaded', () => {
   actions.append(checkCommit, discardCommit, complete);
   commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions);
   searchResultArea.after(commitPanel);
+
+  function setCommitMessage(message) {
+    if (commitMessage.textContent !== message) commitMessage.textContent = message;
+  }
 
   function showCommitment(progress, feedback = '') {
     stopStatusPolling();
@@ -255,9 +261,9 @@ document.addEventListener('DOMContentLoaded', () => {
       revealReverted: 'Registration reverted. Rechecking the commitment…',
       registered: 'Registration confirmed. Ownership, resolution and expiry refreshed.'
     };
-    commitMessage.textContent = 'Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
+    setCommitMessage('Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
       + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
-      + (feedback ? ' ' + feedback : '');
+      + (feedback ? ' ' + feedback : ''));
     commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
       + (progress.expires ? ' · Deadline: ' + formatDate(BigInt(progress.expires)) : '')
       + (progress.blockTimestamp ? ' · Checked block time: ' + formatDate(BigInt(progress.blockTimestamp)) : '');
@@ -313,7 +319,7 @@ document.addEventListener('DOMContentLoaded', () => {
     stopStatusPolling();
     checkingStatus = true;
     const version = ++commitStatusVersion;
-    if (!lastProgress) commitMessage.textContent = 'Local Anvil · Checking the latest blockchain state…';
+    if (!lastProgress) setCommitMessage('Local Anvil · Checking the latest blockchain state…');
     try {
       const progress = await checkPendingCommitment();
       if (version === commitStatusVersion) showCommitment(progress, feedback);
@@ -321,7 +327,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === commitStatusVersion) {
         complete.hidden = true;
         discardCommit.hidden = true;
-        commitMessage.textContent = 'Local Anvil · ' + (feedback ? feedback + ' ' : '') + error.message;
+        setCommitMessage('Local Anvil · ' + (feedback ? feedback + ' ' : '') + error.message);
         const session = getWalletSession();
         if (session.account && session.chainId === '0x7a69') {
           statusTimer = setTimeout(() => refreshCommitment(feedback), 3000);
@@ -348,7 +354,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const quote = await quoteRegistration();
       if (version !== commitStatusVersion) return;
       const details = registrationDetails(quote);
-      commitMessage.textContent = details;
+      setCommitMessage(details);
       if (!window.confirm('Complete registration?\n' + details)) {
         retry = true;
         return;
@@ -358,10 +364,10 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version === commitStatusVersion) {
         if (error instanceof RegistrationQuoteChangedError) {
-          commitMessage.textContent = 'Registration quote changed. Review and confirm again. ' + registrationDetails(error.quote);
+          setCommitMessage('Registration quote changed. Review and confirm again. ' + registrationDetails(error.quote));
           retry = true;
         } else {
-          commitMessage.textContent = 'Local Anvil · ' + error.message;
+          setCommitMessage('Local Anvil · ' + error.message);
           statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
         }
       }
@@ -389,7 +395,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version === commitStatusVersion) {
         discardCommit.hidden = complete.hidden = true;
-        commitMessage.textContent = 'Local Anvil · ' + error.message;
+        setCommitMessage('Local Anvil · ' + error.message);
       }
     } finally {
       commitBusy = false;
@@ -425,7 +431,7 @@ document.addEventListener('DOMContentLoaded', () => {
     ++commitStatusVersion;
     discardCommit.hidden = true;
     complete.hidden = true;
-    commitMessage.textContent = 'Local Anvil · Wallet changed. Select the original local account on chain 31337, then check pending status.';
+    setCommitMessage('Local Anvil · Wallet changed. Select the original local account on chain 31337, then check pending status.');
     const session = getWalletSession();
     if (session.account && session.chainId === '0x7a69') {
       // Defer until any previous account's in-flight check finishes.
@@ -525,6 +531,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const expired = state.owner !== null && state.timestamp > state.expiry;
     const inGrace = expired && !state.available;
     const availability = state.available ? 'Available' : inGrace ? 'Expired · Grace Period' : 'Active';
+    searchStatus.textContent = label + '.gl1. ' + availability + '.';
     // Match GL1Names.GRACE_PERIOD. The exact final grace timestamp is still renewable.
     const graceEnd = state.expiry + 30n * 86400n;
     const card = resultCard(label, availability + ' · Read from the local registry');
@@ -745,12 +752,12 @@ document.addEventListener('DOMContentLoaded', () => {
       const version = ++commitStatusVersion;
       renderControls();
       checkCommit.disabled = discardCommit.disabled = true;
-      commitMessage.textContent = 'Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.';
+      setCommitMessage('Local Anvil · Preparing commitment. Confirm only chain 31337 in your wallet. This transaction pays gas only.');
       try {
         const progress = await submitCommitment({ label, numYears });
         if (version === commitStatusVersion) showCommitment(progress);
       } catch (error) {
-        if (version === commitStatusVersion) commitMessage.textContent = 'Local Anvil · ' + error.message;
+        if (version === commitStatusVersion) setCommitMessage('Local Anvil · ' + error.message);
         if (version === commitStatusVersion) statusTimer = setTimeout(() => refreshCommitment(error.message), 0);
       } finally {
         commitBusy = false;
@@ -929,11 +936,13 @@ document.addEventListener('DOMContentLoaded', () => {
   async function search(historyMode = 'push') {
     const version = ++searchVersion;
     searchResultArea.removeAttribute('aria-busy');
+    searchStatus.textContent = '';
     const label = normalizeInput(searchInput.value);
     if (!label) {
       searchInput.setAttribute('aria-invalid', 'true');
       resultCard('', 'Use 3–63 lowercase ASCII letters, digits or hyphens, with no leading or trailing hyphen. An optional .gl1 suffix is accepted.');
       searchInput.focus();
+      searchStatus.textContent = 'Invalid .gl1 name. Follow the rules below the search field.';
       return;
     }
     searchInput.removeAttribute('aria-invalid');
@@ -945,6 +954,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     resultCard(label, 'Reading the local registry…');
+    searchStatus.textContent = 'Searching for ' + label + '.gl1.';
     searchResultArea.setAttribute('aria-busy', 'true');
     try {
       validateLocalConfig();
@@ -967,6 +977,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Adapter errors contain controlled messages, never raw RPC/provider messages.
       resultCard(label, 'Local registry unavailable. ' + error.message
         + ' Check Anvil and the configured deployment address, then retry.');
+      searchStatus.textContent = 'Search failed. The local registry is unavailable.';
     } finally {
       if (version === searchVersion) searchResultArea.removeAttribute('aria-busy');
     }
@@ -978,6 +989,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   searchInput.addEventListener('input', () => {
     ++searchVersion;
+    searchStatus.textContent = '';
     searchResultArea.removeAttribute('aria-busy');
     searchInput.removeAttribute('aria-invalid');
     resultCard('', 'Submit a name to read the local registry.');
@@ -994,6 +1006,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function restoreSearch() {
     ++searchVersion;
+    searchStatus.textContent = '';
     searchResultArea.removeAttribute('aria-busy');
     searchInput.removeAttribute('aria-invalid');
     const names = new URL(window.location.href).searchParams.getAll('name');
@@ -1005,6 +1018,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (names.length !== 1 || names[0].length > 67 || !normalizeInput(names[0])) {
       searchInput.setAttribute('aria-invalid', 'true');
       resultCard('', 'This link contains an invalid .gl1 name. Enter a valid name to search.');
+      searchStatus.textContent = 'This link contains an invalid .gl1 name.';
       return;
     }
     searchInput.value = normalizeInput(names[0]) + '.gl1';
@@ -1015,19 +1029,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- Mobile Navigation Toggle ---
   if (mobileToggle && navLinks) {
+    const mobileNavigation = window.matchMedia('(max-width: 900px)');
+    const firstLink = navLinks.querySelector('a');
+    const isExpanded = () => mobileToggle.getAttribute('aria-expanded') === 'true';
+    const setExpanded = expanded => mobileToggle.setAttribute('aria-expanded', String(expanded));
     mobileToggle.addEventListener('click', () => {
-      const isVisible = navLinks.style.display === 'flex';
-      navLinks.style.display = isVisible ? 'none' : 'flex';
-      if (!isVisible) {
-        navLinks.style.flexDirection = 'column';
-        navLinks.style.position = 'absolute';
-        navLinks.style.top = '76px';
-        navLinks.style.left = '0';
-        navLinks.style.right = '0';
-        navLinks.style.background = 'rgba(7, 8, 12, 0.98)';
-        navLinks.style.padding = '24px';
-        navLinks.style.borderBottom = '1px solid var(--border-subtle)';
-      }
+      const expanded = !isExpanded();
+      setExpanded(expanded);
+      if (expanded) firstLink?.focus();
+    });
+    function closeOnEscape(event) {
+      if (event.key !== 'Escape' || !isExpanded()) return;
+      setExpanded(false);
+      mobileToggle.focus();
+    }
+    mobileToggle.addEventListener('keydown', closeOnEscape);
+    navLinks.addEventListener('keydown', closeOnEscape);
+    navLinks.addEventListener('click', event => {
+      if (isExpanded() && event.target.closest('a')) setExpanded(false);
+    });
+    mobileNavigation.addEventListener('change', ({ matches }) => {
+      if (matches && navLinks.contains(document.activeElement)) mobileToggle.focus();
+      if (!matches && document.activeElement === mobileToggle) firstLink?.focus();
+      setExpanded(false);
     });
   }
 });

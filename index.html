@@ -30,7 +30,7 @@
         </a>
 
         <nav>
-          <ul class="nav-links">
+          <ul class="nav-links" id="primary-navigation">
             <li><a href="#" class="nav-link active">Home</a></li>
             <li><a href="#how-it-works" class="nav-link">How it works</a></li>
             <li><a href="#features" class="nav-link">Features</a></li>
@@ -46,7 +46,8 @@
 
           <span id="wallet-network" class="wallet-network" role="status" aria-live="polite"></span>
 
-          <button class="mobile-toggle" id="mobile-toggle" aria-label="Toggle navigation menu">
+          <button class="mobile-toggle" id="mobile-toggle" type="button" aria-label="Toggle navigation menu"
+                  aria-expanded="false" aria-controls="primary-navigation">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="3" y1="12" x2="21" y2="12"></line>
               <line x1="3" y1="6" x2="21" y2="6"></line>
@@ -89,6 +90,7 @@
             </div>
 
             <div class="search-input-wrap">
+              <label class="visually-hidden" for="search-input">Search .gl1 names</label>
               <input 
                 type="text" 
                 id="search-input" 
@@ -113,7 +115,8 @@
         </div>
 
         <!-- Dynamic Search Result Area -->
-        <div class="search-result-area" id="search-result-area" role="status" aria-live="polite">
+        <p id="search-status" class="visually-hidden" role="status"></p>
+        <div class="search-result-area" id="search-result-area">
           <div class="search-result-card">
             <p class="demo-disclaimer-banner">Search for a .gl1 name to check its availability.</p>
           </div>
