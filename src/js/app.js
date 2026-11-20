@@ -1,7 +1,7 @@
 import { createRegistry } from './registry.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
-import { submitCommitment, checkPendingCommitment, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
+import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
@@ -246,6 +246,30 @@ document.addEventListener('DOMContentLoaded', () => {
   const countdownNote = element('p', 'result-meta-note', '');
   const commitDetails = element('p', 'result-meta-note registry-address', '');
   const checkCommit = element('button', 'btn registration-secondary name-action', 'Check pending commitment');
+  const verifyHash = element('button', 'btn registration-secondary name-action', 'Verify transaction hash');
+  verifyHash.type = 'button';
+  verifyHash.hidden = true;
+  verifyHash.setAttribute('aria-expanded', 'false');
+  const verificationControls = element('div', 'set-address-controls', '');
+  const verificationForm = element('form', 'set-address-form', '');
+  verificationForm.id = 'commit-hash-verification';
+  verificationForm.hidden = true;
+  verifyHash.setAttribute('aria-controls', verificationForm.id);
+  const hashLabel = element('label', 'address-type-tag', 'Commit transaction hash');
+  const hashInput = element('input', 'search-input', '');
+  hashInput.type = 'text';
+  hashInput.placeholder = '0x…';
+  hashInput.autocomplete = 'off';
+  hashInput.spellcheck = false;
+  const verifyFeedback = element('p', 'result-meta-note registry-address', '');
+  verifyFeedback.id = 'commit-hash-feedback';
+  verifyFeedback.setAttribute('role', 'status');
+  hashInput.setAttribute('aria-describedby', verifyFeedback.id);
+  const verifySubmit = element('button', 'btn registration-secondary', 'Check hash');
+  verifySubmit.type = 'submit';
+  hashLabel.append(hashInput);
+  verificationForm.append(hashLabel, verifySubmit, verifyFeedback);
+  verificationControls.append(verificationForm);
   const discardCommit = element('button', 'btn registration-destructive', 'Discard unsubmitted attempt');
   const complete = element('button', 'btn registration-primary', 'Complete registration');
   complete.type = 'button';
@@ -253,13 +277,20 @@ document.addEventListener('DOMContentLoaded', () => {
   checkCommit.type = discardCommit.type = 'button';
   discardCommit.hidden = true;
   const actions = element('div', 'registration-actions', '');
-  actions.append(checkCommit, discardCommit, complete);
-  commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions);
+  actions.append(checkCommit, verifyHash, discardCommit, complete);
+  commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions, verificationControls);
   searchResultArea.after(commitPanel);
 
   function setCommitMessage(message) {
     commitPanel.className = 'search-result-card';
     if (commitMessage.textContent !== message) commitMessage.textContent = message;
+  }
+
+  function closeHashVerification() {
+    verificationForm.hidden = true;
+    verifyHash.setAttribute('aria-expanded', 'false');
+    hashInput.value = verifyFeedback.textContent = '';
+    hashInput.removeAttribute('aria-invalid');
   }
 
   function showCommitment(progress, feedback = '') {
@@ -287,9 +318,14 @@ document.addEventListener('DOMContentLoaded', () => {
       revealCancelled: 'Registration cancelled in the wallet. Rechecking the commitment…',
       registered: 'Registration confirmed. Ownership, resolution and expiry refreshed.'
     };
+    const discovery = progress.discovery;
+    const discoveryStatus = discovery ? (discovery.complete
+      ? ' No matching Commit found through block ' + BigInt(discovery.block) + '. The attempt remains unresolved.'
+      : ' Commit search reached block ' + BigInt(discovery.block) + '. Searching remaining blocks…') : '';
     setCommitMessage('Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
       + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
       + (progress.detail ? ' ' + progress.detail : '')
+      + discoveryStatus
       + (feedback ? ' ' + feedback : ''));
     if (progress.state === 'none' && !feedback) commitPanel.className = 'search-result-card commitment-empty';
     commitDetails.textContent = (progress.hash ? 'Transaction: ' + progress.hash : '')
@@ -321,6 +357,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
+    verifyHash.hidden = !['unknown', 'pending'].includes(progress.state);
+    if (verifyHash.hidden) closeHashVerification();
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
@@ -384,6 +422,57 @@ document.addEventListener('DOMContentLoaded', () => {
     syncStoredCommitment();
   });
   checkCommit.addEventListener('click', () => refreshCommitment());
+  verifyHash.addEventListener('click', () => {
+    if (!verificationForm.hidden) { closeHashVerification(); return; }
+    verificationForm.hidden = false;
+    verifyHash.setAttribute('aria-expanded', 'true');
+    hashInput.focus();
+  });
+  hashInput.addEventListener('input', () => {
+    hashInput.removeAttribute('aria-invalid');
+    verifyFeedback.textContent = '';
+  });
+  verificationForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (verifyHash.hidden || verificationForm.hidden || verifySubmit.disabled) return;
+    const hash = hashInput.value;
+    if (hash.length !== 66 || !/^0x[0-9a-f]{64}$/i.test(hash)) {
+      hashInput.setAttribute('aria-invalid', 'true');
+      verifyFeedback.textContent = 'Enter a transaction hash with 0x followed by 64 hexadecimal digits.';
+      hashInput.focus();
+      return;
+    }
+    if (submissionInProgress() || checkingStatus) {
+      verifyFeedback.textContent = 'Another wallet or status check is in progress. Try again when it finishes.';
+      return;
+    }
+    commitBusy = true;
+    stopStatusPolling();
+    const version = ++commitStatusVersion;
+    verifySubmit.disabled = verifyHash.disabled = hashInput.disabled = true;
+    verifyFeedback.textContent = 'Verifying the Commit on Local Anvil…';
+    try {
+      const progress = await verifyCommitmentTransaction(hash);
+      if (version !== commitStatusVersion) return;
+      if (progress.state === 'candidatePending') {
+        verifyFeedback.textContent = 'This Commit matches and is pending. Check the hash again after it is mined.';
+      } else if (progress.state === 'candidateReverted') {
+        verifyFeedback.textContent = 'This matching Commit reverted. The original wallet submission is still unresolved.';
+      } else {
+        showCommitment(progress);
+      }
+    } catch (error) {
+      if (version === commitStatusVersion) verifyFeedback.textContent = error.message;
+    } finally {
+      commitBusy = false;
+      verifySubmit.disabled = verifyHash.disabled = hashInput.disabled = false;
+      updateRegistrationControls();
+      if (version === commitStatusVersion && statusTimer === null && ['unknown', 'pending'].includes(lastProgress?.state)) {
+        statusTimer = setTimeout(refreshCommitment, recoveryRetryDelay);
+      }
+      syncStoredCommitment();
+    }
+  });
   function registrationDetails(quote) {
     return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply. Local Anvil only.';
   }
@@ -460,6 +549,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   onWalletSessionChange(() => {
     commitmentStorageChanged = false;
+    verifyHash.hidden = true;
+    closeHashVerification();
     managementForms.clear();
     addressPending = false;
     ++transferVersion;
@@ -508,6 +599,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
   window.addEventListener('pagehide', () => {
     commitmentStorageChanged = false;
+    closeHashVerification();
     ++commitStatusVersion;
     stopStatusPolling();
     stopCountdown();

@@ -16,6 +16,7 @@ class Element {
   get lastElementChild() { return this.children.at(-1); }
   setAttribute() {}
   removeAttribute() {}
+  focus() {}
 }
 
 test('registration duration and pending status stay in sync', async t => {
@@ -33,6 +34,7 @@ test('registration duration and pending status stay in sync', async t => {
   let reportStage;
   let pendingCheck;
   let authorizationRequired = false;
+  let verifyHash;
   let walletOpen = false;
   let discardBusy = false;
   let checks = 0;
@@ -91,6 +93,7 @@ test('registration duration and pending status stay in sync', async t => {
         }
       }) }),
       pendingOperationKey, TransactionLockBusyError,
+      verifyCommitmentTransaction: hash => verifyHash(hash),
       checkPendingCommitment: async () => {
         checks++;
         if (walletOpen) throw new TransactionLockBusyError();
@@ -306,6 +309,49 @@ test('registration duration and pending status stay in sync', async t => {
   assert.equal(uncertain.commit.disabled, true);
   assert.equal(uncertain.timers.size, 1);
   assert.equal(uncertain.panel.className, 'search-result-card');
+
+  await t.test('only unresolved Commits expose manual hash verification', async () => {
+    let checks = 0;
+    const hash = '0x' + 'a'.repeat(64);
+    verifyHash = async candidate => {
+      assert.equal(candidate, hash);
+      checks++;
+      return { state: 'candidateReverted' };
+    };
+    const open = find(uncertain.panel, node => node.textContent === 'Verify transaction hash');
+    assert.equal(open.hidden, false);
+    open.handlers.click();
+    const form = find(uncertain.panel, node => node.id === 'commit-hash-verification');
+    const field = find(form, node => node.type === 'text');
+    const feedback = find(form, node => node.id === 'commit-hash-feedback');
+    field.value = '0x1234';
+    await form.handlers.submit(event);
+    assert.match(feedback.textContent, /64 hexadecimal digits/);
+    assert.equal(checks, 0);
+    field.value = hash;
+    await form.handlers.submit(event);
+    assert.match(feedback.textContent, /reverted.*still unresolved/);
+    assert.equal(checks, 1);
+    assert.equal(find(uncertain.panel, node => node.textContent === 'Discard invalid attempt').hidden, true);
+    saved = { label: 'lucas', numYears: 1, state: 'revealUnknown' };
+    const reveal = await openPage();
+    assert.equal(find(reveal.panel, node => node.textContent === 'Verify transaction hash').hidden, true);
+  });
+
+  await t.test('automatic discovery reports progress without unlocking an unresolved Commit', async () => {
+    const previous = saved;
+    saved = { state: 'unknown', label: 'lucas', numYears: 1, discovery: { block: '0x10', complete: false } };
+    const page = await openPage();
+    assert.match(page.panel.children[0].textContent, /Commit search reached block 16/);
+    assert.equal(find(page.panel, node => node.textContent === 'Verify transaction hash').hidden, false);
+    saved = { ...saved, discovery: { block: '0x11', complete: true } };
+    await find(page.panel, node => node.textContent === 'Check pending commitment').handlers.click();
+    assert.match(page.panel.children[0].textContent, /No matching Commit found through block 17.*attempt remains unresolved/);
+    assert.equal(find(page.panel, node => node.textContent === 'Verify transaction hash').hidden, false);
+    assert.equal(find(page.panel, node => node.textContent === 'Discard invalid attempt').hidden, true);
+    assert.equal(page.commit.disabled, true);
+    saved = previous;
+  });
 
   registeredOwner = '0x' + 'b'.repeat(40);
   expiry = 100n;

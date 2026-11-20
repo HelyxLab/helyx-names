@@ -136,7 +136,7 @@ test('canonical recovery across the real write modules', async t => {
   function mine(original, { replacement = true, status = '0x1', changes, event = true, gasUsed } = {}) {
     const hash = replacement ? '0x' + word(nextHash++) : original.hash;
     const block = advance();
-    const tx = { ...original, ...changes, hash, blockHash: block.hash };
+    const tx = { ...original, ...changes, hash, blockHash: block.hash, blockNumber: block.number };
     block.transactions.push(tx);
     txs.set(hash, tx);
     if (tx.from === account && BigInt(tx.nonce) >= minedNonce) minedNonce = BigInt(tx.nonce) + 1n;
@@ -190,9 +190,9 @@ test('canonical recovery across the real write modules', async t => {
     return first.quoteRegistration();
   }
   async function scenario(name, action) {
-    await t.test(name, async () => {
+    await t.test(name, async testContext => {
       reset();
-      await action();
+      await action(testContext);
       assert.equal(locked, false);
     });
   }
@@ -218,6 +218,264 @@ test('canonical recovery across the real write modules', async t => {
       else assert.equal(storage.size, 0);
     });
   }
+
+  async function uncertainCommit() {
+    walletResponse = () => undefined;
+    assert.equal((await first.submitCommitment(params)).state, 'unknown');
+    assert.equal(registration().commitTxHash, null);
+    return sends.at(-1);
+  }
+
+  await scenario('manual verification finds an exact canonical Commit older than 16 blocks', async () => {
+    const tx = await uncertainCommit();
+    const { secret, commitNonce } = registration();
+    const mined = mine(tx, { replacement: false });
+    advance(60n);
+    for (let index = 0; index < 17; index++) advance();
+    const result = await second.verifyCommitmentTransaction(mined.hash);
+    assert.equal(result.state, 'committed');
+    assert.equal(registration().commitTxHash, mined.hash);
+    assert.equal(registration().commitNonce, commitNonce);
+    assert.equal(registration().commitNonceVerified, true);
+    assert.equal(registration().secret, secret);
+    assert.equal((await first.checkPendingCommitment()).hash, mined.hash);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('automatic discovery verifies a hashless Commit beyond 16 blocks without its secret', async () => {
+    const original = await uncertainCommit();
+    const { secret } = registration();
+    const mined = mine(original, { replacement: false });
+    advance(60n);
+    for (let index = 0; index < 17; index++) advance();
+    let queries = 0;
+    rpcHook = (method, args) => {
+      assert.ok(!JSON.stringify(args).includes(secret.slice(2)));
+      if (method === 'eth_getLogs' && args[0].topics[0] === events['NameCommitted(address,bytes32,uint256)']) {
+        assert.deepEqual(args[0].topics, [events['NameCommitted(address,bytes32,uint256)'], indexed(account), commitment]);
+        assert.equal(args[0].address, contract);
+        queries++;
+      }
+    };
+    const result = await second.checkPendingCommitment();
+    assert.equal(result.hash, mined.hash);
+    assert.equal(result.state, 'committed');
+    assert.equal(queries, 1);
+    assert.equal(registration().secret, secret);
+    assert.equal(registration().commitTxHash, mined.hash);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('automatic discovery ignores unrelated logs and verifies the sender, commitment and nonce of candidates', async () => {
+    const original = await uncertainCommit();
+    const wrongSender = mine(original, { changes: { from: recipient } });
+    const wrongCommitment = mine(original, { changes: { input: methods['commit(bytes32)'] + 'b'.repeat(64) } });
+    const unrelated = mine(original, { changes: { nonce: '0x1' } });
+    const wrongTopic = receipts.get(unrelated.hash).logs[0];
+    wrongTopic.topics[2] = hashOf('f');
+    const mined = mine(original, { replacement: false });
+    const lookups = [];
+    rpcHook = (method, [hash]) => { if (method === 'eth_getTransactionByHash') lookups.push(hash); };
+    assert.equal((await second.checkPendingCommitment()).hash, mined.hash);
+    assert.deepEqual(lookups, [wrongSender.hash, wrongCommitment.hash, mined.hash]);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('automatic discovery rejects an orphan receipt and keeps the original attempt', async () => {
+    const original = await uncertainCommit();
+    const saved = registration();
+    const mined = mine(original);
+    const orphan = blocks.pop();
+    nextHash++;
+    assert.notEqual(advance().hash, orphan.hash);
+    await assert.rejects(second.checkPendingCommitment(), /no canonical receipt/);
+    assert.deepEqual(registration(), saved);
+    blocks.pop();
+    blocks.push(orphan);
+    const minedNumber = mined.blockNumber;
+    mined.blockNumber = hex(BigInt(minedNumber) + 1n);
+    await assert.rejects(second.checkPendingCommitment(), /receipt block numbers disagree/);
+    assert.deepEqual(registration(), saved);
+    mined.blockNumber = minedNumber;
+    // A matching index entry cannot substitute for the receipt event.
+    const receipt = receipts.get(mined.hash);
+    const hint = receipt.logs[0];
+    let reads = 0;
+    Object.defineProperty(receipt, 'logs', { get: () => ++reads === 1 ? [hint] : [] });
+    await assert.rejects(second.checkPendingCommitment(), /Matching commitment event missing/);
+    assert.deepEqual(registration(), saved);
+  });
+
+  await scenario('automatic discovery resumes after reload and restarts when a checkpoint is reorganized', async () => {
+    const original = await uncertainCommit();
+    for (let index = 0; index < 2050; index++) advance();
+    const progress = await first.checkPendingCommitment();
+    assert.deepEqual(progress.discovery, { block: hex(2063), complete: false });
+    const oldCheckpoint = registration().commitDiscovery;
+    const reloaded = await openTab('discovery-reload');
+    sessions.set('discovery-reload', sessions.get('second'));
+    const from = [];
+    rpcHook = (method, [filter]) => { if (method === 'eth_getLogs' && filter.fromBlock) from.push(filter.fromBlock); };
+    assert.equal((await reloaded.checkPendingCommitment()).discovery.complete, true);
+    assert.deepEqual(from, [hex(2064)]);
+
+    blocks = blocks.filter(block => BigInt(block.number) < BigInt(oldCheckpoint.anchorBlockNumber));
+    nextHash++;
+    const mined = mine(original, { replacement: false });
+    assert.notEqual(head().hash, oldCheckpoint.anchorBlockHash);
+    assert.equal((await reloaded.checkPendingCommitment()).hash, mined.hash);
+    assert.equal(from[1], '0x10');
+    assert.equal(registration().commitDiscovery, undefined);
+  });
+
+  await scenario('a reorganization during a search prevents advancing its checkpoint', async () => {
+    await uncertainCommit();
+    advance();
+    const saved = registration();
+    rpcHook = method => {
+      if (method === 'eth_getLogs') {
+        blocks.pop();
+        nextHash++;
+        advance();
+      }
+    };
+    await assert.rejects(second.checkPendingCommitment(), /reset, reorganized/);
+    assert.deepEqual(registration(), saved);
+  });
+
+  await scenario('discovery respects the candidate cap and resumes past checked log indices', async () => {
+    const original = await uncertainCommit();
+    for (let index = 1; index <= 7; index++) mine(original, { changes: { nonce: hex(index) } });
+    const mined = mine(original, { replacement: false });
+    const firstCheck = await second.checkPendingCommitment();
+    assert.equal(firstCheck.state, 'unknown');
+    assert.equal(firstCheck.discovery.complete, false);
+    assert.equal(registration().commitDiscovery.logIndex, '0x0');
+    assert.equal((await second.checkPendingCommitment()).hash, mined.hash);
+  });
+
+  await scenario('failed and timed-out discovery requests keep the checkpoint and lock out competing tabs', async t => {
+    await uncertainCommit();
+    await first.checkPendingCommitment();
+    const saved = registration();
+    advance();
+    rpcHook = method => { if (method === 'eth_getLogs') throw new Error('RPC failure'); };
+    await assert.rejects(second.checkPendingCommitment(), /RPC unavailable/);
+    assert.deepEqual(registration(), saved);
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    rpcHook = method => {
+      if (method === 'eth_getLogs') { entered.resolve(); return response.promise; }
+    };
+    const stopped = assert.rejects(first.checkPendingCommitment(), /budget reached/);
+    await Promise.race([entered.promise, stopped.then(() => assert.fail('Discovery did not start'))]);
+    await assert.rejects(second.checkPendingCommitment(), second.TransactionLockBusyError);
+    t.mock.timers.tick(5000);
+    await stopped;
+    response.resolve();
+    assert.deepEqual(registration(), saved);
+    rpcHook = null;
+    assert.equal((await second.checkPendingCommitment()).discovery.complete, true);
+    assert.equal(registration().commitState, 'uncertain');
+    await assert.rejects(second.discardPendingRegistration(), /still live or unresolved/);
+    assert.equal(sends.length, 1);
+  });
+
+  for (const [field, value] of Object.entries({
+    from: recipient, input: '0x01', to: recipient, nonce: '0x1', chainId: '0x1d', value: '0x1'
+  })) {
+    await scenario('manual verification rejects a Commit with incorrect ' + field, async () => {
+      const tx = await uncertainCommit();
+      const saved = [...storage.values()];
+      const candidate = mine(tx, { changes: { [field]: value }, event: false });
+      await assert.rejects(second.verifyCommitmentTransaction(candidate.hash), /does not match the saved intent/);
+      assert.deepEqual([...storage.values()], saved);
+      assert.equal(sends.length, 1);
+    });
+  }
+
+  await scenario('manual verification reports a matching pending transaction or revert without adopting it', async () => {
+    const tx = await uncertainCommit();
+    const saved = [...storage.values()];
+    assert.equal((await second.verifyCommitmentTransaction(tx.hash)).state, 'candidatePending');
+    assert.deepEqual([...storage.values()], saved);
+    mine(tx, { replacement: false, status: '0x0' });
+    assert.equal((await second.verifyCommitmentTransaction(tx.hash)).state, 'candidateReverted');
+    assert.deepEqual([...storage.values()], saved);
+    await assert.rejects(second.discardPendingRegistration(), /still live or unresolved/);
+    assert.equal(registration().commitTxHash, null);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('manual verification rejects missing, failed and orphaned receipts without changing the record', async () => {
+    const tx = await uncertainCommit();
+    const saved = [...storage.values()];
+    await assert.rejects(second.verifyCommitmentTransaction('0x1234'), /64 hexadecimal digits/);
+    await assert.rejects(second.verifyCommitmentTransaction(tx.hash + '\n'), /64 hexadecimal digits/);
+    await assert.rejects(second.verifyCommitmentTransaction(hashOf('e')), /was not found/);
+    rpcHook = method => { if (method === 'eth_getTransactionReceipt') throw new Error('RPC failure'); };
+    await assert.rejects(second.verifyCommitmentTransaction(tx.hash), /RPC unavailable/);
+    rpcHook = null;
+    const mined = mine(tx, { replacement: false, event: false });
+    await assert.rejects(second.verifyCommitmentTransaction(mined.hash), /Matching commitment event missing/);
+    const orphan = blocks.pop();
+    nextHash++;
+    assert.notEqual(advance().hash, orphan.hash);
+    await assert.rejects(second.verifyCommitmentTransaction(mined.hash), /no canonical receipt/);
+    blocks[0] = { ...blocks[0], hash: hashOf('f') };
+    await assert.rejects(second.verifyCommitmentTransaction(mined.hash), /Local chain reset/);
+    assert.deepEqual([...storage.values()], saved);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('manual Commit verification cannot examine or settle a pending reveal', async () => {
+    await first.completeRegistration(await matureCommitment());
+    const saved = [...storage.values()];
+    await assert.rejects(second.verifyCommitmentTransaction(sends.at(-1).hash), /pending Commit with no reveal/);
+    assert.deepEqual([...storage.values()], saved);
+    assert.equal(sends.length, 2);
+  });
+
+  await scenario('manual verification ignores a result when the wallet session changes', async () => {
+    const tx = await uncertainCommit();
+    const saved = [...storage.values()];
+    const mined = mine(tx, { replacement: false });
+    const originalSession = sessions.get('second');
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') sessions.set('second', { ...originalSession });
+    };
+    try {
+      await assert.rejects(second.verifyCommitmentTransaction(mined.hash), /Wallet changed/);
+      assert.deepEqual([...storage.values()], saved);
+    } finally {
+      sessions.set('second', originalSession);
+    }
+  });
+
+  await scenario('manual verification holds the shared lock and cannot overwrite a newer record', async () => {
+    const tx = await uncertainCommit();
+    const mined = mine(tx, { replacement: false });
+    const [key] = storage.keys();
+    const entry = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    rpcHook = method => {
+      if (method === 'eth_getTransactionReceipt') { entry.resolve(); return resume.promise; }
+    };
+    const checked = assert.rejects(first.verifyCommitmentTransaction(mined.hash), /saved operation changed/);
+    await Promise.race([entry.promise, checked.then(() => assert.fail('Receipt check did not start'))]);
+    const newer = JSON.stringify({ ...registration(), commitFailure: [-32002] });
+    try {
+      await assert.rejects(second.verifyCommitmentTransaction(mined.hash), second.TransactionLockBusyError);
+      storage.set(key, newer);
+    } finally {
+      resume.resolve();
+      await checked;
+    }
+    assert.equal(storage.get(key), newer);
+    assert.equal(sends.length, 1);
+  });
 
   await scenario('a canonical wallet cancellation preserves the reveal secret', async () => {
     const quote = await matureCommitment();

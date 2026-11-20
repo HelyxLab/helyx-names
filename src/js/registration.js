@@ -3,13 +3,14 @@ import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, recoverTransaction, recheckRecovery, verifyRecoveryAnchor } from './transaction-recovery.js';
+import { createRecoveryBudget, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const HASH = /^0x[0-9a-f]{64}$/i;
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const HISTORY_BATCH = 2048n;
+const DISCOVERY_CANDIDATES = 6;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const FIELDS = ['schema', 'account', 'chainId', 'contract', 'label', 'numYears', 'secret',
   'anchorBlockNumber', 'anchorBlockHash', 'commitTxHash', 'revealTxHash'];
@@ -200,6 +201,12 @@ function validHistory(history) {
     && BigInt(history.last.blockNumber) <= BigInt(history.anchorBlockNumber);
 }
 
+function validDiscovery(checkpoint, record) {
+  return validAnchor(checkpoint)
+    && BigInt(checkpoint.anchorBlockNumber) >= BigInt(record.anchorBlockNumber)
+    && (!Object.hasOwn(checkpoint, 'logIndex') || (typeof checkpoint.logIndex === 'string' && QUANTITY.test(checkpoint.logIndex)));
+}
+
 function validCommitFailure(failure) {
   return failure === 'missingHash' || failure === 'invalidHash'
     || (Array.isArray(failure) && failure.length <= 3 && failure.every(Number.isSafeInteger));
@@ -237,6 +244,7 @@ function validateRecord(record, context) {
     || Object.keys(record).length !== FIELDS.length + COMMIT_FIELDS.length
       + Number(Object.hasOwn(record, 'commitNonceVerified')) + Number(Object.hasOwn(record, 'commitHistory'))
       + Number(Object.hasOwn(record, 'commitFailure'))
+      + Number(Object.hasOwn(record, 'commitDiscovery'))
     || ![...FIELDS, ...COMMIT_FIELDS].every(key => Object.hasOwn(record, key))
     || record.schema !== 1 || record.account !== context.account || record.chainId !== CHAIN_ID
     || record.contract !== context.contract || typeof record.secret !== 'string' || !HASH.test(record.secret)
@@ -246,6 +254,7 @@ function validateRecord(record, context) {
     || (record.revealTxHash !== null && (typeof record.revealTxHash !== 'string' || !HASH.test(record.revealTxHash)))
     || (Object.hasOwn(record, 'commitNonceVerified') && (record.commitNonceVerified !== true || record.commitTxHash === null))
     || (Object.hasOwn(record, 'commitHistory') && (!validHistory(record.commitHistory) || record.commitHistory.commitTxHash !== record.commitTxHash))
+    || (Object.hasOwn(record, 'commitDiscovery') && (record.commitTxHash !== null || !validDiscovery(record.commitDiscovery, record)))
     || (Object.hasOwn(record, 'commitFailure') && (!validCommitFailure(record.commitFailure)
       || !['uncertain', 'rejected'].includes(record.commitState)))
     || (record.revealTxHash !== null && record.reveal === null)
@@ -337,7 +346,7 @@ export function discardPendingRegistration() {
     if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
       throw new Error('A registration may still be submitted. Check its status before discarding.');
     }
-    const progress = await checkCommitment(record, session, false);
+    const progress = await checkCommitment(record, session, { settle: false });
     if (!discardableStates.includes(progress.state)) {
       throw new Error('This attempt is still live or unresolved. Check its status before discarding.');
     }
@@ -465,11 +474,24 @@ export function checkPendingCommitment() {
   return withRegistrationLock(reconcileRegistrationUnderLock);
 }
 
-export function reconcileRegistrationUnderLock(context, session, settle = true) {
-  return checkCommitment(storedRecord(context), session, settle, !settle);
+export async function verifyCommitmentTransaction(hash) {
+  if (typeof hash !== 'string' || !HASH.test(hash) || hash.length !== 66) {
+    throw new Error('Enter a transaction hash with 0x followed by 64 hexadecimal digits.');
+  }
+  return withRegistrationLock((context, session) => {
+    const record = storedRecord(context);
+    if (!record || record.reveal || record.commitHistory || !['requesting', 'uncertain', 'submitted'].includes(record.commitState)) {
+      throw new Error('Manual hash verification requires a pending Commit with no reveal attempt.');
+    }
+    return checkCommitment(record, session, { candidateHash: hash.toLowerCase() });
+  });
 }
 
-async function checkCommitment(record, session, settle = true, inspectOnly = false) {
+export function reconcileRegistrationUnderLock(context, session, settle = true) {
+  return checkCommitment(storedRecord(context), session, { settle, inspectOnly: !settle });
+}
+
+async function checkCommitment(record, session, { settle = true, inspectOnly = false, candidateHash } = {}) {
   if (!record) return Object.freeze({ state: 'none' });
   const budget = createRecoveryBudget(rpc);
   const request = budget.request;
@@ -485,19 +507,44 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
   }
   const abi = await budget.read(0, metadata);
   await verifyRuntimeCode(record, abi, request);
-  const commitment = await calculateCommitment(record, abi, request);
+  const discovering = !candidateHash && !record.commitTxHash;
+  // The log topic and commit calldata need only the stored hash, never the preimage.
+  const commitment = discovering ? record.commitment : await calculateCommitment(record, abi, request);
   if (commitment !== record.commitment) throw new Error('Stored commitment does not match the pending registration.');
   const topic = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
   const accountTopic = '0x' + record.account.slice(2).padStart(64, '0');
   const input = abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2);
-  const result = await recoverTransaction(request, record, {
-    hash: record.commitTxHash, nonce: record.commitNonce, nonceVerified: record.commitNonceVerified, input, value: 0n
-  });
+  const intent = { hash: candidateHash ?? record.commitTxHash, nonce: record.commitNonce, input, value: 0n };
+  let result;
+  if (discovering) {
+    const discovery = await discoverCommitment(request, record, intent, [topic, accountTopic, commitment]);
+    result = discovery.result;
+    if (!result) {
+      assertSession(session);
+      if (settle && JSON.stringify(record.commitDiscovery) !== JSON.stringify(discovery.checkpoint)) {
+        assertPendingRecordUnchanged(storedRecord, record);
+        save({ ...record, commitDiscovery: discovery.checkpoint });
+      }
+      return { state: 'unknown', label: record.label, numYears: record.numYears,
+        detail: commitFailureDetail(record.commitFailure),
+        discovery: { block: discovery.checkpoint.anchorBlockNumber, complete: discovery.complete } };
+    }
+  } else {
+    result = candidateHash ? await verifyTransactionCandidate(request, record, intent)
+      : await recoverTransaction(request, record, { ...intent, nonceVerified: record.commitNonceVerified });
+  }
   const { state, hash, receipt, block } = result;
   const summary = { state, label: record.label, numYears: record.numYears, hash,
     detail: result.detail || (state === 'unknown' ? commitFailureDetail(record.commitFailure) : '') };
   assertSession(session);
   if (state !== 'success') {
+    if (candidateHash) {
+      await recheckRecovery(request, record, result);
+      assertSession(session);
+      assertPendingRecordUnchanged(storedRecord, record);
+      // Matching calldata and a requested nonce cannot bind a pasted hash to the wallet submission.
+      return { ...summary, state: state === 'pending' ? 'candidatePending' : 'candidateReverted' };
+    }
     if (result.block) {
       await recheckRecovery(request, record, result);
       assertSession(session);
@@ -513,7 +560,9 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
     && log.removed !== true && log.topics?.length === 3 && log.topics[0]?.toLowerCase() === topic
     && log.topics[1]?.toLowerCase() === accountTopic && log.topics[2]?.toLowerCase() === commitment);
   if (matches.length !== 1 || !/^0x[0-9a-f]{64}$/i.test(matches[0].data)) throw new Error('Matching commitment event missing.');
-  if (BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) throw new Error('Invalid commitment event deadline.');
+  if (!QUANTITY.test(block.timestamp) || BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) {
+    throw new Error('Invalid commitment event deadline.');
+  }
   if (inspectOnly) {
     // The commit consumed its nonce. Reveal readiness is checked separately on demand.
     await recheckRecovery(request, record, result);
@@ -532,6 +581,7 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
     assertPendingRecordUnchanged(storedRecord, record);
     const recovered = { ...record, commitTxHash: hash, commitState: 'submitted', commitNonceVerified: true, commitHistory: live.history };
     delete recovered.commitFailure;
+    delete recovered.commitDiscovery;
     save(recovered);
   }
   const { expires } = live;
@@ -540,6 +590,75 @@ async function checkCommitment(record, session, settle = true, inspectOnly = fal
     ...(expires === null ? {} : { expires: expires.toString(), revealAfter: (expires - 86400n + 60n).toString() }),
     blockTimestamp: BigInt(latest.timestamp).toString(),
     blockNumber: latest.number });
+}
+
+async function discoverCommitment(request, record, intent, topics) {
+  await verifyRecoveryAnchor(request, record);
+  const head = await request('eth_getBlockByNumber', ['latest', false]);
+  if (!QUANTITY.test(head?.number) || !HASH.test(head?.hash)
+    || BigInt(head.number) < BigInt(record.anchorBlockNumber)) throw new Error('Commit discovery head unavailable.');
+
+  let start = BigInt(record.anchorBlockNumber);
+  let previous;
+  const saved = record.commitDiscovery;
+  const height = BigInt(head.number);
+  if (saved && BigInt(saved.anchorBlockNumber) <= height) {
+    const block = await request('eth_getBlockByNumber', [saved.anchorBlockNumber, false]);
+    if (block?.number === saved.anchorBlockNumber && block.hash?.toLowerCase() === saved.anchorBlockHash) {
+      previous = saved;
+      start = BigInt(saved.anchorBlockNumber) + (saved.logIndex === undefined ? 1n : 0n);
+    }
+  }
+  if (start > height) {
+    await verifyRecoveryAnchor(request, previous);
+    await verifyRecoveryAnchor(request, record);
+    return { checkpoint: previous, complete: true };
+  }
+
+  const end = start + HISTORY_BATCH - 1n < height ? start + HISTORY_BATCH - 1n : height;
+  const toBlock = '0x' + end.toString(16);
+  const tip = end === height ? head : await request('eth_getBlockByNumber', [toBlock, false]);
+  if (tip?.number !== toBlock || !HASH.test(tip.hash)) throw new Error('Commit discovery block unavailable.');
+  const batch = { anchorBlockNumber: toBlock, anchorBlockHash: tip.hash.toLowerCase() };
+  const logs = await request('eth_getLogs', [{ address: record.contract, topics, fromBlock: '0x' + start.toString(16), toBlock }]);
+  if (!Array.isArray(logs)) throw new Error('Commit discovery logs unavailable.');
+  const candidates = logs.filter(log => {
+    if (log?.address?.toLowerCase() !== record.contract || log.topics?.length !== topics.length
+      || !topics.every((topic, index) => log.topics[index]?.toLowerCase() === topic)) return false;
+    if (log.removed || !QUANTITY.test(log.blockNumber) || !QUANTITY.test(log.logIndex) || !HASH.test(log.blockHash)
+      || !HASH.test(log.transactionHash) || BigInt(log.blockNumber) < start || BigInt(log.blockNumber) > end) {
+      throw new Error('Invalid matching log in Commit discovery.');
+    }
+    return previous?.logIndex === undefined || log.blockNumber !== previous.anchorBlockNumber
+      || BigInt(log.logIndex) > BigInt(previous.logIndex);
+  }).sort((a, b) => Number(BigInt(a.blockNumber) - BigInt(b.blockNumber)) || Number(BigInt(a.logIndex) - BigInt(b.logIndex)));
+
+  const checked = candidates.slice(0, DISCOVERY_CANDIDATES);
+  let result;
+  for (const log of checked) {
+    try {
+      const candidate = await verifyTransactionCandidate(request, record, { ...intent, hash: log.transactionHash.toLowerCase() });
+      if (candidate.state !== 'success' || candidate.block.number !== log.blockNumber
+        || candidate.block.hash.toLowerCase() !== log.blockHash.toLowerCase()) {
+        throw new Error('Commit discovery log has no matching canonical receipt. Check pending status again.');
+      }
+      result = candidate;
+      break;
+    } catch (error) {
+      if (!(error instanceof TransactionIntentMismatchError)) throw error;
+    }
+  }
+
+  const partial = !result && candidates.length > checked.length;
+  const last = checked.at(-1);
+  const checkpoint = partial
+    ? { anchorBlockNumber: last.blockNumber, anchorBlockHash: last.blockHash.toLowerCase(), logIndex: last.logIndex }
+    : batch;
+  if (previous) await verifyRecoveryAnchor(request, previous);
+  if (partial) await verifyRecoveryAnchor(request, checkpoint);
+  await verifyRecoveryAnchor(request, batch);
+  await verifyRecoveryAnchor(request, record);
+  return { result, checkpoint, complete: !partial && end === height };
 }
 
 async function checkLiveCommitment(record, abi, block, fromBlock, accountTopic, hash, request) {

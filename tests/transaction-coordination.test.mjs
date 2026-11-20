@@ -280,7 +280,9 @@ test('coordinate real write modules across simulated tabs', async t => {
       assert.equal((await second.checkPendingCommitment()).detail, result.detail);
       await assert.rejects(second.submitCommitment(parameters), /existing pending registration/);
       if (state === 'unknown') await assert.rejects(second.discardPendingRegistration(), /live or unresolved/);
-      assert.equal(storage.get(commitKey), saved);
+      const { commitDiscovery, ...intent } = JSON.parse(storage.get(commitKey));
+      assert.deepEqual(intent, JSON.parse(saved));
+      if (state === 'unknown') assert.equal(commitDiscovery.anchorBlockNumber, head.number);
       assert.equal(prompts.length, 1);
     });
   }

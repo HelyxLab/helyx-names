@@ -4,6 +4,8 @@ const SEARCH_BLOCKS = 16n;
 const REQUEST_LIMIT = 56;
 const TIME_LIMIT = 5000;
 
+export class TransactionIntentMismatchError extends Error {}
+
 export function createRecoveryBudget(rpc) {
   const deadline = performance.now() + TIME_LIMIT;
   let remaining = REQUEST_LIMIT;
@@ -79,14 +81,41 @@ async function canonicalReceipt(request, record, tx, receipt, foundBlock) {
   return block.hash.toLowerCase() === receipt.blockHash.toLowerCase() ? block : null;
 }
 
-export async function recoverTransaction(request, record, { hash, nonce, input, value, nonceVerified }) {
-  await verifyRecoveryAnchor(request, record);
-  const matchesIntent = tx => matchesSender(tx, record, nonce) && tx.to?.toLowerCase() === record.contract
+function matchesIntent(tx, record, { nonce, input, value }) {
+  return matchesSender(tx, record, nonce) && tx.to?.toLowerCase() === record.contract
     && tx.input?.toLowerCase() === input && sameQuantity(tx.value, value);
-  const original = hash ? await request('eth_getTransactionByHash', [hash]) : null;
-  if (original && (original.hash?.toLowerCase() !== hash || !matchesIntent(original))) {
-    throw new Error('Wallet transaction does not match the saved intent.');
+}
+
+async function readMatchingTransaction(request, record, intent) {
+  const { hash } = intent;
+  const tx = hash ? await request('eth_getTransactionByHash', [hash]) : null;
+  if (tx && tx.hash?.toLowerCase() !== hash) throw new Error('RPC returned a different transaction hash.');
+  if (tx && !matchesIntent(tx, record, intent)) {
+    throw new TransactionIntentMismatchError('Wallet transaction does not match the saved intent.');
   }
+  return tx;
+}
+
+export async function verifyTransactionCandidate(request, record, intent) {
+  // A candidate lookup establishes chain facts about this hash, without binding it to a wallet request.
+  await verifyRecoveryAnchor(request, record);
+  const tx = await readMatchingTransaction(request, record, intent);
+  if (!tx) throw new Error('Transaction hash was not found on Local Anvil. Check the hash in your wallet.');
+  const { hash } = intent;
+  const receipt = await request('eth_getTransactionReceipt', [hash]);
+  if (!receipt && tx.blockHash == null && tx.blockNumber == null) return { state: 'pending', hash };
+  const block = await canonicalReceipt(request, record, tx, receipt);
+  if (!block) throw new Error('The candidate has no canonical receipt. Check its status in your wallet.');
+  if (!sameQuantity(tx.blockNumber, block.number)) {
+    throw new Error('Candidate transaction and receipt block numbers disagree. Check pending status again.');
+  }
+  return { state: receipt.status === '0x1' ? 'success' : 'reverted', hash, receipt, block };
+}
+
+export async function recoverTransaction(request, record, intent) {
+  const { hash, nonce, value, nonceVerified } = intent;
+  await verifyRecoveryAnchor(request, record);
+  const original = await readMatchingTransaction(request, record, intent);
   const pending = { state: original ? 'pending' : 'unknown', hash, originalVerified: Boolean(original) };
   const nonceBound = Boolean(original || (hash && nonceVerified === true));
   const unverifiedSubmission = { ...pending, detail: 'Check the original transaction in your wallet. Its submitted nonce could not be verified.' };
@@ -124,7 +153,7 @@ export async function recoverTransaction(request, record, { hash, nonce, input, 
     const [tx] = candidates;
     if (tx) {
       if (!matchesSender(tx, record, nonce)) return pending;
-      const exact = matchesIntent(tx);
+      const exact = matchesIntent(tx, record, intent);
       const identified = nonceBound || (hash && tx.hash.toLowerCase() === hash);
       if (BigInt(value) > 0n && !identified) return unverifiedSubmission;
       // Require an observed original nonce binding before accepting a wallet cancellation.
