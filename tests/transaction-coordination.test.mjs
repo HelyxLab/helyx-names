@@ -123,7 +123,6 @@ test('coordinate real write modules across simulated tabs', async t => {
       case 'eth_getCode': return respond(code);
       case 'eth_getTransactionCount': return respond(tip === head ? '0x0' : '0x1');
       case 'eth_getBalance': return respond('0x1000');
-      case 'eth_estimateGas': return respond('0x100');
       case 'eth_getTransactionByHash': return respond(params[0] === txHash ? latestTx : null);
       case 'eth_getTransactionReceipt':
         await receiptObserved?.();

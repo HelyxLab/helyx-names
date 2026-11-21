@@ -1,4 +1,4 @@
-// Commitments are hashed locally. Reveal calldata goes to the loopback estimator and selected wallet.
+// Commitments are hashed locally. Only the selected wallet receives the Reveal submission calldata.
 import { getWalletSession } from './wallet.js';
 import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
@@ -859,21 +859,15 @@ export async function completeRegistration(acceptedQuote) {
     requireRegistrationQuote(acceptedQuote, quote);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local nonce.');
-    const transaction = { from: record.account, to: record.contract, chainId: CHAIN_ID, nonce,
-      value: '0x' + BigInt(quote.price).toString(16), data: registrationInput(record, abi) };
     const balance = await rpc('eth_getBalance', [record.account, 'pending']);
-    if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient local balance for the registration price and gas.');
-    // Simulate against the current commitment and price before opening the wallet.
-    try {
-      await rpc('eth_estimateGas', [transaction]);
-    } catch (error) {
-      requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
-      throw error;
-    }
+    if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient local balance for the registration price.');
     requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
     const { anchorBlockNumber, anchorBlockHash } = await validateWalletTransactionContext(record);
     assertSession(session);
     assertPendingRecordUnchanged(storedRecord, record);
+    // Leave transaction simulation and gas estimation to the selected wallet.
+    const transaction = { from: record.account, to: record.contract, chainId: CHAIN_ID, nonce,
+      value: '0x' + BigInt(quote.price).toString(16), data: registrationInput(record, abi) };
     const anchor = { anchorBlockNumber, anchorBlockHash };
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price, anchor } };
     save(pending);
@@ -881,13 +875,15 @@ export async function completeRegistration(acceptedQuote) {
     try {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [transaction] });
     } catch (error) {
-      const codes = [error?.code, error?.data?.originalError?.code].map(Number);
+      let rejected = false;
+      try {
+        rejected = walletErrorCodes(error).slice(0, 2).includes(4001);
+      } catch { /* Malformed wallet errors can contain calldata. Keep the outcome uncertain. */ }
       assertSession(session);
       assertPendingRecordUnchanged(storedRecord, pending);
-      // Insufficient-funds errors can be ambiguous across providers. Preserve them for reconciliation.
-      pending.reveal.state = codes.includes(4001) ? 'rejected' : 'uncertain';
+      pending.reveal.state = rejected ? 'rejected' : 'uncertain';
       save(pending);
-      return { state: codes.includes(4001) ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
+      return { state: rejected ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
     }
     assertPendingRecordUnchanged(storedRecord, pending);
     if (typeof hash !== 'string' || !HASH.test(hash)) {

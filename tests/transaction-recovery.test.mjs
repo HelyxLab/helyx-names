@@ -167,11 +167,9 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal(String(url), localRegistry.rpcUrl + '/');
     const { id, method, params: args } = JSON.parse(options.body);
     const respond = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
-    if (method !== 'eth_estimateGas') {
-      for (const value of storage.values()) {
-        const { secret } = JSON.parse(value);
-        if (secret) assert.ok(!options.body.includes(secret.slice(2)), 'RPC requests outside Reveal estimation omit the secret');
-      }
+    for (const value of storage.values()) {
+      const { secret } = JSON.parse(value);
+      if (secret) assert.ok(!options.body.includes(secret.slice(2)), 'Application RPC requests omit the secret');
     }
     await rpcHook?.(method, args);
     switch (method) {
@@ -182,7 +180,6 @@ test('canonical recovery across the real write modules', async t => {
         if (args[1] !== 'pending') assert.deepEqual(args[1], { blockHash: head().hash, requireCanonical: true });
         return respond(hex(minedNonce));
       case 'eth_getBalance': return respond('0x1000');
-      case 'eth_estimateGas': return respond('0x100');
       case 'eth_getTransactionByHash': return respond(txs.get(args[0]) ?? null);
       case 'eth_getTransactionReceipt': return respond(receipts.get(args[0]) ?? null);
       case 'eth_getLogs': {

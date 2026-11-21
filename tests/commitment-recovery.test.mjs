@@ -36,7 +36,8 @@ const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
 test('commitment recovery verifies current state before reporting readiness or discarding', async t => {
   const storage = new Map();
-  let head, previous, logs, exists, commitStatus, revealStatus, revealBlock, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
+  const rpcBodies = [];
+  let head, previous, logs, exists, commitStatus, revealStatus, revealBlock, locked, readError, annualPrice, walletRequest, priceAfterBalance, walletError;
   let minedCommitment;
   globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method, params }) {
     if (method === 'eth_accounts') return [account];
@@ -45,7 +46,7 @@ test('commitment recovery verifies current state before reporting readiness or d
     if (method === 'eth_getCode') return code;
     assert.equal(method, 'eth_sendTransaction');
     walletRequest = params[0];
-    throw { code: 4001 };
+    throw walletError(params[0]);
   } } };
   t.after(() => { delete globalThis.commitmentTestSession; });
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
@@ -60,16 +61,15 @@ test('commitment recovery verifies current state before reporting readiness or d
   } });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (String(url).endsWith('/abi/GL1Names.json')) return { ok: true, json: async () => abi };
+    rpcBodies.push(options.body);
     const { id, method, params } = JSON.parse(options.body);
     const response = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
     switch (method) {
       case 'eth_chainId': return response('0x7a69');
       case 'eth_getTransactionCount': return response(typeof params[1] === 'object' && !commitStatus ? '0x0' : '0x1');
-      case 'eth_getBalance': return response('0x1000');
-      case 'eth_estimateGas':
-        estimated = params[0];
-        annualPrice = priceAfterEstimate ?? annualPrice;
-        return response('0x100');
+      case 'eth_getBalance':
+        annualPrice = priceAfterBalance ?? annualPrice;
+        return response('0x1000');
       case 'eth_getCode': return response(code);
       case 'eth_getBlockByNumber':
         return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') }
@@ -129,7 +129,7 @@ test('commitment recovery verifies current state before reporting readiness or d
     head = { number: quantity(BigInt(head.number) + 1n), hash: hash(digit), parentHash: head.hash, timestamp: quantity(timestamp) };
   }
   async function scenario(name, callback) {
-    await t.test(name, async () => {
+    await t.test(name, async scenarioContext => {
       head = { number: '0x3', hash: hash('3'), parentHash: commitBlock.hash, timestamp: quantity(1060) };
       previous = new Map();
       logs = [commitLog];
@@ -140,10 +140,12 @@ test('commitment recovery verifies current state before reporting readiness or d
       revealBlock = head;
       readError = locked = false;
       annualPrice = 7n;
-      estimated = walletRequest = priceAfterEstimate = null;
+      walletRequest = priceAfterBalance = null;
+      walletError = () => ({ code: 4001 });
+      rpcBodies.length = 0;
       storage.clear();
       store();
-      await callback(await load());
+      await callback(await load(), scenarioContext);
     });
   }
 
@@ -270,20 +272,48 @@ test('commitment recovery verifies current state before reporting readiness or d
     annualPrice = 9n;
     await assert.rejects(reloaded.completeRegistration(quote),
       error => error instanceof reloaded.RegistrationQuoteChangedError && error.quote.price === '45');
-    assert.equal(estimated, null);
     assert.equal(walletRequest, null);
-    priceAfterEstimate = 8n;
+    priceAfterBalance = 8n;
     await assert.rejects(reloaded.completeRegistration(await reloaded.quoteRegistration()),
       error => error instanceof reloaded.RegistrationQuoteChangedError && error.quote.price === '40');
     assert.equal(walletRequest, null);
-    const declined = await reloaded.completeRegistration(await reloaded.quoteRegistration());
+    const refreshedQuote = await reloaded.quoteRegistration();
+    rpcBodies.length = 0;
+    const declined = await reloaded.completeRegistration(refreshedQuote);
     assert.equal(declined.state, 'revealRejected');
-    assert.deepEqual(walletRequest, estimated);
-    assert.equal(walletRequest.value, quantity(40));
-    assert.equal(walletRequest.data.slice(74, 138), word(5));
-    assert.equal(JSON.parse(storage.get(key)).numYears, 5);
+    assert.ok(rpcBodies.some(body => JSON.parse(body).method === 'eth_getBalance'));
+    assert.ok(rpcBodies.every(body => !body.includes(record.secret.slice(2)) && JSON.parse(body).method !== 'eth_estimateGas'));
+    assert.deepEqual(walletRequest, { from: account, to: contract, chainId: record.chainId, nonce: '0x1',
+      value: quantity(40), data: abi.methodIdentifiers['register(string,uint256,bytes32)']
+        + word(96) + word(5) + record.secret.slice(2) + word(5) + '6c75636173'.padEnd(64, '0') });
+    const saved = JSON.parse(storage.get(key));
+    assert.equal(saved.numYears, 5);
+    assert.equal(saved.secret, record.secret);
+    assert.equal(saved.commitTxHash, record.commitTxHash);
+    assert.equal(saved.reveal.state, 'rejected');
     const recovered = await (await load()).checkPendingCommitment();
     assert.equal(recovered.state, 'committed');
     assert.equal(recovered.revealRejected, true);
+  });
+
+  await scenario('a malformed wallet error that echoes Reveal calldata stays private and unresolved', async (api, t) => {
+    const diagnostics = ['log', 'info', 'warn', 'error', 'debug'].map(method => t.mock.method(console, method, () => {}));
+    walletError = transaction => ({
+      get code() { throw new Error('Wallet failure echoed ' + transaction.data); }
+    });
+    const quote = await api.quoteRegistration();
+    assert.deepEqual(await api.completeRegistration(quote), {
+      state: 'revealUnknown', label: record.label, numYears: record.numYears
+    });
+    const saved = JSON.parse(storage.get(key));
+    assert.equal(saved.secret, record.secret);
+    assert.equal(saved.commitTxHash, record.commitTxHash);
+    assert.equal(saved.revealTxHash, null);
+    assert.equal(saved.reveal.state, 'uncertain');
+    assert.deepEqual(saved.reveal.anchor, { anchorBlockNumber: head.number, anchorBlockHash: head.hash });
+    await assert.rejects(api.completeRegistration(quote), /no unresolved reveal/);
+    await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
+    assert.ok(diagnostics.every(mock => mock.mock.callCount() === 0));
+    assert.deepEqual(JSON.parse(storage.get(key)), saved);
   });
 });
