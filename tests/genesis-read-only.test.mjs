@@ -121,7 +121,8 @@ test('production mode rejects every write entry point before contacting even an 
   writeFileSync(join(folder, 'package.json'), '{"type":"module"}');
   const localConfig = join(folder, 'registry.local.js');
   writeFileSync(localConfig, readFileSync(localConfig, 'utf8')
-    .replace("walletNetworkMode = 'local'", "walletNetworkMode = 'production'"));
+    .replace("walletNetworkMode = 'local'", "walletNetworkMode = 'production'")
+    .replace("abiVersion: '5.0'", "abiVersion: '5.1'"));
   writeFileSync(join(folder, 'wallet.js'), `
     export const getWalletSession = () => ({
       account: '0x' + 'a'.repeat(40), chainId: '0x7a69',
@@ -133,7 +134,8 @@ test('production mode rejects every write entry point before contacting even an 
   t.after(() => { globalThis.fetch = originalFetch; });
   for (const [file, method] of [
     ['registration', 'submitCommitment'], ['registration', 'completeRegistration'],
-    ['renewal', 'submitRenewal'], ['set-address', 'submitAddressChange'], ['transfer', 'submitTransfer']
+    ['renewal', 'submitRenewal'], ['set-address', 'submitAddressChange'], ['transfer', 'submitTransfer'],
+    ['primary-name', 'setPrimaryName'], ['primary-name', 'clearPrimaryName'], ['primary-name', 'recoverPrimaryName']
   ]) {
     const api = await import(pathToFileURL(join(folder, file + '.js')).href);
     await assert.rejects(api[method]({}), /Genesis L1 writes are disabled/);

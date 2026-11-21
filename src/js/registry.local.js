@@ -7,6 +7,8 @@ export const walletNetworkMode = 'local';
 export const localRegistry = Object.freeze({
   rpcUrl: 'http://127.0.0.1:8545',
   chainId: 31337n,
+  // Switch only with a verified deployment built from the matching ABI version.
+  abiVersion: '5.0',
   // Anvil development settlement waits for this many canonically linked descendants.
   finalityDescendants: 1,
   address: '0x5FbDB2315678afecb367f032d93F642f64180aa3',

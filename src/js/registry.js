@@ -30,7 +30,7 @@ function uint(value) {
   return number.toString(16).padStart(64, '0');
 }
 
-function encodeString(value) {
+export function encodeString(value) {
   if (typeof value !== 'string') throw new TypeError('Expected a bare string label.');
   const bytes = new TextEncoder().encode(value);
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -81,6 +81,11 @@ export function normalizeName(label) {
   return bare;
 }
 
+export function registryAbiUrl(abiVersion = '5.0') {
+  if (!['5.0', '5.1'].includes(abiVersion)) throw new TypeError('Unsupported GL1Names ABI version.');
+  return new URL(abiVersion === '5.1' ? './abi/GL1Names.v5.1.json' : './abi/GL1Names.json', import.meta.url);
+}
+
 /**
  * Required configuration: address of a locally deployed GL1Names.
  * Methods accept bare labels, matching Solidity. ownerOf returns null only for
@@ -113,9 +118,7 @@ export async function createRegistry({
     const timeout = AbortSignal.timeout(10000);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
-  if (!['5.0', '5.1'].includes(abiVersion)) throw new TypeError('Unsupported GL1Names ABI version.');
-  const metadataPath = abiVersion === '5.1' ? './abi/GL1Names.v5.1.json' : './abi/GL1Names.json';
-  const metadataResponse = await fetch(new URL(metadataPath, import.meta.url), {
+  const metadataResponse = await fetch(registryAbiUrl(abiVersion), {
     signal: requestSignal(),
     credentials: 'omit'
   });

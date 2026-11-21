@@ -1,6 +1,6 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry } from './registry.js';
+import { createRegistry, registryAbiUrl } from './registry.js';
 import { keccak_256 } from './vendor/keccak256.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
@@ -29,7 +29,7 @@ function assertSession(session) {
 }
 
 async function metadata() {
-  const response = await fetch(new URL('./abi/GL1Names.json', import.meta.url), {
+  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), {
     credentials: 'omit', signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error('Transfer ABI unavailable.');
@@ -69,7 +69,7 @@ function save(record) {
 }
 
 function registryFor(context) {
-  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n });
+  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
 }
 
 async function verifiedTokenId(snapshot, label) {

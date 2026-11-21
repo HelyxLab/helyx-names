@@ -2,7 +2,7 @@
 import { getWalletSession } from './wallet.js';
 import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
-import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime } from './registry.js';
+import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
@@ -213,7 +213,7 @@ function validCommitFailure(failure) {
     || (Array.isArray(failure) && failure.length <= 3 && failure.every(Number.isSafeInteger));
 }
 
-function walletErrorCodes(error) {
+export function walletErrorCodes(error) {
   return [error?.code, error?.data?.originalError?.code, error?.data?.code]
     .map(code => typeof code === 'string' && /^-?\d+$/.test(code) ? Number(code) : code);
 }
@@ -372,7 +372,7 @@ function save(record) {
 }
 
 async function metadata() {
-  const response = await fetch(new URL('./abi/GL1Names.json', import.meta.url), {
+  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), {
     credentials: 'omit', signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error('Registration ABI unavailable.');
@@ -432,7 +432,7 @@ export async function submitCommitment(parameters, onStage) {
     const params = validateRegistrationParameters(parameters);
     let commitContext = context;
     if (params.label.length < 3) {
-      const reader = await createRegistry({ address: context.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+      const reader = await createRegistry({ address: context.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
       const snapshot = await reader.snapshot();
       if (await isShortNameReserved(snapshot, params.label)) throw new Error('This short name is reserved until the on-chain release.');
       // Wallet preflight rechecks the exact history that authorized opening.
@@ -817,7 +817,7 @@ async function quoteCommitment(record, session) {
 }
 
 async function readRegistrationQuote(record, progress, session, reader) {
-  reader ??= await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+  reader ??= await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
   const snapshot = await reader.snapshot();
   const [available, price] = await Promise.all([
     snapshot.available(record.label), snapshot.rentPrice(record.label, record.numYears)
@@ -854,7 +854,7 @@ export async function completeRegistration(acceptedQuote) {
     if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
     const record = storedRecord(context);
     if (record?.commitTxHash !== progress.hash) throw new Error('The saved commitment changed. Check pending status again.');
-    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
     const quote = await readRegistrationQuote(record, progress, session, reader);
     requireRegistrationQuote(acceptedQuote, quote);
     const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
@@ -949,7 +949,7 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   }
   if (!Array.isArray(receipt.logs)) throw new Error('Invalid registration receipt logs.');
   const final = await budget.read(20, async () => {
-    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n });
+    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
     const snapshot = await reader.snapshot();
     const id = await snapshot.idOf(record.label);
     const topic = abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'];

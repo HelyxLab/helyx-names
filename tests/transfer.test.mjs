@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { registryAbiUrl } from '../src/js/registry.js';
 
 const sourceUrl = new URL('../src/js/transfer.js', import.meta.url);
 const source = readFileSync(sourceUrl, 'utf8');
@@ -19,7 +20,7 @@ const topic = abi.eventIdentifiers['Transfer(address,address,uint256)'];
 const selector = abi.methodIdentifiers['safeTransferFrom(address,address,uint256)'];
 const input = selector + indexedAddress(owner).slice(2) + indexedAddress(recipient).slice(2) + tokenWord.slice(2);
 const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
-  'validateRegistrationParameters', 'localRegistryRpc'];
+  'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl'];
 const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
@@ -62,6 +63,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
   });
 
   globalThis.transferFixture = {
+    registryAbiUrl,
     getWalletSession: () => session,
     localRegistry: { rpcUrl: 'http://127.0.0.1:8545' },
     createRegistry: async () => ({ snapshot: async () => ({

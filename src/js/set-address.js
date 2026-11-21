@@ -1,6 +1,6 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry, normalizeName } from './registry.js';
+import { createRegistry, normalizeName, registryAbiUrl } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
@@ -23,7 +23,7 @@ export function validateResolvedAddress(value, current) {
 }
 
 async function metadata() {
-  const response = await fetch(new URL('./abi/GL1Names.json', import.meta.url), { signal: AbortSignal.timeout(10000), credentials: 'omit' });
+  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), { signal: AbortSignal.timeout(10000), credentials: 'omit' });
   if (!response.ok) throw new Error('Address update ABI unavailable.');
   const abi = await response.json();
   if (!/^0x[0-9a-f]{8}$/.test(abi.methodIdentifiers?.['setAddr(string,address)'])
@@ -66,7 +66,7 @@ function sameSession(session) {
 }
 
 async function reader(context) {
-  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n });
+  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
 }
 
 export async function quoteAddressChange(label, destination) {

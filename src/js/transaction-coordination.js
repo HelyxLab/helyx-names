@@ -20,6 +20,11 @@ const operations = {
     label: 'transfer',
     prefix: 'helyx.transfer.31337:',
     inspect: async (context, session) => (await import('./transfer.js')).reconcileTransferUnderLock(context, session, false)
+  },
+  primaryName: {
+    label: 'primary name update',
+    prefix: 'helyx.local.primary-name.v1:0x7a69:',
+    inspect: async (context, session) => (await import('./primary-name.js')).reconcilePrimaryNameUnderLock(context, session, false)
   }
 };
 

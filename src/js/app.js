@@ -1229,7 +1229,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const registry = await createRegistry({
         address: localRegistry.address,
         rpcUrl: localRegistry.rpcUrl,
-        expectedChainId: 31337n
+        expectedChainId: 31337n,
+        abiVersion: localRegistry.abiVersion
       });
       const snapshot = await registry.snapshot();
       if (await isShortNameReserved(snapshot, label)) {
@@ -1361,7 +1362,7 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         validateLocalConfig();
         const registry = await createRegistry({ address: localRegistry.address, rpcUrl: localRegistry.rpcUrl,
-          expectedChainId: localRegistry.chainId, signal: request.signal });
+          expectedChainId: localRegistry.chainId, abiVersion: localRegistry.abiVersion, signal: request.signal });
         const result = await readMyNames(registry, { account: session.account, deploymentTxHash: localRegistry.deploymentTxHash,
           previous: state, resume, signal: request.signal });
         if (!current()) return;

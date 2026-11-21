@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { registryAbiUrl } from '../src/js/registry.js';
 
 const sourceUrl = new URL('../src/js/renewal.js', import.meta.url);
 const source = readFileSync(sourceUrl, 'utf8');
@@ -17,7 +18,7 @@ const selector = abi.methodIdentifiers['renew(string,uint256,uint256)'];
 const event = abi.eventIdentifiers['NameRenewed(uint256,string,uint256)'];
 const stub = 'data:text/javascript,' + encodeURIComponent(
   ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
-    'validateRegistrationParameters', 'localRegistryRpc'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
+    'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
 );
 const moduleSource = source
   .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
@@ -51,6 +52,7 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
   }
   reset();
   globalThis.fixture = {
+    registryAbiUrl,
     getWalletSession: () => session,
     localRegistry: { rpcUrl: 'http://127.0.0.1:8545' },
     createRegistry: async () => ({ snapshot: async () => ({

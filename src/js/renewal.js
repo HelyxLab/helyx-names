@@ -1,6 +1,6 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry } from './registry.js';
+import { createRegistry, registryAbiUrl } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
@@ -18,7 +18,7 @@ const word = number => BigInt(number).toString(16).padStart(64, '0');
 const key = context => pendingOperationKey('renewal', context);
 
 async function metadata() {
-  const response = await fetch(new URL('./abi/GL1Names.json', import.meta.url), { credentials: 'omit', signal: AbortSignal.timeout(10000) });
+  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), { credentials: 'omit', signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error('Renewal ABI unavailable.');
   const abi = await response.json();
   const selector = abi.methodIdentifiers?.[METHOD];
@@ -64,7 +64,7 @@ function calldata(record, abi) {
 }
 
 async function quoteAt(context, label, numYears) {
-  const registry = await createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n });
+  const registry = await createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
   const snapshot = await registry.snapshot();
   const id = await snapshot.idOf(label);
   const [owner, expiry, version, price] = await Promise.all([
