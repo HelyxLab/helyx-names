@@ -133,6 +133,21 @@
             <button id="my-names-load" type="button" class="btn registration-secondary name-action" disabled>Load my names</button>
             <button id="my-names-continue" type="button" class="btn registration-secondary name-action" hidden>Continue scan</button>
           </div>
+          <section id="primary-name" class="registration-form set-address-controls" aria-labelledby="primary-name-heading" hidden>
+            <h3 id="primary-name-heading" class="result-name">Primary name</h3>
+            <p id="primary-name-value" class="result-meta-note registry-address" role="status"></p>
+            <form id="primary-name-form" class="set-address-form" novalidate>
+              <label for="primary-name-input" class="address-type-tag">Name that resolves to your wallet</label>
+              <input id="primary-name-input" class="search-input" type="text" maxlength="67" placeholder="example.gl1"
+                autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="primary-name-status" required disabled>
+              <div class="registration-actions">
+                <button id="primary-name-set" class="btn registration-secondary" type="submit" disabled>Set Primary</button>
+                <button id="primary-name-clear" class="btn registration-secondary" type="button" disabled>Clear Primary</button>
+                <button id="primary-name-check" class="btn registration-secondary" type="button" disabled>Check status</button>
+              </div>
+            </form>
+            <p id="primary-name-status" class="result-meta-note registry-address" role="status"></p>
+          </section>
         </section>
       </div>
     </section>

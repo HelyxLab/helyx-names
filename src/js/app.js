@@ -8,6 +8,7 @@ import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingA
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
 import { pendingOperationKey, PendingTransactionError, TransactionLockBusyError } from './transaction-coordination.js';
+import { bindPrimaryName } from './primary-name-ui.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
@@ -59,6 +60,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   const zeroAddress = '0x' + '0'.repeat(40);
+  let refreshPrimaryName = () => {};
   let searchVersion = 0;
   let commitBusy = false;
   let hashVerificationBusy = false;
@@ -217,6 +219,7 @@ document.addEventListener('DOMContentLoaded', () => {
   searchResultArea.after(transferStatus, checkTransfer, transferVerification.button, transferVerification.controls);
 
   function showTransfer(progress) {
+    if (progress.state === 'success') refreshPrimaryName();
     clearTimeout(transferTimer);
     transferPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = {
@@ -280,6 +283,7 @@ document.addEventListener('DOMContentLoaded', () => {
   searchResultArea.after(renewalStatus, checkRenewal, renewalVerification.button, renewalVerification.controls);
 
   function showRenewal(progress) {
+    if (progress.state === 'success') refreshPrimaryName();
     clearTimeout(renewalTimer);
     renewalPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     checkRenewal.hidden = !renewalPending;
@@ -333,6 +337,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const addressVerification = createHashVerification('address', hash => recoverAddressChange(hash), showAddressProgress, () => addressVersion);
   searchResultArea.after(addressStatus, checkAddress, addressVerification.button, addressVerification.controls);
   function showAddressProgress(progress) {
+    if (progress.state === 'success') refreshPrimaryName();
     addressPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
       finalityPending: 'Address update receipt found. Waiting for Local Anvil finality.',
@@ -491,6 +496,7 @@ document.addEventListener('DOMContentLoaded', () => {
       statusTimer = setTimeout(() => refreshCommitment(feedback[progress.state]), 0);
     }
     if (progress.state === 'registered') {
+      refreshPrimaryName();
       searchInput.value = progress.label + '.gl1';
       search('replace');
     }
@@ -1390,7 +1396,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    load.addEventListener('click', () => showNames());
+    if (localRegistry.abiVersion === '5.1') refreshPrimaryName = bindPrimaryName();
+    load.addEventListener('click', () => {
+      refreshPrimaryName();
+      return showNames();
+    });
     more.addEventListener('click', () => showNames(true));
     onWalletSessionChange(reset);
     window.addEventListener('pagehide', reset);
