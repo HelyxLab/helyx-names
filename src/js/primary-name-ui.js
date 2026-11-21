@@ -33,6 +33,8 @@ export function bindPrimaryName() {
   }
 
   function render() {
+    if (verified && primaryName) value.setAttribute('data-has-name', '');
+    else value.removeAttribute('data-has-name');
     input.disabled = set.disabled = !session || busy || !verified || unresolved;
     clear.disabled = set.disabled || !primaryName;
     check.disabled = !session || busy;
