@@ -80,7 +80,8 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
           if (fail === 'session') session = { ...session };
           return '0x';
         case 'eth_getBlockByNumber': return {
-          number: params[0] === 'latest' ? '0x11' : params[0], hash: blockHash,
+          number: params[0] === 'latest' ? '0x12' : params[0],
+          hash: ['latest', '0x12'].includes(params[0]) ? '0x' + '3'.repeat(64) : blockHash, parentHash: blockHash,
           timestamp: '0x' + state.now.toString(16), transactions: mined && tx ? [tx] : []
         };
         case 'eth_getTransactionByHash': return tx;

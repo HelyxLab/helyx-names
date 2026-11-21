@@ -1,6 +1,8 @@
+import { localRegistry } from './registry.local.js';
+
 const HASH = /^0x[0-9a-f]{64}$/i;
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
-const SEARCH_BLOCKS = 16n;
+const SEARCH_BLOCKS = 12n;
 const REQUEST_LIMIT = 56;
 const TIME_LIMIT = 5000;
 
@@ -61,6 +63,41 @@ export function verifyRecoveryAnchor(request, record) {
 export async function recheckRecovery(request, record, result) {
   await verifyRecoveryAnchor(request, record);
   if (result.block) await verifyBlock(request, result.block.number, result.block.hash);
+}
+
+export async function hasLocalFinality(request, record, included) {
+  const depth = localRegistry.finalityDescendants;
+  if (record.chainId !== '0x7a69' || localRegistry.chainId !== 31337n
+    || !Number.isSafeInteger(depth) || depth < 1 || !QUANTITY.test(included?.number) || !HASH.test(included?.hash)) return false;
+
+  try {
+    let parent = included;
+    for (let offset = 1; offset <= depth; offset++) {
+      const height = '0x' + (BigInt(included.number) + BigInt(offset)).toString(16);
+      const child = await request('eth_getBlockByNumber', [height, false]);
+      if (!sameQuantity(child?.number, height) || !HASH.test(child.hash)
+        || child.parentHash?.toLowerCase() !== parent.hash.toLowerCase()) return false;
+      parent = child;
+    }
+    await verifyBlock(request, parent.number, parent.hash);
+    await verifyBlock(request, included.number, included.hash);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function hasLocalFinalizedTimestamp(request, record, head, timestamp) {
+  const depth = localRegistry.finalityDescendants;
+  if (!Number.isSafeInteger(depth) || depth < 1 || !QUANTITY.test(head?.number) || BigInt(head.number) < BigInt(depth)) return false;
+  try {
+    const height = '0x' + (BigInt(head.number) - BigInt(depth)).toString(16);
+    const block = await request('eth_getBlockByNumber', [height, false]);
+    return sameQuantity(block?.number, height) && QUANTITY.test(block.timestamp)
+      && BigInt(block.timestamp) > timestamp && await hasLocalFinality(request, record, block);
+  } catch {
+    return false;
+  }
 }
 
 async function canonicalReceipt(request, record, tx, receipt, foundBlock) {
@@ -161,7 +198,7 @@ export async function recoverOperation(request, record, intent, candidateHash) {
 
 export async function recoverTransaction(request, record, intent) {
   const { hash } = intent;
-  await verifyRecoveryAnchor(request, record);
+  const anchor = await verifyRecoveryAnchor(request, record);
   let submittedNonce = verifiedNonce(intent);
   const original = await readMatchingTransaction(request, record, intent, submittedNonce);
   if (original) {
@@ -178,43 +215,87 @@ export async function recoverTransaction(request, record, intent) {
   if (submittedNonce === undefined) return { ...pending,
     detail: 'Check the original transaction in your wallet. Its submitted nonce could not be verified.' };
 
+  try {
+    return await scanReplacements(request, record, intent, anchor, pending);
+  } catch {
+    return { ...pending, detail: 'Historical replacement search paused. Canonical history could not be verified; check pending status again.' };
+  }
+}
+
+function matchesCursor(cursor, hash, nonce, anchor) {
+  return cursor?.hash === hash && cursor?.nonce === nonce && typeof cursor.blockNumber === 'string'
+    && QUANTITY.test(cursor.blockNumber) && typeof cursor.blockHash === 'string' && HASH.test(cursor.blockHash)
+    && BigInt(cursor.blockNumber) >= BigInt(anchor.number);
+}
+
+export function replacementProgress(record, result) {
+  const cursor = result.replacementCursor;
+  return cursor && JSON.stringify(cursor) !== JSON.stringify(record.replacementCursor) ? { replacementCursor: cursor } : null;
+}
+
+async function scanReplacements(request, record, intent, anchor, pending) {
+  const { hash, submittedNonce } = pending;
   const head = await request('eth_getBlockByNumber', ['latest', false]);
   if (!HASH.test(head?.hash) || !QUANTITY.test(head?.number)) throw new Error('Canonical recovery head unavailable.');
-  const anchor = BigInt(record.anchorBlockNumber);
   const height = BigInt(head.number);
-  if (height < anchor) throw new Error('Recovery head is behind the saved anchor.');
+  if (height < BigInt(anchor.number)) throw new Error('Recovery head is behind the saved anchor.');
   const blockRef = { blockHash: head.hash, requireCanonical: true };
   const count = await request('eth_getTransactionCount', [record.account, blockRef]);
   if (!QUANTITY.test(count)) throw new Error('Invalid mined nonce response.');
   if (BigInt(count) <= BigInt(submittedNonce)) return pending;
 
-  let expectedHash = head.hash;
-  for (let number = height; number >= anchor && height - number < SEARCH_BLOCKS; number--) {
+  let number = BigInt(anchor.number);
+  let previous;
+  const saved = intent.replacementCursor;
+  if (matchesCursor(saved, hash, submittedNonce, anchor)) {
+    if (BigInt(saved.blockNumber) > height) throw new Error('Recovery head is behind the saved cursor.');
+    const block = await request('eth_getBlockByNumber', [saved.blockNumber, false]);
+    if (!sameQuantity(block?.number, saved.blockNumber) || !HASH.test(block.hash)) throw new Error('Recovery cursor block unavailable.');
+    if (block.hash.toLowerCase() === saved.blockHash.toLowerCase()) {
+      previous = block;
+      number = BigInt(block.number) + 1n;
+    }
+  }
+
+  const limit = number + SEARCH_BLOCKS;
+  for (; number <= height && number < limit; number++) {
     const tag = '0x' + number.toString(16);
     const block = await request('eth_getBlockByNumber', [tag, true]);
-    if (!sameQuantity(block?.number, tag) || block.hash?.toLowerCase() !== expectedHash.toLowerCase()
-      || !Array.isArray(block.transactions) || block.transactions.some(tx => !HASH.test(tx?.hash))) {
+    if (!sameQuantity(block?.number, tag) || !HASH.test(block.hash)
+      || (!previous && block.hash.toLowerCase() !== anchor.hash.toLowerCase())
+      || (previous && block.parentHash?.toLowerCase() !== previous.hash.toLowerCase())
+      || (number === height && block.hash.toLowerCase() !== head.hash.toLowerCase())
+      || !Array.isArray(block.transactions) || block.transactions.some(tx => !HASH.test(tx?.hash)
+        || !/^0x[0-9a-f]{40}$/i.test(tx.from) || !QUANTITY.test(tx.nonce))) {
       throw new Error('Canonical recovery block unavailable.');
     }
     const candidates = block.transactions.filter(tx => tx.from?.toLowerCase() === record.account
       && sameQuantity(tx.nonce, submittedNonce));
-    if (candidates.length > 1) throw new Error('Conflicting transactions in recovery block.');
+    if (candidates.length > 1) return { ...pending, detail: 'Conflicting transactions at the verified nonce. Recovery is unresolved.' };
     const [tx] = candidates;
     if (tx) {
-      if (!matchesSender(tx, record)) return pending;
+      if (!matchesSender(tx, record) || !sameQuantity(tx.blockNumber, block.number)) throw new Error('Invalid replacement transaction.');
       const exact = matchesIntent(tx, record, intent);
       const selfSend = tx.hash.toLowerCase() !== hash && isSelfSend(tx, record);
-      if (!exact && !selfSend) return pending;
+      if (!exact && !selfSend) return { ...pending, detail: 'An unrecognized transaction used the verified nonce. Recovery is unresolved.' };
       const receipt = await request('eth_getTransactionReceipt', [tx.hash]);
-      if (!await canonicalReceipt(request, record, tx, receipt, block)) return pending;
-      if (!exact && !await isCanonicalCancellation(request, record, receipt, block)) return pending;
+      if (!await canonicalReceipt(request, record, tx, receipt, block)) throw new Error('Replacement receipt unavailable.');
+      if (!exact && !await isCanonicalCancellation(request, record, receipt, block)) {
+        return { ...pending, detail: 'The same-nonce transaction could not be verified as a cancellation. Recovery is unresolved.' };
+      }
       await verifyBlock(request, head.number, head.hash);
+      await verifyRecoveryAnchor(request, record);
       const state = exact ? (receipt.status === '0x1' ? 'success' : 'reverted') : 'transactionCancelled';
       return { state, hash: tx.hash.toLowerCase(), receipt, block, submittedNonce };
     }
-    if (number === anchor) break;
-    if (!HASH.test(block.parentHash)) throw new Error('Canonical recovery parent unavailable.');
-    expectedHash = block.parentHash;
+    previous = block;
   }
-  return pending;
+  await verifyRecoveryAnchor(request, record);
+  await verifyBlock(request, head.number, head.hash);
+  if (previous.number !== head.number) await verifyBlock(request, previous.number, previous.hash);
+  const replacementCursor = { hash, nonce: submittedNonce, blockNumber: previous.number, blockHash: previous.hash.toLowerCase() };
+  const reached = BigInt(previous.number);
+  return { ...pending, replacementCursor,
+    detail: 'Historical replacement search verified through block ' + reached + ' of ' + height
+      + '. No verified replacement found yet; the operation remains unresolved.' };
 }

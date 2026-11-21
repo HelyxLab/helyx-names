@@ -1,7 +1,7 @@
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { readMyNames } from './my-names.js';
 import { localRegistry } from './registry.local.js';
-import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
+import { getWalletSession, onWalletSessionChange, recheckWalletAuthorization } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
@@ -148,8 +148,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!isCurrent()) return;
         const message = {
           candidatePending: 'This candidate is pending. Check its hash again after it is mined.',
-          candidateReverted: 'This candidate reverted. The original wallet submission is still unresolved.',
-          candidateConfirmed: 'This candidate was confirmed. The original wallet submission is still unresolved. Check its hash in your wallet.'
+          candidateReverted: 'This candidate was included with a revert. The original wallet submission is still unresolved.',
+          candidateConfirmed: 'This candidate was included successfully. The original wallet submission is still unresolved. Check its hash in your wallet.'
         }[progress.state];
         if (message) feedback.textContent = message;
         else onSettled(progress);
@@ -176,9 +176,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function showTransfer(progress) {
     clearTimeout(transferTimer);
-    transferPending = ['pending', 'unknown'].includes(progress.state);
+    transferPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = {
       none: '', pending: 'Transfer pending confirmation.', unknown: 'Transfer outcome unknown. Check your wallet before retrying.',
+      finalityPending: 'Transfer receipt found. Waiting for Local Anvil finality.',
       reverted: 'Transfer reverted.', transactionCancelled: 'Transfer cancelled in the wallet.', success: 'Transfer confirmed.'
     };
     transferStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
@@ -238,11 +239,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function showRenewal(progress) {
     clearTimeout(renewalTimer);
-    renewalPending = ['pending', 'unknown'].includes(progress.state);
+    renewalPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     checkRenewal.hidden = !renewalPending;
     renewalVerification.show(renewalPending ? 'Renewal' : null);
     const messages = {
       none: '', pending: 'Renewal pending confirmation.', unknown: 'Renewal outcome unknown. Check your wallet before retrying.',
+      finalityPending: 'Renewal receipt found. Waiting for Local Anvil finality.',
       reverted: 'Renewal reverted. Review a fresh quote before retrying.',
       transactionCancelled: 'Renewal cancelled in the wallet. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
     };
@@ -289,8 +291,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const addressVerification = createHashVerification('address', hash => recoverAddressChange(hash), showAddressProgress, () => addressVersion);
   searchResultArea.after(addressStatus, checkAddress, addressVerification.button, addressVerification.controls);
   function showAddressProgress(progress) {
-    addressPending = ['pending', 'unknown'].includes(progress.state);
+    addressPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
+      finalityPending: 'Address update receipt found. Waiting for Local Anvil finality.',
       success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.',
       transactionCancelled: 'Address update cancelled in the wallet.' };
     addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
@@ -298,7 +301,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkAddress.hidden = !addressPending;
     addressVerification.show(addressPending ? 'Set Address' : null);
     clearTimeout(addressTimer);
-    if (['pending', 'unknown'].includes(progress.state)) addressTimer = setTimeout(checkAddressProgress, 3000);
+    if (addressPending) addressTimer = setTimeout(checkAddressProgress, 3000);
     if (progress.state === 'success' || progress.state === 'reverted') {
       searchInput.value = progress.label + '.gl1';
       search('replace');
@@ -377,6 +380,7 @@ document.addEventListener('DOMContentLoaded', () => {
       rejected: 'Wallet request declined. Discard this attempt to start again.',
       unknown: 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
       pending: 'Waiting for blockchain confirmation of the commitment.',
+      finalityPending: 'Waiting for Local Anvil to finalize the commitment status.',
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
       transactionCancelled: 'Commit transaction cancelled in the wallet. Discard this attempt to start again.',
       waiting: 'Commit transaction confirmed. The minimum wait is 60 seconds from its block timestamp.',
@@ -386,6 +390,7 @@ document.addEventListener('DOMContentLoaded', () => {
       cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
       inactive: 'Commitment is no longer active. Check your wallet for a completed registration.',
       revealPending: 'Registration transaction pending. Check again after mining.',
+      revealFinalityPending: 'Registration receipt found. Waiting for Local Anvil finality.',
       revealUnknown: 'Registration outcome unknown. Check the wallet; another submission is blocked.',
       revealRejected: 'Wallet request declined. Rechecking the commitment…',
       revealReverted: 'Registration reverted. Rechecking the commitment…',
@@ -432,12 +437,12 @@ document.addEventListener('DOMContentLoaded', () => {
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
     const pendingCommit = ['unknown', 'pending'].includes(progress.state);
-    const pendingReveal = ['revealUnknown', 'revealPending'].includes(progress.state);
+    const pendingReveal = ['revealUnknown', 'revealPending', 'revealFinalityPending'].includes(progress.state);
     registrationVerification.show(pendingCommit ? 'Commit' : pendingReveal ? 'Reveal' : null);
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
-    if (['pending', 'unknown', 'revealPending', 'revealUnknown', 'waiting', 'historyPending', 'committed'].includes(progress.state)) {
+    if (pendingCommit || pendingReveal || ['finalityPending', 'waiting', 'historyPending', 'committed'].includes(progress.state)) {
       statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
     } else if (['revealRejected', 'revealReverted', 'revealCancelled'].includes(progress.state)) {
       const feedback = { revealRejected: '', revealReverted: 'Registration reverted.', revealCancelled: 'Registration cancelled in the wallet.' };
@@ -955,9 +960,12 @@ document.addEventListener('DOMContentLoaded', () => {
       renderControls();
       checkCommit.disabled = discardCommit.disabled = true;
       setCommitMessage('Local Anvil · Verifying transaction prerequisites…');
-      function reconnectForCommit() {
-        requireWalletReconnect(session);
-        setCommitMessage('Local Anvil · Wallet authorization is unavailable (4100). Reconnect Wallet to check pending registration.');
+      async function checkCommitAccess(message) {
+        const outcome = await recheckWalletAuthorization(session);
+        const current = getWalletSession();
+        if (outcome === 'accessLost' && version + 1 === commitStatusVersion && current.provider === session.provider && !current.account) {
+          setCommitMessage('Local Anvil · ' + message + ' Wallet account access was lost. Reconnect Wallet to check pending registration.');
+        }
       }
       try {
         const progress = await submitCommitment({ label, numYears }, stage => {
@@ -967,14 +975,14 @@ document.addEventListener('DOMContentLoaded', () => {
             : 'Local Anvil · Waiting for blockchain confirmation of the commitment.');
         });
         if (version === commitStatusVersion && session === getWalletSession()) {
-          if (progress.authorizationRequired) reconnectForCommit();
-          else showCommitment(progress);
+          showCommitment(progress);
+          if (progress.signingUnauthorized) await checkCommitAccess(progress.detail);
         }
       } catch (error) {
         if (version === commitStatusVersion) {
-          if (error.code === 4100 && session === getWalletSession()) reconnectForCommit();
-          else {
-            setCommitMessage('Local Anvil · ' + error.message);
+          setCommitMessage('Local Anvil · ' + error.message);
+          if (error.code === 4100 && session === getWalletSession()) await checkCommitAccess(error.message);
+          if (version === commitStatusVersion) {
             statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
           }
         }

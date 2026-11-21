@@ -36,7 +36,7 @@ const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
 test('commitment recovery verifies current state before reporting readiness or discarding', async t => {
   const storage = new Map();
-  let head, previous, logs, exists, commitStatus, revealStatus, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
+  let head, previous, logs, exists, commitStatus, revealStatus, revealBlock, locked, readError, annualPrice, estimated, walletRequest, priceAfterEstimate;
   let minedCommitment;
   globalThis.commitmentTestSession = { account, version: 1, provider: { async request({ method, params }) {
     if (method === 'eth_accounts') return [account];
@@ -73,11 +73,11 @@ test('commitment recovery verifies current state before reporting readiness or d
       case 'eth_getCode': return response(code);
       case 'eth_getBlockByNumber':
         return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') }
-          : params[0] === '0x2' ? commitBlock : params[0] === previous?.number ? previous : head);
+          : params[0] === '0x2' ? commitBlock : params[0] === 'latest' || params[0] === head.number ? head : previous.get(params[0]) ?? null);
       case 'eth_getTransactionByHash':
         if (params[0] === hash('5') && revealStatus !== null) {
           return response({ hash: hash('5'), from: account, to: contract, chainId: record.chainId, value: '0x1',
-            nonce: '0x1', blockHash: head.hash, input: abi.methodIdentifiers['register(string,uint256,bytes32)']
+            nonce: '0x1', blockHash: revealBlock.hash, input: abi.methodIdentifiers['register(string,uint256,bytes32)']
               + word(96) + word(1) + record.secret.slice(2) + word(5) + '6c75636173'.padEnd(64, '0') });
         }
         return response(params[0] === record.commitTxHash ? { hash: record.commitTxHash, from: account, to: contract,
@@ -85,9 +85,9 @@ test('commitment recovery verifies current state before reporting readiness or d
           input: abi.methodIdentifiers['commit(bytes32)'] + minedCommitment.slice(2) } : null);
       case 'eth_getTransactionReceipt':
         if (params[0] === hash('5') && revealStatus) {
-          const expires = BigInt(head.timestamp) + 365n * 86400n;
-          return response({ transactionHash: hash('5'), from: account, to: contract, blockHash: head.hash,
-            blockNumber: head.number, status: revealStatus, logs: [{
+          const expires = BigInt(revealBlock.timestamp) + 365n * 86400n;
+          return response({ transactionHash: hash('5'), from: account, to: contract, blockHash: revealBlock.hash,
+            blockNumber: revealBlock.number, status: revealStatus, logs: [{
               address: contract, topics: [abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'],
                 '0x' + word(1), accountTopic], data: '0x' + word(64) + word(expires) + word(5) + '6c75636173'.padEnd(64, '0')
             }] });
@@ -124,15 +124,20 @@ test('commitment recovery verifies current state before reporting readiness or d
   });
 
   const store = overrides => storage.set(key, JSON.stringify({ ...record, ...overrides }));
+  function advanceHead(digit, timestamp) {
+    previous.set(head.number, head);
+    head = { number: quantity(BigInt(head.number) + 1n), hash: hash(digit), parentHash: head.hash, timestamp: quantity(timestamp) };
+  }
   async function scenario(name, callback) {
     await t.test(name, async () => {
-      head = { number: '0x3', hash: hash('3'), timestamp: quantity(1060) };
-      previous = null;
+      head = { number: '0x3', hash: hash('3'), parentHash: commitBlock.hash, timestamp: quantity(1060) };
+      previous = new Map();
       logs = [commitLog];
       minedCommitment = record.commitment;
       exists = true;
       commitStatus = '0x1';
       revealStatus = null;
+      revealBlock = head;
       readError = locked = false;
       annualPrice = 7n;
       estimated = walletRequest = priceAfterEstimate = null;
@@ -143,11 +148,13 @@ test('commitment recovery verifies current state before reporting readiness or d
   }
 
   await scenario('immature, mature and exact expiry boundary remain protected; expired attempts can be discarded', async api => {
-    for (const [now, state] of [[1059, 'waiting'], [1060, 'committed'], [87400, 'committed'], [87401, 'expired']]) {
+    for (const [now, state] of [[1059, 'waiting'], [1060, 'committed'], [87400, 'committed'], [87401, 'finalityPending']]) {
       head.timestamp = quantity(now);
       assert.equal((await api.checkPendingCommitment()).state, state);
       if (state !== 'expired') await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
     }
+    advanceHead('6', 87402);
+    assert.equal((await api.checkPendingCommitment()).state, 'expired');
     await api.discardPendingRegistration();
     assert.equal((await api.checkPendingCommitment()).state, 'none');
     await api.preparePendingRegistration({ label: 'next-name', numYears: 1 });
@@ -161,12 +168,14 @@ test('commitment recovery verifies current state before reporting readiness or d
     head = { ...head, hash: hash('6') }; // Replace the checkpoint block after the same-block cancellation.
     logs.push(log(committed, head, 0, '0x' + word(87460)));
     exists = true;
-    assert.equal((await api.checkPendingCommitment()).state, 'waiting');
+    assert.equal((await api.checkPendingCommitment()).state, 'finalityPending');
     await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
-    previous = head;
-    head = { number: '0x4', hash: hash('7'), timestamp: quantity(1061) };
+    advanceHead('7', 1061);
     logs.push(log(cancelled, head, 0, '0x'));
     exists = false;
+    assert.equal((await api.checkPendingCommitment()).state, 'finalityPending');
+    await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
+    advanceHead('8', 1062);
     await api.discardPendingRegistration();
     assert.equal(storage.has(key), false);
   });
@@ -233,6 +242,9 @@ test('commitment recovery verifies current state before reporting readiness or d
     assert.equal((await api.checkPendingCommitment()).state, 'revealPending');
     await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
     revealStatus = '0x1';
+    assert.equal((await api.checkPendingCommitment()).state, 'revealFinalityPending');
+    assert.equal(JSON.parse(storage.get(key)).secret, record.secret);
+    advanceHead('6', 1061);
     const progress = await (await load()).checkPendingCommitment();
     assert.equal(progress.state, 'registered');
     assert.equal(progress.resolved, account);

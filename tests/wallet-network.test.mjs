@@ -56,7 +56,7 @@ async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rp
   if (isUnlocked) provider._metamask = { isUnlocked };
   const selection = { rdns: 'io.rabby', name: 'Rabby' };
   const storage = new Map(remembered ? [['helyx.wallet.selection', JSON.stringify(selection)]] : []);
-  const api = runInNewContext(source + '\n({ getWalletSession, requireWalletReconnect });', {
+  const api = runInNewContext(source + '\n({ getWalletSession, recheckWalletAuthorization });', {
     document: {
       getElementById(id) {
         if (!nodes.has(id)) nodes.set(id, new Element());
@@ -94,6 +94,7 @@ async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rp
   }
   return { button, calls, steps, status: nodes.get('wallet-status'), network: nodes.get('wallet-network'),
     label: nodes.get('wallet-label'), connect, flush, storage, ...api,
+    setAccounts(value) { accounts = value; },
     changeAccounts(value, announced = value) { accounts = value; listeners.get('accountsChanged')(announced); },
     changeChain(value) { chain = value; listeners.get('chainChanged')(value); } };
 }
@@ -241,14 +242,27 @@ test('account and chain events revalidate authorized accounts before publishing 
   assert.deepEqual(view.steps, ['eth_accounts', 'eth_chainId', 'eth_accounts', 'eth_chainId', 'eth_accounts', 'eth_chainId']);
 });
 
-test('an authorization error requires explicit reconnect and ignores stale sessions', async () => {
+test('a signing error preserves a readable account on the original chain', async () => {
+  const view = await openWallet({ remembered: true });
+  view.changeChain(wanted);
+  await view.flush();
+  const session = view.getWalletSession();
+  view.steps.length = 0;
+  await view.recheckWalletAuthorization(session);
+  assert.equal(view.getWalletSession(), session);
+  assert.match(view.label.textContent, /0xaaaa/);
+  assert.deepEqual(view.steps, ['eth_accounts', 'eth_chainId']);
+});
+
+test('a signing error requires explicit reconnect after verified loss of access', async () => {
   const view = await openWallet({ remembered: true });
   const previous = view.getWalletSession();
   view.changeChain(wanted);
   await view.flush();
-  view.requireWalletReconnect(previous);
+  await view.recheckWalletAuthorization(previous);
   assert.equal(view.getWalletSession().account, account);
-  view.requireWalletReconnect(view.getWalletSession());
+  view.setAccounts([]);
+  assert.equal(await view.recheckWalletAuthorization(view.getWalletSession()), 'accessLost');
   assert.equal(view.getWalletSession().account, '');
   assert.equal(view.label.textContent, 'Reconnect Wallet');
   assert.match(view.status.textContent, /authorization is unavailable/);
@@ -266,4 +280,24 @@ test('an authorization error requires explicit reconnect and ignores stale sessi
   await view.connect();
   assert.equal(view.getWalletSession().account, account);
   assert.equal(view.steps.filter(method => method === 'eth_requestAccounts').length, 1);
+});
+
+test('a delayed authorization check cannot replace a newer account and chain session', async () => {
+  let response;
+  const view = await openWallet({ remembered: true, accountRead: accounts => response ?? accounts });
+  view.changeChain(wanted);
+  await view.flush();
+  const late = Promise.withResolvers();
+  response = late.promise;
+  const check = view.recheckWalletAuthorization(view.getWalletSession());
+  await view.flush();
+  response = null;
+  const next = '0x' + 'b'.repeat(40);
+  view.changeAccounts([next]);
+  view.changeChain('0x1');
+  await view.flush();
+  late.resolve([]);
+  await check;
+  assert.equal(view.getWalletSession().account, next);
+  assert.equal(view.getWalletSession().chainId, '0x1');
 });

@@ -3,6 +3,7 @@ import { localRegistry, walletNetworkMode } from './registry.local.js';
 let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
 const sessionEvents = new EventTarget();
 class WalletRefreshInterruptedError extends Error {}
+let recheckAuthorization;
 
 export function getWalletSession() {
   return walletSession;
@@ -14,8 +15,8 @@ export function onWalletSessionChange(listener) {
   return () => sessionEvents.removeEventListener('change', handler);
 }
 
-export function requireWalletReconnect(session) {
-  if (walletSession === session) sessionEvents.dispatchEvent(new Event('authorizationRequired'));
+export function recheckWalletAuthorization(session) {
+  if (walletSession === session && session.account && session.provider) return recheckAuthorization?.(session);
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -300,13 +301,44 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  sessionEvents.addEventListener('authorizationRequired', () => {
+  recheckAuthorization = async session => {
+    const snapshot = revision;
+    const provider = session.provider;
+    let timer;
+    let result;
+    try {
+      result = await Promise.race([
+        Promise.allSettled(['eth_accounts', 'eth_chainId'].map(method =>
+          Promise.resolve().then(() => provider.request({ method })))),
+        new Promise(resolve => { timer = setTimeout(resolve, 10000); })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!result || walletSession !== session || revision !== snapshot) return;
+    const [accounts, network] = result;
+    // Signing and account reads have separate permissions; require evidence from eth_accounts.
+    const accessLost = (accounts.status === 'fulfilled' && Array.isArray(accounts.value) && !accounts.value.length)
+      || (accounts.status === 'rejected' && errorCodes(accounts.reason).includes(4100));
+    if (accessLost) {
+      revision++;
+      accountsRequiringReconnect.add(session.account.toLowerCase());
+      account = '';
+      verified = locked = false;
+      showSession();
+      return 'accessLost';
+    }
+    const nextChain = parseChain(network.value);
+    const nextAccount = accounts.value?.[0];
+    if (!nextChain || !Array.isArray(accounts.value) || typeof nextAccount !== 'string' || !/^0x[0-9a-f]{40}$/i.test(nextAccount)) return;
+    if (nextAccount.toLowerCase() === session.account.toLowerCase() && nextChain === session.chainId) return;
     revision++;
-    if (account) accountsRequiringReconnect.add(account.toLowerCase());
-    account = '';
-    verified = locked = false;
+    account = accountsRequiringReconnect.has(nextAccount.toLowerCase()) ? '' : nextAccount;
+    verified = Boolean(account);
+    locked = false;
+    chain = nextChain;
     showSession();
-  });
+  };
 
   async function connect(provider, walletIdentity) {
     if (busy) return;

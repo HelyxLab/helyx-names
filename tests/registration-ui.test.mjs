@@ -34,7 +34,8 @@ test('registration duration and pending status stay in sync', async t => {
   let commitRequest;
   let reportStage;
   let pendingCheck;
-  let authorizationRequired = false;
+  let signingUnauthorized = false;
+  let accessLost = false;
   let verifyHash;
   let verifyReveal;
   let walletOpen = false;
@@ -84,10 +85,13 @@ test('registration duration and pending status stay in sync', async t => {
       localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
       normalizeInput, isShortNameReserved,
-      requireWalletReconnect(expected) {
+      async recheckWalletAuthorization(expected) {
         assert.equal(expected, session);
-        session = { ...session, account: '' };
-        sessionChanged();
+        if (accessLost) {
+          session = { ...session, account: '' };
+          sessionChanged();
+          return 'accessLost';
+        }
       },
       createRegistry: async () => ({ snapshot: async () => ({
         timestamp: blockTime, blockNumber: 1n, idOf: async () => 1n, available: async () => available,
@@ -128,7 +132,7 @@ test('registration duration and pending status stay in sync', async t => {
           try { await commitRequest; } finally { walletOpen = false; }
         }
         saved = { state: commitOutcome, label, numYears };
-        return { ...saved, authorizationRequired };
+        return { ...saved, signingUnauthorized, detail: signingUnauthorized ? 'Commit signing was unauthorized (4100). The submission remains unresolved.' : '' };
       },
       discardPendingRegistration: async () => {
         if (discardBusy) throw new TransactionLockBusyError();
@@ -203,19 +207,37 @@ test('registration duration and pending status stay in sync', async t => {
     session = originalSession;
   });
 
-  await t.test('commit authorization failure hides the active account while preserving the saved attempt', async () => {
+  await t.test('a signing authorization failure keeps pending recovery accessible across reload', async () => {
+    saved = { state: 'none' };
+    const page = await openPage();
+    signingUnauthorized = true;
+    commitOutcome = 'unknown';
+    await page.form.handlers.submit(event);
+    assert.ok(session.account);
+    assert.match(page.panel.children[0].textContent, /signing was unauthorized/);
+    assert.doesNotMatch(page.panel.children[0].textContent, /Reconnect Wallet/);
+    const reloaded = await openPage();
+    assert.equal(reloaded.commit.disabled, true);
+    assert.match(reloaded.panel.children[0].textContent, /Submission outcome unknown/);
+    const previousChecks = checks;
+    await find(reloaded.panel, node => node.textContent === 'Check pending commitment').handlers.click();
+    assert.equal(checks, previousChecks + 1);
+    signingUnauthorized = false;
+  });
+
+  await t.test('verified account access loss prompts reconnect while preserving the saved attempt', async () => {
     const originalSession = session;
     saved = { state: 'none' };
     const page = await openPage();
-    authorizationRequired = true;
+    signingUnauthorized = accessLost = true;
     commitOutcome = 'unknown';
     await page.form.handlers.submit(event);
     assert.equal(session.account, '');
-    assert.match(page.panel.children[0].textContent, /authorization is unavailable \(4100\).*Reconnect Wallet/);
+    assert.match(page.panel.children[0].textContent, /signing was unauthorized \(4100\).*access was lost.*Reconnect Wallet/);
     assert.equal(page.commit.disabled, true);
     assert.deepEqual({ ...saved }, { state: 'unknown', label: 'lucas', numYears: 1 });
     assert.equal(page.timers.size, 0);
-    authorizationRequired = false;
+    signingUnauthorized = accessLost = false;
     session = originalSession;
   });
 
@@ -235,6 +257,18 @@ test('registration duration and pending status stay in sync', async t => {
     await submission;
     commitRequest = null;
     assert.match(page.panel.children[0].textContent, /Commit transaction confirmed/);
+  });
+
+  await t.test('provisional Commit or Reveal shows finality pending and keeps registration controls blocked', async () => {
+    for (const state of ['finalityPending', 'revealFinalityPending']) {
+      saved = { state, label: 'lucas', numYears: 1 };
+      const page = await openPage();
+      assert.match(page.panel.children[0].textContent, /Waiting for Local Anvil/);
+      assert.equal(page.commit.disabled, true);
+      assert.equal(find(page.panel, node => node.textContent === 'Complete registration').hidden, true);
+      assert.equal(find(page.panel, node => node.textContent.startsWith('Discard')).hidden, true);
+      assert.ok(page.timers.size > 0);
+    }
   });
 
   saved = { state: 'none' };
@@ -343,7 +377,7 @@ test('registration duration and pending status stay in sync', async t => {
     assert.equal(checks, 0);
     field.value = hash;
     await form.handlers.submit(event);
-    assert.match(feedback.textContent, /reverted.*still unresolved/);
+    assert.match(feedback.textContent, /included with a revert.*still unresolved/);
     assert.equal(checks, 1);
     assert.equal(find(uncertain.panel, node => node.textContent === 'Discard invalid attempt').hidden, true);
     saved = { label: 'lucas', numYears: 1, state: 'revealUnknown' };
@@ -358,7 +392,7 @@ test('registration duration and pending status stay in sync', async t => {
     const revealForm = find(reveal.panel, node => node.id === 'commit-hash-verification');
     find(revealForm, node => node.type === 'text').value = hash;
     await revealForm.handlers.submit(event);
-    assert.match(find(revealForm, node => node.id === 'commit-hash-feedback').textContent, /confirmed.*still unresolved/);
+    assert.match(find(revealForm, node => node.id === 'commit-hash-feedback').textContent, /included successfully.*still unresolved/);
     assert.equal(checks, 1, 'Reveal verification did not use the Commit handler');
     assert.equal(find(reveal.panel, node => node.textContent === 'Complete registration').hidden, true);
     assert.equal(verifyRevealButton.hidden, false);

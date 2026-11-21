@@ -151,7 +151,7 @@ test('management recovery preserves pending status on lock contention and drops 
     button.handlers.click();
     input.value = hash;
     await form.handlers.submit({ preventDefault() {} });
-    assert.match(feedback.textContent, /confirmed.*still unresolved/);
+    assert.match(feedback.textContent, /included successfully.*still unresolved/);
     assert.equal(button.hidden, false);
   }
   assert.deepEqual(verified, operations.map(([, , operation]) => [operation, hash]));

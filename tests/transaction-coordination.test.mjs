@@ -62,7 +62,11 @@ test('coordinate real write modules across simulated tabs', async t => {
   let failSave;
   let mutateOnWalletCode;
   let tip;
-  const blockAt = tag => tag === 'latest' || tag === tip.number ? tip : tag === head.number ? head : null;
+  const successor = { number: '0x11', hash: hash('4'), parentHash: head.hash, timestamp: head.timestamp };
+  const blockAt = tag => {
+    const latest = receipt && tip === head ? successor : tip;
+    return tag === 'latest' || tag === latest.number ? latest : tag === head.number ? head : null;
+  };
   function provideSession(tab, sender) {
     const provider = { async request({ method, params }) {
       switch (method) {
@@ -273,7 +277,7 @@ test('coordinate real write modules across simulated tabs', async t => {
       assert.deepEqual(stages, ['wallet']);
       assert.equal(result.state, state);
       assert.match(result.detail, detail);
-      assert.equal(Boolean(result.authorizationRequired), name === 'unauthorized');
+      assert.equal(Boolean(result.signingUnauthorized), name === 'unauthorized');
       assert.doesNotMatch(result.detail, /PRIVATE/);
       const saved = storage.get(commitKey);
       assert.doesNotMatch(saved, /PRIVATE/);
@@ -285,6 +289,10 @@ test('coordinate real write modules across simulated tabs', async t => {
       const { commitDiscovery, ...intent } = JSON.parse(storage.get(commitKey));
       assert.deepEqual(intent, JSON.parse(saved));
       if (state === 'unknown') assert.equal(commitDiscovery.anchorBlockNumber, head.number);
+      if (name === 'unauthorized') {
+        await assert.rejects(second.submitRenewal(await quoteRenewal()), /saved registration is still pending/);
+        assert.deepEqual(JSON.parse(storage.get(commitKey)), { ...intent, commitDiscovery });
+      }
       assert.equal(prompts.length, 1);
     });
   }
@@ -312,7 +320,7 @@ test('coordinate real write modules across simulated tabs', async t => {
 
   await scenario('commit preflight reports unauthorized without opening the wallet', async () => {
     mutateOnWalletCode = () => { throw { code: -32603, data: { originalError: { code: 4100 } } }; };
-    await assert.rejects(first.submitCommitment(parameters), { code: 4100 });
+    await assert.rejects(first.submitCommitment(parameters), { code: 4100, message: /during eth_getCode.*No transaction was requested/ });
     assert.equal(JSON.parse(storage.get(commitKey)).commitState, 'prepared');
     assert.equal(prompts.length, 0);
   });
@@ -401,7 +409,7 @@ test('coordinate real write modules across simulated tabs', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     await mineCommitment();
     const { secret } = JSON.parse(storage.get(commitKey));
-    tip = { number: '0x11', hash: hash('4'), timestamp: '0x13c' };
+    tip = { ...successor, timestamp: '0x13c' };
     const quote = await first.quoteRegistration();
     const renewal = await quoteRenewal();
     const entered = Promise.withResolvers();

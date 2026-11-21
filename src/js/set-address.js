@@ -3,7 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { createRegistry, normalizeName } from './registry.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
+import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
 const addressPattern = /^0x[0-9a-f]{40}$/i;
 const hashPattern = /^0x[0-9a-f]{64}$/i;
@@ -145,15 +145,16 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   const result = await recoverOperation(budget.request, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
+  const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
   sameSession(session);
   if (state === 'pending' || state === 'unknown') {
-    const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
-    if (candidateHash !== undefined || bindNonce) {
+    const progress = settle && replacementProgress(record, result);
+    if (candidateHash !== undefined || bindNonce || progress) {
       await recheckRecovery(budget.request, record, result);
       sameSession(session);
       assertPendingRecordUnchanged(read, record);
     }
-    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
+    if (bindNonce || progress) save({ ...record, ...progress, ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) });
     return summary;
   }
   let final;
@@ -173,9 +174,14 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
     });
   }
   await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
   await recheckRecovery(budget.request, record, result);
   sameSession(session);
   assertPendingRecordUnchanged(read, record);
+  if (awaitingFinality) {
+    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
+    return { ...summary, state: 'finalityPending' };
+  }
   if (settle && !result.reviewState) localStorage.removeItem(key(context));
   return { ...summary, ...final };
 }

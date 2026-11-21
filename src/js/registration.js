@@ -4,7 +4,7 @@ import { localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
+import { createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -101,7 +101,7 @@ async function validateContext(abi, expectedContext) {
     } catch (error) {
       if (timedOut) throw new Error('Wallet verification timed out (' + method + '). Check the wallet RPC and retry.');
       if (walletErrorCodes(error).includes(4100)) {
-        throw Object.assign(new Error('Wallet authorization is unavailable. Reconnect Wallet.'), { code: 4100 });
+        throw Object.assign(new Error('Wallet authorization check failed (4100) during ' + method + '. No transaction was requested.'), { code: 4100 });
       }
       throw new Error('Wallet could not verify Local Anvil (' + method + '). Check the wallet RPC and retry.');
     } finally {
@@ -224,7 +224,7 @@ function commitFailureDetail(failure, rejected) {
   const messages = {
     '-32002': 'The wallet already has a request pending. Open it to check the request.',
     '-32602': 'The wallet reported invalid transaction parameters.',
-    4100: 'The wallet reported that this request was unauthorized.',
+    4100: 'The wallet reported that Commit signing was unauthorized. The submission remains unresolved.',
     4200: 'The wallet does not support this request.',
     '-32601': 'The wallet does not support this request.'
   };
@@ -245,6 +245,7 @@ function validateRecord(record, context) {
       + Number(Object.hasOwn(record, 'commitNonceVerified')) + Number(Object.hasOwn(record, 'commitHistory'))
       + Number(Object.hasOwn(record, 'commitFailure'))
       + Number(Object.hasOwn(record, 'commitDiscovery')) + Number(Object.hasOwn(record, 'commitSubmittedNonce'))
+      + Number(Object.hasOwn(record, 'replacementCursor'))
     || ![...FIELDS, ...COMMIT_FIELDS].every(key => Object.hasOwn(record, key))
     || record.schema !== 1 || record.account !== context.account || record.chainId !== CHAIN_ID
     || record.contract !== context.contract || typeof record.secret !== 'string' || !HASH.test(record.secret)
@@ -461,7 +462,7 @@ export async function submitCommitment(parameters, onStage) {
       assertPendingRecordUnchanged(storedRecord, requesting);
       save({ ...requesting, commitState: rejected ? 'rejected' : 'uncertain', commitFailure });
       return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears,
-        detail: commitFailureDetail(commitFailure, rejected), authorizationRequired: !rejected && commitFailure.includes(4100) };
+        detail: commitFailureDetail(commitFailure, rejected), signingUnauthorized: !rejected && commitFailure.includes(4100) };
     }
     assertPendingRecordUnchanged(storedRecord, requesting);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
@@ -559,11 +560,12 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     if (walletHash) result.submittedNonce = result.nonce;
     else if (submittedNonce !== undefined) result.submittedNonce = submittedNonce;
   } else {
-    result = await recoverTransaction(request, record, { ...intent, submittedNonce });
+    result = await recoverTransaction(request, record, { ...intent, submittedNonce, replacementCursor: record.replacementCursor });
   }
   const { state, hash, receipt, block } = result;
   const summary = { state, label: record.label, numYears: record.numYears, hash,
     detail: result.detail || (state === 'unknown' ? commitFailureDetail(record.commitFailure) : '') };
+  const bindNonce = settle && result.submittedNonce !== undefined && submittedNonce === undefined;
   assertSession(session);
   if (state !== 'success') {
     if (candidateHash) {
@@ -574,16 +576,17 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
       return { ...summary, state: state === 'pending' ? 'candidatePending' : 'candidateReverted' };
     }
     if (historicCandidate) return { ...summary, state: 'unknown' };
-    const bindNonce = settle && result.submittedNonce !== undefined && submittedNonce === undefined;
-    if (result.block || bindNonce) {
+    const progress = settle && replacementProgress(record, result);
+    const finalized = !block || await hasLocalFinality(request, record, block);
+    if (result.block || bindNonce || progress) {
       await recheckRecovery(request, record, result);
       assertSession(session);
     }
-    if (bindNonce) {
+    if (bindNonce || progress) {
       assertPendingRecordUnchanged(storedRecord, record);
-      save({ ...record, commitSubmittedNonce: result.submittedNonce });
+      save({ ...record, ...progress, ...(bindNonce ? { commitSubmittedNonce: result.submittedNonce } : {}) });
     }
-    return Object.freeze(summary);
+    return finalized ? Object.freeze(summary) : { ...summary, state: 'finalityPending' };
   }
   if (!Array.isArray(receipt.logs)) throw new Error('Invalid commitment receipt logs.');
   const matches = receipt.logs.filter(log => log.address?.toLowerCase() === record.contract
@@ -592,6 +595,13 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   if (matches.length !== 1 || !/^0x[0-9a-f]{64}$/i.test(matches[0].data)) throw new Error('Matching commitment event missing.');
   if (!QUANTITY.test(block.timestamp) || BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) {
     throw new Error('Invalid commitment event deadline.');
+  }
+  if (!await hasLocalFinality(request, record, block)) {
+    await recheckRecovery(request, record, result);
+    assertSession(session);
+    assertPendingRecordUnchanged(storedRecord, record);
+    if (bindNonce) save({ ...record, commitSubmittedNonce: result.submittedNonce });
+    return { ...summary, state: 'finalityPending' };
   }
   if (inspectOnly) {
     // The commit consumed its nonce. Reveal readiness is checked separately on demand.
@@ -602,6 +612,10 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   }
   const latest = await request('eth_getBlockByNumber', ['latest', false]);
   const live = await checkLiveCommitment(record, abi, latest, receipt.blockNumber, accountTopic, hash, request);
+  const last = live.history.last;
+  const finalized = live.state === 'expired' ? await hasLocalFinalizedTimestamp(request, record, latest, live.expires)
+    : live.state === 'historyPending' || last.blockHash === block.hash
+      || await hasLocalFinality(request, record, { number: last.blockNumber, hash: last.blockHash });
   const current = await budget.read(8, validateRegistrationContext);
   await recheckRecovery(request, record, result);
   await verifyRecoveryAnchor(request, live.history);
@@ -615,10 +629,11 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     delete recovered.commitNonceVerified;
     delete recovered.commitFailure;
     delete recovered.commitDiscovery;
+    delete recovered.replacementCursor;
     save(recovered);
   }
   const { expires } = live;
-  return Object.freeze({ ...summary, state: live.state,
+  return Object.freeze({ ...summary, state: finalized ? live.state : 'finalityPending',
     revealRejected: record.reveal?.state === 'rejected',
     ...(expires === null ? {} : { expires: expires.toString(), revealAfter: (expires - 86400n + 60n).toString() }),
     blockTimestamp: BigInt(latest.timestamp).toString(),
@@ -900,27 +915,36 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   await verifyRuntimeCode(record, abi, request);
   const result = await recoverOperation(request, signingContext, {
     hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
-    submittedNonce: record.reveal.submittedNonce, input: registrationInput(record, abi), value: record.reveal.price
+    submittedNonce: record.reveal.submittedNonce, replacementCursor: record.reveal.replacementCursor,
+    input: registrationInput(record, abi), value: record.reveal.price
   }, candidateHash);
   const { state, hash, receipt, block } = result;
   const summary = { label: record.label, numYears: record.numYears, hash, detail: result.detail };
+  const bindNonce = settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified;
+  function retainProvisionalReveal() {
+    if (bindNonce) save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
+    return { ...summary, state: 'revealFinalityPending' };
+  }
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    const bindNonce = settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified;
-    if (candidateHash !== undefined || bindNonce) {
+    const progress = settle && replacementProgress(record.reveal, result);
+    if (candidateHash !== undefined || bindNonce || progress) {
       await verifyRecoveryAnchor(request, record);
       await recheckRecovery(request, signingContext, result);
       assertSession(session);
       assertPendingRecordUnchanged(storedRecord, record);
     }
-    if (bindNonce) save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
+    if (bindNonce || progress) save({ ...record, reveal: { ...record.reveal, ...progress,
+      ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) } });
     return { ...summary, state: result.reviewState ?? (state === 'pending' ? 'revealPending' : 'revealUnknown') };
   }
   if (state !== 'success') {
+    const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, signingContext, block);
     await verifyRecoveryAnchor(request, record);
     await recheckRecovery(request, signingContext, result);
     assertSession(session);
     assertPendingRecordUnchanged(storedRecord, record);
+    if (awaitingFinality) return retainProvisionalReveal();
     if (settle && !result.reviewState) save({ ...record, reveal: null, revealTxHash: null });
     return { ...summary, state: result.reviewState ?? (state === 'reverted' ? 'revealReverted' : 'revealCancelled') };
   }
@@ -943,10 +967,12 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
     return { owner, resolved, expiry: expiry.toString() };
   });
   await budget.read(8, validateRegistrationContext);
+  const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, signingContext, block);
   await verifyRecoveryAnchor(request, record);
   await recheckRecovery(request, signingContext, result);
   assertSession(session);
   assertPendingRecordUnchanged(storedRecord, record);
+  if (awaitingFinality) return retainProvisionalReveal();
   if (settle && !result.reviewState) {
     try { localStorage.removeItem(storageKey(record)); } catch { throw new Error('Registration confirmed; secret cleanup failed. Check status again.'); }
   }

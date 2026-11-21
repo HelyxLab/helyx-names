@@ -98,7 +98,8 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
           if (failure === 'version') state.version++;
           return '0x';
         case 'eth_getBlockByNumber': return {
-          number: params[0] === 'latest' ? '0x11' : params[0], hash: blockHash,
+          number: params[0] === 'latest' ? '0x12' : params[0],
+          hash: ['latest', '0x12'].includes(params[0]) ? hashOf('3') : blockHash, parentHash: blockHash,
           timestamp: '0x' + state.now.toString(16), transactions: mined && transaction ? [transaction] : []
         };
         case 'eth_getTransactionByHash': return transaction;

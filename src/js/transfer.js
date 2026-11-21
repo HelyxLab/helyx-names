@@ -4,7 +4,7 @@ import { createRegistry } from './registry.js';
 import { keccak_256 } from './vendor/keccak256.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
-import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
+import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -176,15 +176,16 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   const result = await recoverOperation(budget.request, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
+  const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
   assertSession(session);
   if (state === 'pending' || state === 'unknown') {
-    const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
-    if (candidateHash !== undefined || bindNonce) {
+    const progress = settle && replacementProgress(record, result);
+    if (candidateHash !== undefined || bindNonce || progress) {
       await recheckRecovery(budget.request, record, result);
       assertSession(session);
       assertPendingRecordUnchanged(read, record);
     }
-    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
+    if (bindNonce || progress) save({ ...record, ...progress, ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) });
     return summary;
   }
   const topics = [abi.topic, '0x' + addressWord(record.account), '0x' + addressWord(record.recipient), record.tokenId];
@@ -205,9 +206,14 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
     });
   }
   await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
   await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
+  if (awaitingFinality) {
+    if (bindNonce) save({ ...record, submittedNonce: result.submittedNonce });
+    return { ...summary, state: 'finalityPending' };
+  }
   if (settle && !result.reviewState) localStorage.removeItem(key(record));
   return { ...summary, ...final };
 }

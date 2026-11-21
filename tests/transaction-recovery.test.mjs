@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { createRecoveryBudget } from '../src/js/transaction-recovery.js';
+import { createRecoveryBudget, hasLocalFinality } from '../src/js/transaction-recovery.js';
 import { localRegistry } from '../src/js/registry.local.js';
 
 const source = new URL('../src/js/', import.meta.url);
@@ -26,6 +26,11 @@ const params = { label: 'lucas', numYears: 1 };
 const labelData = word(5) + '6c75636173'.padEnd(64, '0');
 const modules = ['registration', 'set-address', 'renewal', 'transfer', 'registry',
   'transaction-coordination', 'transaction-recovery'];
+
+test('Local Anvil finality policy does not evaluate Genesis L1', async () => {
+  assert.equal(await hasLocalFinality(() => assert.fail('Production finality must stay disabled'),
+    { chainId: '0x1d' }, { number: '0x10', hash: hashOf('1') }), false);
+});
 
 test('canonical recovery across the real write modules', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'helyx-recovery-'));
@@ -145,7 +150,7 @@ test('canonical recovery across the real write modules', async t => {
     }
     return assert.fail('Unexpected operation ' + selector);
   }
-  function mine(original, { replacement = true, status = '0x1', changes, event = true, gasUsed } = {}) {
+  function mine(original, { replacement = true, status = '0x1', changes, event = true, gasUsed, finalize = true } = {}) {
     const hash = replacement ? '0x' + word(nextHash++) : original.hash;
     const block = advance();
     const tx = { ...original, ...changes, hash, blockHash: block.hash, blockNumber: block.number };
@@ -154,6 +159,7 @@ test('canonical recovery across the real write modules', async t => {
     if (tx.from === account && BigInt(tx.nonce) >= minedNonce) minedNonce = BigInt(tx.nonce) + 1n;
     receipts.set(hash, { transactionHash: hash, blockHash: block.hash, blockNumber: block.number,
       from: tx.from, to: tx.to, status, gasUsed, logs: event && status === '0x1' ? [eventFor(tx, block)] : [] });
+    if (finalize) advance(0n);
     return tx;
   }
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -228,6 +234,77 @@ test('canonical recovery across the real write modules', async t => {
     ['Transfer', async () => first.submitTransfer(await first.quoteTransfer(params.label, recipient)),
       () => second.recoverTransfer(), 'pending', 'success']
   ];
+
+  for (const [name, submit, recover, , confirmed] of operations) {
+    await scenario(name + ' keeps an included operation and blocks other writes until finality', async () => {
+      await submit();
+      const tx = mine(sends.at(-1), { replacement: false, finalize: false });
+      const [key] = storage.keys();
+      const waiting = name === 'reveal' ? 'revealFinalityPending' : 'finalityPending';
+      assert.equal((await recover()).state, waiting);
+      const saved = JSON.parse(storage.get(key));
+      assert.equal((name === 'reveal' ? saved.reveal.submittedNonce : saved.commitSubmittedNonce ?? saved.submittedNonce), tx.nonce);
+      if (name === 'commit' || name === 'reveal') {
+        assert.ok(saved.secret);
+        const quote = await second.quoteRenewal(params);
+        await assert.rejects(second.submitRenewal(quote), /saved registration is still pending/);
+      } else {
+        await assert.rejects(second.submitCommitment(params), /still pending or unresolved/);
+      }
+      advance();
+      assert.equal((await recover()).state, confirmed);
+      assert.equal(storage.has(key), name === 'commit');
+      assert.equal(sends.length, name === 'reveal' ? 2 : 1);
+    });
+  }
+
+  for (const operation of ['reveal', 'Renew', 'cancellation']) {
+    await scenario(operation + ' retains recovery evidence after provisional inclusion is displaced', async () => {
+      const [, submit, recover, pending, confirmed] = operations.find(([name]) => name === (operation === 'reveal' ? 'reveal' : 'Renew'));
+      await submit();
+      const original = sends.at(-1);
+      const priorExpiry = expiry;
+      const cancellation = operation === 'cancellation';
+      mine(original, cancellation
+        ? { changes: { to: account, input: '0x', value: '0x0' }, event: false, gasUsed: '0x5208', finalize: false }
+        : { replacement: false, finalize: false });
+      assert.equal((await recover()).state, operation === 'reveal' ? 'revealFinalityPending' : 'finalityPending');
+      const saved = [...storage.entries()];
+      blocks.pop();
+      advance().hash = hashOf('f');
+      minedNonce = BigInt(original.nonce);
+      expiry = priorExpiry;
+      assert.equal((await recover()).state, pending);
+      assert.deepEqual([...storage.entries()], saved);
+      mine(original, { replacement: false });
+      assert.equal((await recover()).state, confirmed);
+      assert.equal(storage.size, 0);
+      assert.equal(sends.length, operation === 'reveal' ? 2 : 1);
+    });
+  }
+
+  await scenario('a legacy renewal with inconsistent or unavailable successor data remains pending', async () => {
+    await renew();
+    const [key] = storage.keys();
+    const legacy = JSON.parse(storage.get(key));
+    delete legacy.submittedNonce;
+    storage.set(key, JSON.stringify(legacy));
+    mine(sends.at(-1), { status: '0x0', replacement: false, finalize: false });
+    assert.equal((await second.recoverRenewal()).state, 'finalityPending');
+    const child = advance();
+    rpcHook = (method, [height]) => {
+      if (method === 'eth_getBlockByNumber' && height === child.number) throw new Error('Finality RPC unavailable');
+    };
+    assert.equal((await second.recoverRenewal()).state, 'finalityPending');
+    rpcHook = null;
+    const parent = child.parentHash;
+    child.parentHash = hashOf('f');
+    assert.equal((await second.recoverRenewal()).state, 'finalityPending');
+    assert.ok(storage.has(key));
+    child.parentHash = parent;
+    assert.equal((await second.recoverRenewal()).state, 'reverted');
+    assert.equal(storage.size, 0);
+  });
 
   function holdWalletResponse(operation) {
     const entered = Promise.withResolvers();
@@ -427,10 +504,14 @@ test('canonical recovery across the real write modules', async t => {
       const wrongNonce = mine(original, { changes: { nonce: hex(BigInt(original.nonce) - 1n) }, status: '0x0' });
       await assert.rejects(verify(wrongNonce.hash), /does not match the saved intent/);
       assert.deepEqual([...storage.values()], [saved]);
+      for (let index = 0; index < 12; index++) advance();
       const replacement = mine(original);
       txs.delete(original.hash);
       for (let index = 0; index < 17; index++) advance();
       assert.match((await recover()).state, /unknown/i);
+      rpcHook = (method, [, full]) => {
+        if (method === 'eth_getBlockByNumber') assert.equal(full, false, 'manual verification skips the historical scan');
+      };
       const result = await verify(replacement.hash);
       assert.equal(result.state, confirmed);
       assert.equal(result.hash, replacement.hash);
@@ -501,7 +582,7 @@ test('canonical recovery across the real write modules', async t => {
     await assert.rejects(second.recoverRenewal(original.hash + '\n'), /64 hexadecimal digits/);
     await assert.rejects(second.recoverRenewal(cancellation.hash), /does not match the saved intent/);
     await assert.rejects(second.recoverRenewal(hashOf('f')), /was not found/);
-    const mined = mine(original);
+    const mined = mine(original, { finalize: false });
     rpcHook = method => { if (method === 'eth_getTransactionReceipt') throw new Error('RPC unavailable'); };
     await assert.rejects(second.recoverRenewal(mined.hash), /RPC unavailable/);
     rpcHook = null;
@@ -734,7 +815,7 @@ test('canonical recovery across the real write modules', async t => {
   await scenario('automatic discovery rejects an orphan receipt and keeps the original attempt', async () => {
     const original = await uncertainCommit();
     const saved = registration();
-    const mined = mine(original);
+    const mined = mine(original, { finalize: false });
     const orphan = blocks.pop();
     nextHash++;
     assert.notEqual(advance().hash, orphan.hash);
@@ -868,7 +949,7 @@ test('canonical recovery across the real write modules', async t => {
     rpcHook = method => { if (method === 'eth_getTransactionReceipt') throw new Error('RPC failure'); };
     await assert.rejects(second.verifyCommitmentTransaction(tx.hash), /RPC unavailable/);
     rpcHook = null;
-    const mined = mine(tx, { replacement: false, event: false });
+    const mined = mine(tx, { replacement: false, event: false, finalize: false });
     await assert.rejects(second.verifyCommitmentTransaction(mined.hash), /Matching commitment event missing/);
     const orphan = blocks.pop();
     nextHash++;
@@ -1018,7 +1099,9 @@ test('canonical recovery across the real write modules', async t => {
       minedNonce = 2n; // An advanced nonce alone cannot settle the intent.
       const saved = [...storage.values()][0];
       assert.equal((await second.recoverRenewal()).state, 'unknown');
-      assert.deepEqual([...storage.values()], [saved]);
+      const [{ replacementCursor, ...intent }] = [...storage.values()].map(JSON.parse);
+      assert.deepEqual(intent, JSON.parse(saved));
+      if (replacementCursor) assert.ok(['from', 'nonce'].includes(field));
     });
   }
 
@@ -1039,28 +1122,150 @@ test('canonical recovery across the real write modules', async t => {
     await assert.rejects(second.recoverRenewal(), /Matching NameRenewed event missing/);
     assert.deepEqual([...storage.values()], [saved]);
     const receipt = receipts.get(replacement.hash);
-    receipt.logs = [eventFor(replacement, head())];
+    receipt.logs = [eventFor(replacement, blockFor(replacement.blockNumber))];
     assert.equal((await second.recoverRenewal()).hash, replacement.hash);
     assert.equal(logReads, 0, 'discovery inspects canonical transactions and their receipts');
   });
 
-  await scenario('RPC failure and the block cap preserve the saved intent', async () => {
+  await scenario('verified-nonce search resumes across reload and finds a replacement more than 16 blocks old', async () => {
     await renew();
     const original = sends.at(-1);
-    const saved = [...storage.values()][0];
+    const [key] = storage.keys();
+    txs.delete(original.hash);
+    for (let index = 0; index < 24; index++) advance();
+    const replacement = mine(original);
+    for (let index = 0; index < 17; index++) advance();
+    const reads = [];
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber' && full) reads.push(BigInt(tag));
+    };
+    const firstBatch = await second.recoverRenewal();
+    assert.equal(firstBatch.state, 'unknown');
+    assert.match(firstBatch.detail, /through block 27.*remains unresolved/);
+    assert.equal(reads.length, 12);
+    assert.equal(reads[0], 16n);
+    const saved = JSON.parse(storage.get(key));
+    assert.deepEqual(saved.replacementCursor, { hash: original.hash, nonce: original.nonce,
+      blockNumber: hex(27), blockHash: blockFor(hex(27)).hash });
+    await assert.rejects(second.submitCommitment(params), /saved renewal is still pending/);
+    assert.deepEqual(JSON.parse(storage.get(key)), saved);
+    const reloaded = await openTab('reloaded-replacement');
+    sessions.set('reloaded-replacement', sessions.get('second'));
+    reads.length = 0;
+    assert.match((await reloaded.recoverRenewal()).detail, /through block 39/);
+    assert.equal(reads.length, 12);
+    assert.equal(reads[0], 28n);
+    assert.equal(JSON.parse(storage.get(key)).hash, original.hash);
+    const settled = await reloaded.recoverRenewal();
+    assert.equal(settled.hash, replacement.hash);
+    assert.equal(settled.state, 'success');
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a displaced replacement cursor restarts from the signing anchor', async () => {
+    await renew();
+    const original = sends.at(-1);
+    const [key] = storage.keys();
+    txs.delete(original.hash);
+    for (let index = 0; index < 13; index++) advance();
+    const priorExpiry = expiry;
     mine(original);
-    for (let index = 0; index < 16; index++) advance();
-    let scanned = 0;
-    rpcHook = (method, [, full]) => {
-      if (method === 'eth_getBlockByNumber' && full) scanned++;
+    await second.recoverRenewal();
+    const cursor = JSON.parse(storage.get(key)).replacementCursor;
+    const oldAnchor = blocks[0];
+    blocks = [oldAnchor];
+    expiry = priorExpiry;
+    const replacement = mine(original);
+    while (BigInt(head().number) <= BigInt(cursor.blockNumber)) advance();
+    assert.notEqual(blockFor(cursor.blockNumber).hash, cursor.blockHash);
+    assert.deepEqual(blocks[0], oldAnchor);
+    assert.equal((await second.recoverRenewal()).hash, replacement.hash);
+    assert.equal(storage.size, 0);
+  });
+
+  for (const [name, submit, recover, , confirmed] of operations.slice(0, 2)) {
+    await scenario(name + ' resumes the replacement search without changing its saved secret or wallet hash', async () => {
+      await submit();
+      const original = sends.at(-1);
+      const { secret } = registration();
+      txs.delete(original.hash);
+      for (let index = 0; index < 13; index++) advance();
+      const replacement = mine(original);
+      assert.match((await recover()).detail, /through block/);
+      const saved = registration();
+      assert.equal(saved.secret, secret);
+      if (name === 'commit') {
+        assert.equal(saved.commitTxHash, original.hash);
+        assert.equal(saved.replacementCursor.hash, original.hash);
+      } else {
+        assert.equal(saved.revealTxHash, original.hash);
+        assert.equal(saved.reveal.replacementCursor.hash, original.hash);
+      }
+      const result = await recover();
+      assert.equal(result.hash, replacement.hash);
+      assert.equal(result.state, confirmed);
+      if (name === 'commit') assert.equal(registration().replacementCursor, undefined);
+      else assert.equal(storage.size, 0);
+      assert.equal(sends.length, name === 'reveal' ? 2 : 1);
+    });
+  }
+
+  await scenario('pruned data, rate limiting and invalid parent links do not advance the replacement cursor', async () => {
+    await renew();
+    const original = sends.at(-1);
+    txs.delete(original.hash);
+    for (let index = 0; index < 15; index++) advance();
+    const replacement = mine(original, { finalize: false });
+    await second.recoverRenewal();
+    const saved = [...storage.values()][0];
+    const next = blockFor(hex(28));
+    const index = blocks.indexOf(next);
+    blocks.splice(index, 1);
+    assert.match((await second.recoverRenewal()).detail, /search paused/);
+    blocks.splice(index, 0, next);
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber' && tag === next.number && full) throw new Error('Rate limited (429)');
     };
-    assert.equal((await second.recoverRenewal()).state, 'pending');
-    assert.equal(scanned, 16);
-    rpcHook = (method, [, full]) => {
-      if (method === 'eth_getBlockByNumber' && full) throw new Error('RPC unavailable');
-    };
-    await assert.rejects(second.recoverRenewal(), /RPC unavailable/);
+    assert.match((await second.recoverRenewal()).detail, /search paused/);
+    rpcHook = null;
+    const parent = next.parentHash;
+    next.parentHash = hashOf('f');
+    assert.match((await second.recoverRenewal()).detail, /search paused/);
+    next.parentHash = parent;
     assert.deepEqual([...storage.values()], [saved]);
+    assert.equal((await second.recoverRenewal()).state, 'finalityPending');
+    assert.deepEqual([...storage.values()], [saved]);
+    await assert.rejects(second.submitCommitment(params), /still pending or unresolved/);
+    advance();
+    assert.equal((await second.recoverRenewal()).hash, replacement.hash);
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('duplicate candidates at a verified nonce cannot settle or advance the search', async () => {
+    await renew();
+    const original = sends.at(-1);
+    txs.delete(original.hash);
+    const replacement = mine(original);
+    blockFor(replacement.blockNumber).transactions.push({ ...replacement });
+    const saved = [...storage.values()];
+    assert.match((await second.recoverRenewal()).detail, /Conflicting transactions/);
+    assert.deepEqual([...storage.values()], saved);
+    await assert.rejects(second.submitCommitment(params), /still pending or unresolved/);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a wallet hash that never established a submitted nonce cannot start a historical scan', async () => {
+    walletResponse = tx => { txs.delete(tx.hash); return tx.hash; };
+    assert.equal((await renew()).state, 'unknown');
+    mine(sends.at(-1));
+    const saved = [...storage.values()];
+    rpcHook = (method, [, full]) => {
+      if (method === 'eth_getBlockByNumber') assert.equal(full, false);
+    };
+    assert.match((await second.recoverRenewal()).detail, /submitted nonce could not be verified/);
+    assert.deepEqual([...storage.values()], saved);
   });
 
   await scenario('immediate reveal recovery rejects a same-chain reset and retains the secret', async () => {
