@@ -4,13 +4,14 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { localRegistry } from '../src/js/registry.local.js';
 import { normalizeName } from '../src/js/registry.js';
-import { pendingOperationKey } from '../src/js/transaction-coordination.js';
+import { pendingOperationKey, TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
 const source = readFileSync(new URL('../src/js/primary-name-ui.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replace(/^export /gm, '') + '\nbindPrimaryName();';
 const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const account = '0x' + 'a'.repeat(40);
 const other = '0x' + 'b'.repeat(40);
+const hash = '0x' + '1'.repeat(64);
 const loaded = () => new Promise(resolve => setImmediate(resolve));
 
 class Element {
@@ -47,7 +48,7 @@ function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending 
     clearPrimary: () => ({ state: 'success' })
   };
   const refresh = runInNewContext(source, {
-    document, window, AbortController, normalizeName, pendingOperationKey,
+    document, window, AbortController, normalizeName, pendingOperationKey, setTimeout, clearTimeout,
     localRegistry: { ...localRegistry, abiVersion }, walletNetworkMode: mode,
     getWalletSession: () => session, onWalletSessionChange: callback => { onChange = callback; },
     async createRegistry(options) {
@@ -243,4 +244,179 @@ test('a relevant local write or cross-tab update refreshes verified state', asyn
   await loaded();
   assert.match(view.node('status').textContent, /pending confirmation/);
   assert.equal(view.node('clear').disabled, true);
+});
+
+for (const action of ['set', 'clear']) {
+  test(`${action} confirms automatically after recovery verifies finality`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const before = action === 'set' ? 'helyx.gl1' : 'another.gl1';
+    const after = action === 'set' ? 'another.gl1' : '';
+    const view = open({ name: before });
+    await loaded();
+    view.controls.setPrimary = view.controls.clearPrimary = () => ({ state: 'pending', hash });
+    if (action === 'set') await view.submit('another.gl1');
+    else await view.node('clear').handlers.click();
+    assert.match(view.node('status').textContent, /pending confirmation/);
+    assert.equal(view.node('check').disabled, false);
+
+    const afterSubmit = view.calls.length;
+    view.controls.read = () => after;
+    view.controls.recover = () => ({ state: 'finalityPending', hash });
+    t.mock.timers.tick(2999);
+    assert.equal(view.calls.length, afterSubmit);
+    t.mock.timers.tick(1);
+    await loaded();
+    assert.deepEqual(view.calls.slice(afterSubmit), [['recover']]);
+    assert.match(view.node('status').textContent, /Waiting for Local Anvil finality/);
+    assert.equal(view.node('value').textContent, before);
+    assert.equal(view.node('set').disabled, true);
+    assert.equal(view.node('clear').disabled, true);
+
+    view.controls.recover = () => ({ state: 'success', hash });
+    t.mock.timers.tick(6000);
+    await loaded();
+    assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
+    assert.equal(view.node('value').textContent, after || 'No primary name selected.');
+    assert.equal(view.node('value').attributes.has('data-has-name'), Boolean(after));
+    assert.equal(view.node('clear').disabled, !after);
+    assert.equal(view.node('input').value, '');
+    t.mock.timers.tick(60000);
+    await loaded();
+    assert.deepEqual(view.calls.slice(afterSubmit), [['recover'], ['recover'], ['verify'], ['read', account]]);
+    assert.equal(view.calls.filter(([kind]) => kind === 'set' || kind === 'clear').length, 1);
+  });
+}
+
+test('lock contention and RPC errors back off and leave exhausted recovery manual', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = open();
+  await loaded();
+  view.controls.setPrimary = () => ({ state: 'unknown', hash });
+  await view.submit('another');
+  const afterSubmit = view.calls.length;
+  const outcomes = [new TransactionLockBusyError(), new Error('private RPC diagnostics')];
+  view.controls.recover = () => {
+    if (outcomes.length) throw outcomes.shift();
+    return { state: 'pending', hash };
+  };
+  for (const [index, delay] of [3000, 6000, 12000, 12000].entries()) {
+    t.mock.timers.tick(delay - 1);
+    assert.equal(view.calls.length, afterSubmit + index);
+    t.mock.timers.tick(1);
+    await loaded();
+    assert.equal(view.calls.length, afterSubmit + index + 1);
+    assert.doesNotMatch(view.node('status').textContent, /confirmed|private/);
+  }
+  assert.match(view.node('status').textContent, /pending confirmation.*Automatic checks stopped.*Check Status/);
+  t.mock.timers.tick(60000);
+  assert.equal(view.calls.length, afterSubmit + 4);
+  assert.equal(view.node('set').disabled, true);
+  assert.equal(view.node('check').disabled, false);
+  view.controls.recover = () => ({ state: 'success', hash });
+  view.controls.read = () => 'another.gl1';
+  await view.node('check').handlers.click();
+  assert.equal(view.node('value').textContent, 'another.gl1');
+  assert.equal(view.node('set').disabled, false);
+  assert.equal(view.calls.filter(([kind]) => kind === 'set').length, 1);
+});
+
+test('manual checks and browser events share the monitor without overlapping recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = open();
+  await loaded();
+  view.controls.clearPrimary = () => ({ state: 'finalityPending', hash });
+  await view.node('clear').handlers.click();
+  const delayed = Promise.withResolvers();
+  view.controls.recover = () => delayed.promise;
+  const manual = view.node('check').handlers.click();
+  await loaded();
+  const during = view.calls.length;
+  t.mock.timers.tick(60000);
+  await view.node('check').handlers.click();
+  view.document.handlers.visibilitychange();
+  view.window.handlers.storage({ key: pendingOperationKey('primaryName', {
+    account, contract: localRegistry.address.toLowerCase()
+  }), storageArea: view.window.localStorage });
+  assert.equal(view.calls.length, during);
+
+  delayed.resolve({ state: 'pending', hash });
+  await manual;
+  view.document.visibilityState = 'hidden';
+  view.document.handlers.visibilitychange();
+  t.mock.timers.tick(60000);
+  assert.equal(view.calls.length, during);
+  view.document.visibilityState = 'visible';
+  view.document.handlers.visibilitychange();
+  view.document.handlers.visibilitychange();
+  view.controls.recover = () => ({ state: 'none' });
+  view.controls.read = () => '';
+  t.mock.timers.tick(3000);
+  await loaded();
+  assert.deepEqual(view.calls.slice(during), [['recover'], ['verify'], ['read', account]]);
+  assert.equal(view.node('status').textContent, '');
+  assert.equal(view.node('value').textContent, 'No primary name selected.');
+  t.mock.timers.tick(60000);
+  assert.equal(view.calls.length, during + 3);
+});
+
+test('an obsolete automatic check cannot update the next wallet or overlap its recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = open();
+  await loaded();
+  view.controls.clearPrimary = () => ({ state: 'pending', hash });
+  await view.node('clear').handlers.click();
+  const delayed = Promise.withResolvers();
+  view.controls.recover = () => delayed.promise;
+  t.mock.timers.tick(3000);
+  const beforeSwitch = view.calls.length;
+  view.controls.read = () => 'other.gl1';
+  view.controls.recover = () => ({ state: 'none' });
+  const next = view.switchWallet({ account: other, chainId: '0x7a69' });
+  await loaded();
+  assert.deepEqual(view.calls.slice(beforeSwitch), [['verify'], ['read', other]]);
+  delayed.resolve({ state: 'success', hash });
+  await next;
+  t.mock.timers.tick(60000);
+  await loaded();
+  assert.deepEqual(view.calls.slice(beforeSwitch), [['verify'], ['read', other], ['recover']]);
+  assert.equal(view.node('value').textContent, 'other.gl1');
+  assert.equal(view.node('status').textContent, '');
+});
+
+test('network switches, disconnects and page exit cancel scheduled verification', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const leave of [
+    view => view.switchWallet({ account, chainId: '0x1d' }),
+    view => view.switchWallet({ account: '', chainId: '0x7a69' }),
+    view => view.window.handlers.pagehide()
+  ]) {
+    const view = open();
+    await loaded();
+    view.controls.setPrimary = () => ({ state: 'pending', hash });
+    await view.submit('another');
+    await leave(view);
+    const afterLeave = view.calls.length;
+    view.document.handlers.visibilitychange();
+    t.mock.timers.tick(60000);
+    await loaded();
+    assert.equal(view.calls.length, afterLeave);
+    assert.equal(view.node('status').textContent, '');
+    assert.equal(view.node('check').disabled, true);
+  }
+});
+
+test('a wallet rejection or a hashless unknown outcome starts no timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const state of ['rejected', 'unknown']) {
+    const view = open();
+    await loaded();
+    view.controls.setPrimary = () => ({ state, hash: null });
+    await view.submit('another');
+    const afterSubmit = view.calls.length;
+    t.mock.timers.tick(60000);
+    await loaded();
+    assert.equal(view.calls.length, afterSubmit);
+    assert.equal(view.node('set').disabled, state === 'unknown');
+    assert.equal(view.node('check').disabled, false);
+  }
 });
