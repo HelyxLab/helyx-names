@@ -26,14 +26,15 @@ export function bindPrimaryName() {
   const set = document.getElementById('primary-name-set');
   const clear = document.getElementById('primary-name-clear');
   const check = document.getElementById('primary-name-check');
-  let session, lookup, busy, verified, unresolved;
+  let session, lookup, busy, verified, unresolved, primaryName;
 
   function current(view) {
     return view && view === session && view.wallet === getWalletSession();
   }
 
   function render() {
-    input.disabled = set.disabled = clear.disabled = !session || busy || !verified || unresolved;
+    input.disabled = set.disabled = !session || busy || !verified || unresolved;
+    clear.disabled = set.disabled || !primaryName;
     check.disabled = !session || busy;
   }
 
@@ -44,6 +45,7 @@ export function bindPrimaryName() {
     const request = new AbortController();
     lookup = request;
     verified = false;
+    primaryName = undefined;
     value.textContent = 'Checking your primary name…';
     render();
     let deploymentVerified = false;
@@ -54,6 +56,7 @@ export function bindPrimaryName() {
       deploymentVerified = true;
       const name = await registry.reverseResolve(view.wallet.account);
       if (!current(view) || lookup !== request) return false;
+      primaryName = name;
       value.textContent = name || 'No primary name selected.';
       verified = true;
       return true;
@@ -112,13 +115,16 @@ export function bindPrimaryName() {
     return run(() => setPrimaryName(label));
   });
   input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
-  clear.addEventListener('click', () => run(clearPrimaryName));
+  clear.addEventListener('click', () => {
+    if (!clear.disabled) return run(clearPrimaryName);
+  });
   check.addEventListener('click', checkStatus);
 
   function reset() {
     lookup?.abort();
     lookup = session = null;
     busy = verified = false;
+    primaryName = undefined;
     unresolved = true;
     input.value = status.textContent = '';
     input.removeAttribute('aria-invalid');

@@ -96,12 +96,18 @@ test('verified 5.1 displays the primary name and wires independent Set and Clear
   assert.equal(view.node('').hidden, false);
   assert.equal(view.node('value').textContent, 'helyx.gl1');
   assert.equal(view.node('set').disabled, false);
+  assert.equal(view.node('clear').disabled, false);
   assert.deepEqual(view.calls, [['verify'], ['read', account], ['recover']]);
   await view.submit('invalid.eth');
   assert.equal(view.node('input').attributes.get('aria-invalid'), 'true');
   assert.equal(view.node('input').focused, true);
   view.node('input').handlers.input();
   assert.equal(view.node('input').attributes.has('aria-invalid'), false);
+  view.controls.read = () => '';
+  await view.node('check').handlers.click();
+  assert.equal(view.node('set').disabled, false);
+  assert.equal(view.node('clear').disabled, true);
+  assert.equal(view.node('value').textContent, 'No primary name selected.');
   view.controls.setPrimary = () => {
     view.controls.read = () => 'another.gl1';
     return { state: 'success' };
@@ -110,6 +116,7 @@ test('verified 5.1 displays the primary name and wires independent Set and Clear
   assert.ok(view.calls.some(call => call[0] === 'set' && call[1] === 'another'));
   assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
   assert.equal(view.node('value').textContent, 'another.gl1');
+  assert.equal(view.node('clear').disabled, false);
   view.controls.clearPrimary = () => {
     view.controls.read = () => '';
     return { state: 'success' };
@@ -117,6 +124,11 @@ test('verified 5.1 displays the primary name and wires independent Set and Clear
   await view.node('clear').handlers.click();
   assert.deepEqual(view.calls.slice(-3), [['clear'], ['verify'], ['read', account]]);
   assert.equal(view.node('value').textContent, 'No primary name selected.');
+  assert.equal(view.node('clear').disabled, true);
+  assert.equal(view.node('set').disabled, false);
+  const afterClear = view.calls.length;
+  await view.node('clear').handlers.click();
+  assert.equal(view.calls.length, afterClear);
 });
 
 test('reload and explicit status checks keep pending, unknown and finality outcomes distinct', async () => {
@@ -138,6 +150,7 @@ test('reload and explicit status checks keep pending, unknown and finality outco
     assert.doesNotMatch(view.node('status').textContent, /private/);
   }
   assert.equal(view.node('set').disabled, false);
+  assert.equal(view.node('clear').disabled, true);
   view.controls.setPrimary = () => ({ state: 'rejected' });
   await view.submit('another');
   assert.match(view.node('status').textContent, /declined/);
@@ -162,6 +175,7 @@ test('an account or network change discards stale reads and transaction results'
   delayed.resolve('stale.gl1');
   await previous;
   assert.equal(view.node('value').textContent, 'other.gl1');
+  assert.equal(view.node('clear').disabled, false);
   const transaction = Promise.withResolvers();
   view.controls.clearPrimary = () => transaction.promise;
   const clear = view.node('clear').handlers.click();
@@ -171,7 +185,12 @@ test('an account or network change discards stale reads and transaction results'
   assert.equal(view.node('status').textContent, '');
   assert.match(view.node('value').textContent, /Local Anvil wallet/);
   assert.equal(view.node('set').disabled, true);
+  assert.equal(view.node('clear').disabled, true);
   assert.equal(view.node('check').disabled, true);
+  view.controls.read = () => '';
+  await view.switchWallet({ account, chainId: '0x7a69' });
+  assert.equal(view.node('value').textContent, 'No primary name selected.');
+  assert.equal(view.node('clear').disabled, true);
 });
 
 test('read and verification errors are distinct from empty results and keep writes disabled', async () => {
@@ -182,6 +201,7 @@ test('read and verification errors are distinct from empty results and keep writ
   let recoveries = view.calls.filter(call => call[0] === 'recover').length;
   await view.node('check').handlers.click();
   assert.match(view.node('value').textContent, /Could not verify/);
+  assert.equal(view.node('clear').disabled, true);
   assert.equal(view.calls.filter(call => call[0] === 'recover').length, recoveries);
   view.controls.verify = () => {};
   view.controls.read = fail;
@@ -189,6 +209,7 @@ test('read and verification errors are distinct from empty results and keep writ
   assert.equal(view.node('value').textContent, 'Could not read the primary name.');
   assert.equal(view.calls.filter(call => call[0] === 'recover').length, ++recoveries);
   assert.equal(view.node('set').disabled, true);
+  assert.equal(view.node('clear').disabled, true);
   await view.submit('another');
   assert.equal(view.calls.filter(call => call[0] === 'set').length, 0);
   view.controls.read = () => '';
@@ -203,10 +224,18 @@ test('read and verification errors are distinct from empty results and keep writ
 test('a relevant local write or cross-tab update refreshes verified state', async () => {
   const view = open();
   await loaded();
+  assert.equal(view.node('clear').disabled, false);
+  const beforeRefresh = view.calls.length;
   view.controls.read = () => '';
   view.refresh();
   await loaded();
   assert.equal(view.node('value').textContent, 'No primary name selected.');
+  assert.equal(view.node('clear').disabled, true);
+  assert.deepEqual(view.calls.slice(beforeRefresh), [['verify'], ['read', account]]);
+  view.controls.read = () => 'helyx.gl1';
+  view.refresh();
+  await loaded();
+  assert.equal(view.node('clear').disabled, false);
   view.controls.recover = () => ({ state: 'pending' });
   view.window.handlers.storage({ key: pendingOperationKey('primaryName', {
     account, contract: localRegistry.address.toLowerCase()
