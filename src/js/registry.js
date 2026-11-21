@@ -37,17 +37,19 @@ function encodeString(value) {
   return uint(bytes.length) + hex.padEnd(Math.ceil(bytes.length / 32) * 64, '0');
 }
 
-function decodeName(value) {
+function decodeName(value, fullName = false) {
   const invalid = () => new Error('Invalid name returned by the registry.');
-  if (typeof value !== 'string' || !/^0x(?:[0-9a-f]{64}){3,4}$/i.test(value)
+  if (typeof value !== 'string' || !/^0x(?:[0-9a-f]{64}){2,5}$/i.test(value)
     || value.slice(2, 66) !== uint(32)) throw invalid();
   const length = BigInt('0x' + value.slice(66, 130));
-  if (length < 1n || length > 63n) throw invalid();
+  if (length === 0n && fullName && value.length === 130) return '';
+  if (length < 1n || length > (fullName ? 67n : 63n)) throw invalid();
   const end = 130 + 2 * Number(length);
   if (value.length !== 130 + 64 * Math.ceil(Number(length) / 32) || /[^0]/.test(value.slice(end))) throw invalid();
-  const label = String.fromCharCode(...value.slice(130, end).match(/../g).map(byte => parseInt(byte, 16)));
-  if (normalizeName(label) !== label) throw invalid();
-  return label;
+  const name = String.fromCharCode(...value.slice(130, end).match(/../g).map(byte => parseInt(byte, 16)));
+  const label = normalizeName(name);
+  if (!label || name !== (fullName ? label + '.gl1' : label)) throw invalid();
+  return name;
 }
 
 function quantity(value) {
@@ -83,6 +85,8 @@ export function normalizeName(label) {
  * Required configuration: address of a locally deployed GL1Names.
  * Methods accept bare labels, matching Solidity. ownerOf returns null only for
  * ERC721NonexistentToken; resolve preserves the zero address returned on-chain.
+ * Select abiVersion '5.1' for a matching deployment with reverseResolve(address).
+ * Its reverse lookup returns a full .gl1 name or an empty string.
  * Use snapshot() for related reads at the same block, including its timestamp.
  * A token can still have an owner after expiry. Compare expiries(id) with the
  * snapshot timestamp (expired when timestamp > expiry). Zero resolution alone
@@ -92,6 +96,7 @@ export async function createRegistry({
   address,
   rpcUrl = 'http://127.0.0.1:8545',
   expectedChainId = 31337n,
+  abiVersion = '5.0',
   signal
 } = {}) {
   if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address) || address.toLowerCase() === ZERO_ADDRESS) {
@@ -108,7 +113,9 @@ export async function createRegistry({
     const timeout = AbortSignal.timeout(10000);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
-  const metadataResponse = await fetch(new URL('./abi/GL1Names.json', import.meta.url), {
+  if (!['5.0', '5.1'].includes(abiVersion)) throw new TypeError('Unsupported GL1Names ABI version.');
+  const metadataPath = abiVersion === '5.1' ? './abi/GL1Names.v5.1.json' : './abi/GL1Names.json';
+  const metadataResponse = await fetch(new URL(metadataPath, import.meta.url), {
     signal: requestSignal(),
     credentials: 'omit'
   });
@@ -121,11 +128,12 @@ export async function createRegistry({
     resolve: 'resolve(string)', expiries: 'expiries(uint256)',
     registrationVersions: 'registrationVersions(uint256)', shortNamesReleaseAt: 'shortNamesReleaseAt()'
   };
+  if (abiVersion === '5.1') signatures.reverseResolve = 'reverseResolve(address)';
   for (const signature of Object.values(signatures)) {
     if (!/^0x[0-9a-f]{8}$/.test(methodIdentifiers?.[signature])) throw new Error('Invalid registry ABI metadata.');
   }
 
-  async function rpc(method, params) {
+  async function rpc(method, params, includeRevertData = false) {
     const id = ++requestId;
     let response;
     try {
@@ -141,9 +149,13 @@ export async function createRegistry({
       throw new Error('Registry RPC unavailable or timed out.');
     }
     if (!response.ok) throw Object.assign(new Error('Registry RPC HTTP error ' + response.status + '.'), { status: response.status });
-    const payload = await response.json();
-    if (payload.jsonrpc !== '2.0' || payload.id !== id) throw new Error('Invalid registry RPC response.');
-    if (payload.error) throw new RegistryRpcError(payload.error.code, payload.error.data);
+    let payload;
+    try { payload = await response.json(); } catch { throw new Error('Invalid registry RPC response.'); }
+    if (payload?.jsonrpc !== '2.0' || payload.id !== id) throw new Error('Invalid registry RPC response.');
+    if (payload.error) {
+      if (!Number.isSafeInteger(payload.error.code)) throw new Error('Invalid registry RPC error.');
+      throw new RegistryRpcError(payload.error.code, includeRevertData ? payload.error.data : undefined);
+    }
     if (!Object.hasOwn(payload, 'result')) throw new Error('Missing registry RPC result.');
     return payload.result;
   }
@@ -210,19 +222,21 @@ export async function createRegistry({
     await verifyChain();
 
     async function read(method, args) {
-      await verifyChain();
       const selector = methodIdentifiers[signatures[method]];
       let encoded;
       if (method === 'shortNamesReleaseAt') encoded = '';
-      else if (method === 'balanceOf') {
-        if (!ADDRESS.test(args[0]) || args[0].length !== 42) throw new Error('Invalid balance owner address.');
+      else if (method === 'balanceOf' || method === 'reverseResolve') {
+        if (typeof args[0] !== 'string' || args[0].length !== 42 || !ADDRESS.test(args[0])) {
+          throw new Error(method === 'balanceOf' ? 'Invalid balance owner address.' : 'Invalid reverse lookup address.');
+        }
         encoded = args[0].slice(2).padStart(64, '0');
       } else if (['nameOf', 'ownerOf', 'expiries', 'registrationVersions'].includes(method)) encoded = uint(args[0]);
       else if (method === 'rentPrice') encoded = uint(64) + uint(args[1]) + encodeString(args[0]);
       else encoded = uint(32) + encodeString(args[0]);
+      await verifyChain();
       let result;
       try {
-        result = await rpc('eth_call', [{ to: address, data: selector + encoded }, blockRef]);
+        result = await rpc('eth_call', [{ to: address, data: selector + encoded }, blockRef], method === 'ownerOf');
       } catch (error) {
         const revertData = typeof error.data === 'string' ? error.data : error.data?.data;
         if (method === 'ownerOf' && error instanceof RegistryRpcError
@@ -234,6 +248,7 @@ export async function createRegistry({
       }
       await verifyChain();
       if (method === 'nameOf') return decodeName(result);
+      if (method === 'reverseResolve') return decodeName(result, true);
       if (typeof result !== 'string' || !/^0x[0-9a-f]{64}$/i.test(result)) throw new Error('Invalid registry return data.');
       const value = BigInt(result);
       if (method === 'available') {
