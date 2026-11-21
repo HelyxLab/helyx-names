@@ -105,10 +105,16 @@ tanto para novos registros quanto para renovações.
 ## Regras
 - Sintaxe: a-z, 0-9 e hífen; 1 a 63 caracteres; sem hífen no início ou fim. No lançamento, somente nomes de 3 a 63 caracteres podem ser registrados. `rentPrice` informa o preço mesmo para nomes reservados. Consulte `available` para verificar disponibilidade.
 - Preço por ano (L1): 3 letras = 750, 4 letras = 150, 5+ letras = 15 (ajustável pelo dono com setPrices).
-- Compra de 1 a 10 anos; renovação por qualquer pessoa; expiração total máxima de 10 anos à frente.
+- Compra e cotação de 1 a 10 anos; renovação por qualquer pessoa; expiração total máxima de 10 anos à frente.
 - Após expirar: 30 dias de carência (só renovação), depois o nome fica livre.
-- Resolução: nome -> endereço; volta para o novo dono a cada transferência.
+- Resolução: nome -> endereço. Somente o titular atual de um nome ativo pode alterar a resolução. A transferência redefine o endereço para o novo titular. Aprovações ERC-721 autorizam transferências.
 - Nomes expirados não podem ser transferidos; o dono do contrato não pode renunciar à posse (use transferOwnership, em duas etapas).
+
+O registro usa `_mint()` e entrega o NFT ao remetente sem chamar
+`onERC721Received`. Antes de registrar por uma carteira de contrato, confirme que
+ela pode gerenciar e transferir o NFT. Já `safeTransferFrom` exige que um
+destinatário de contrato aceite o NFT pelo callback ERC-721. Registros e
+renovações pagos a mais revertem se a carteira pagadora rejeitar o reembolso.
 
 ## Testes
 ```

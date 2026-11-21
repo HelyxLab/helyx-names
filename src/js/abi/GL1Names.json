@@ -417,6 +417,11 @@
     },
     {
       "type": "error",
+      "name": "InvalidNamespace",
+      "inputs": []
+    },
+    {
+      "type": "error",
       "name": "NameNotAvailable",
       "inputs": []
     },
@@ -717,6 +722,7 @@
     "InvalidCommitment()": "0xc06789fa",
     "InvalidDuration()": "0x76166401",
     "InvalidName()": "0x430f13b3",
+    "InvalidNamespace()": "0xa0273970",
     "NameNotAvailable()": "0xa18ea0b6",
     "ReentrancyGuardReentrantCall()": "0x3ee5aeb5",
     "TransferFailed()": "0x90b8ec18",
@@ -729,5 +735,5 @@
     "ShortNamesReserved()": "0x1435740f",
     "ShortNameCommitmentBeforeRelease()": "0x9c6f0dbe"
   },
-  "runtimeCodeSha256": "0x937c5bb409297eb6c39892aa01210aec05b6b565f91e64ca991eba1db5151d6e"
+  "runtimeCodeSha256": "0x1d974e1d69519f3d35860df07a5b3540f73ab004a01ce0c8300ab0b53ec92ce3"
 }

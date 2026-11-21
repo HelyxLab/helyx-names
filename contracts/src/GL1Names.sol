@@ -54,6 +54,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     event CommitmentCancelled(address indexed registrant, bytes32 indexed commitment);
 
     // ---------------------------------------------------------------- erros
+    error InvalidNamespace();
     error InvalidName();
     error InvalidDuration();
     error NameNotAvailable();
@@ -78,6 +79,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         ERC721("GenesisL1 Names", "GL1N")
         Ownable(msg.sender)
     {
+        if (keccak256(bytes(tld_)) != keccak256(bytes("gl1"))) revert InvalidNamespace();
         _validatePrices(p3, p4, p5);
         tld = tld_;
         price3 = p3;
@@ -106,6 +108,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     /// @notice preço total em wei para registrar/renovar `name` por `numYears` anos
     function rentPrice(string calldata name, uint256 numYears) external view returns (uint256) {
+        _validateDuration(numYears);
         return _price(_validate(name), numYears);
     }
 
@@ -161,7 +164,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     function register(string calldata name, uint256 numYears, bytes32 secret)
         external payable nonReentrant returns (uint256 id)
     {
-        if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
+        _validateDuration(numYears);
         uint256 len = _validate(name);
         uint256 releaseAt;
         if (len < 3) {
@@ -200,7 +203,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     /// @notice Qualquer pessoa pode renovar. A versão só muda quando o nome é registrado novamente.
     function renew(string calldata name, uint256 numYears, uint256 expectedVersion) external payable nonReentrant {
-        if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
+        _validateDuration(numYears);
         uint256 len = _validate(name);
         uint256 id = idOf(name);
         if (_ownerOf(id) == address(0) || block.timestamp > uint256(expiries[id]) + GRACE_PERIOD) {
@@ -219,12 +222,12 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         _refund(msg.value - cost);
     }
 
-    /// @notice define para qual endereço o nome aponta (somente dono/aprovado, nome não expirado)
+    /// @notice define para qual endereço o nome aponta (somente dono, nome não expirado)
     function setAddr(string calldata name, address addr) external {
         uint256 id = idOf(name);
         address nameOwner = _requireOwned(id);
         if (block.timestamp > expiries[id]) revert NameExpired();
-        if (!_isAuthorized(nameOwner, msg.sender, id)) revert NotAuthorized();
+        if (msg.sender != nameOwner) revert NotAuthorized();
         _resolved[id] = addr;
         emit AddrChanged(id, addr);
     }
@@ -283,6 +286,10 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     function _shortNamesOpen(uint256 releaseAt) private view returns (bool) {
         return releaseAt != 0 && block.timestamp >= releaseAt;
+    }
+
+    function _validateDuration(uint256 numYears) private pure {
+        if (numYears == 0 || numYears > MAX_YEARS) revert InvalidDuration();
     }
 
     function _validatePrices(uint256 p3, uint256 p4, uint256 p5) internal pure {

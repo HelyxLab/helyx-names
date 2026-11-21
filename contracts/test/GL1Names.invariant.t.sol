@@ -4,10 +4,13 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {GL1Names} from "../src/GL1Names.sol";
 
-/// Faz chamadas aleatórias (registrar, renovar, transferir, avançar o tempo) e anota o que deveria ser verdade.
+/// Faz chamadas aleatórias ao registro e acompanha receitas, saques e registros concluídos.
 contract Handler is Test {
     GL1Names public names;
     uint256 public ghostPaid; // soma do que o contrato deveria ter recebido
+    uint256 public ghostWithdrawn;
+    bool public ghostWithdrawalFailed;
+    mapping(uint256 => uint256) public ghostRegistrations;
     bool public ghostResolveBroken;
     bool public ghostShortReleaseBroken;
     uint256 private _commitNonce;
@@ -43,17 +46,18 @@ contract Handler is Test {
         extra = bound(extra, 0, 5 ether);
         address a = actors[who % actors.length];
         uint256 cost = names.rentPrice(n, yrs);
-        uint256 committedAt = block.timestamp;
+        uint256 committedAt = vm.getBlockTimestamp();
         bytes32 secret = bytes32(++_commitNonce);
         bytes32 commitment = names.makeCommitment(a, n, yrs, secret);
         vm.prank(a);
         names.commit(commitment);
-        vm.warp(block.timestamp + names.MIN_COMMITMENT_AGE());
+        vm.warp(committedAt + names.MIN_COMMITMENT_AGE());
 
         vm.deal(a, cost + extra);
         vm.prank(a);
-        try names.register{value: cost + extra}(n, yrs, secret) {
+        try names.register{value: cost + extra}(n, yrs, secret) returns (uint256 id) {
             ghostPaid += cost;
+            ++ghostRegistrations[id];
             if (bytes(n).length < 3) {
                 uint256 openingTime = names.shortNamesReleaseAt();
                 if (openingTime == 0 || committedAt < openingTime) ghostShortReleaseBroken = true;
@@ -101,6 +105,17 @@ contract Handler is Test {
         vm.prank(names.owner());
         names.scheduleShortNamesRelease(openingTime);
     }
+
+    function withdraw() external {
+        address treasury = names.owner();
+        uint256 beforeWithdrawal = treasury.balance;
+        vm.prank(treasury);
+        try names.withdraw() {
+            ghostWithdrawn += treasury.balance - beforeWithdrawal;
+        } catch {
+            ghostWithdrawalFailed = true;
+        }
+    }
 }
 
 contract GL1NamesInvariantTest is Test {
@@ -108,14 +123,16 @@ contract GL1NamesInvariantTest is Test {
     Handler handler;
 
     function setUp() public {
+        vm.prank(address(0xD0)); // Tesouraria EOA que pode receber L1.
         names = new GL1Names("gl1", 750 ether, 150 ether, 15 ether);
         handler = new Handler(names);
         targetContract(address(handler));
     }
 
-    /// o saldo do contrato é exatamente o que foi cobrado (nenhum excesso fica preso)
-    function invariant_BalanceEqualsPayments() public view {
-        assertEq(address(names).balance, handler.ghostPaid());
+    /// o saldo do contrato é exatamente o que foi cobrado menos o que foi sacado
+    function invariant_BalanceEqualsPaymentsMinusWithdrawals() public view {
+        assertFalse(handler.ghostWithdrawalFailed());
+        assertEq(address(names).balance, handler.ghostPaid() - handler.ghostWithdrawn());
     }
 
     /// nenhum nome expira a mais de 10 anos no futuro
@@ -123,6 +140,15 @@ contract GL1NamesInvariantTest is Test {
         for (uint256 i = 0; i < handler.poolLength(); i++) {
             uint256 id = names.idOf(handler.poolName(i));
             assertLe(uint256(names.expiries(id)), block.timestamp + 10 * 365 days);
+        }
+    }
+
+    function invariant_VersionTracksRegistrationsAndExpiredNamesDoNotResolve() public view {
+        for (uint256 i = 0; i < handler.poolLength(); i++) {
+            string memory label = handler.poolName(i);
+            uint256 id = names.idOf(label);
+            assertEq(names.registrationVersions(id), handler.ghostRegistrations(id));
+            if (block.timestamp > names.expiries(id)) assertEq(names.resolve(label), address(0));
         }
     }
 

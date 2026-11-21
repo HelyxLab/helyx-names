@@ -2,6 +2,12 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {IERC721Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {GL1Names} from "../src/GL1Names.sol";
 
 contract GL1NamesTest is Test {
@@ -523,6 +529,20 @@ contract GL1NamesTest is Test {
         vm.stopPrank();
     }
 
+    function test_QuotesRejectDurationsOutsideRegistrationAndRenewalRange() public {
+        vm.expectRevert(GL1Names.InvalidDuration.selector);
+        names.rentPrice("alice", 0);
+
+        vm.expectRevert(GL1Names.InvalidDuration.selector);
+        names.rentPrice("alice", 11);
+
+        vm.expectRevert(GL1Names.InvalidDuration.selector);
+        names.rentPrice("q", type(uint256).max);
+
+        assertEq(names.rentPrice("alice", 1), P5);
+        assertEq(names.rentPrice("alice", 10), 10 * P5);
+    }
+
     function test_RefundsExcess() public {
         _matureCommitment(alice, "alice", 1);
         uint256 before = alice.balance;
@@ -530,6 +550,81 @@ contract GL1NamesTest is Test {
         names.register{value: P5 + 5 ether}("alice", 1, SECRET);
         assertEq(alice.balance, before - P5);
         assertEq(address(names).balance, P5);
+    }
+
+    function test_RejectingRegistrationRefundRollsBackAndPreservesCommitment() public {
+        RefundRecipient recipient = new RefundRecipient(names, true);
+        address registrant = address(recipient);
+        vm.deal(registrant, 2 * P5);
+        _matureCommitment(registrant, "refund", 1);
+
+        vm.prank(registrant);
+        vm.expectRevert(GL1Names.TransferFailed.selector);
+        names.register{value: P5 + 1}("refund", 1, SECRET);
+
+        uint256 id = names.idOf("refund");
+        assertEq(names.registrationVersions(id), 0);
+        assertEq(names.expiries(id), 0);
+        assertEq(names.resolve("refund"), address(0));
+        assertTrue(names.available("refund"));
+        assertEq(address(names).balance, 0);
+        assertEq(registrant.balance, 2 * P5);
+
+        vm.prank(registrant);
+        assertEq(names.register{value: P5}("refund", 1, SECRET), id);
+        assertEq(names.ownerOf(id), registrant);
+        assertEq(names.resolve("refund"), registrant);
+        assertEq(address(names).balance, P5);
+    }
+
+    function test_RejectingRenewalRefundPreservesExpiryAndBalances() public {
+        uint256 id = _registerAlice();
+        RefundRecipient recipient = new RefundRecipient(names, true);
+        address payer = address(recipient);
+        vm.deal(payer, 2 * P5);
+        uint256 expiry = names.expiries(id);
+        uint256 version = names.registrationVersions(id);
+
+        vm.prank(payer);
+        vm.expectRevert(GL1Names.TransferFailed.selector);
+        names.renew{value: P5 + 1}("alice", 1, version);
+
+        assertEq(names.expiries(id), expiry);
+        assertEq(payer.balance, 2 * P5);
+        assertEq(address(names).balance, P5);
+
+        vm.prank(payer);
+        names.renew{value: P5}("alice", 1, version);
+        assertEq(names.expiries(id), expiry + YEAR);
+        assertEq(names.registrationVersions(id), version);
+        assertEq(names.ownerOf(id), alice);
+        assertEq(address(names).balance, 2 * P5);
+    }
+
+    function test_RegisterAndRenewRejectReentryFromRefundCallbacks() public {
+        uint256 id = _registerAlice();
+        RefundRecipient recipient = new RefundRecipient(names, false);
+        address payer = address(recipient);
+        vm.deal(payer, 4 * P5);
+        _commit(payer, "nested", 1, SECRET);
+        _matureCommitment(payer, "refund", 1);
+        uint256 expiry = names.expiries(id);
+        uint256 version = names.registrationVersions(id);
+
+        vm.prank(payer);
+        uint256 registered = names.register{value: P5 + 1}("refund", 1, SECRET);
+        assertEq(recipient.refundsReceived(), 1);
+        assertEq(names.ownerOf(registered), payer);
+        assertEq(names.expiries(id), expiry);
+
+        vm.prank(payer);
+        names.renew{value: P5 + 1}("alice", 1, version);
+        assertEq(recipient.refundsReceived(), 2);
+        assertEq(names.expiries(id), expiry + YEAR);
+        assertEq(names.registrationVersions(id), version);
+        assertTrue(names.available("nested"));
+        assertEq(address(names).balance, 3 * P5);
+        assertEq(payer.balance, 2 * P5);
     }
 
     // ------------------------------------------------------------ expiração e renovação
@@ -683,6 +778,74 @@ contract GL1NamesTest is Test {
         names.setAddr("alice", bob);
     }
 
+    function test_TokenApprovalAllowsTransferButNotResolutionAndClearsOnTransfer() public {
+        uint256 id = _registerAlice();
+        vm.prank(alice);
+        names.approve(bob, id);
+
+        vm.prank(bob);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", bob);
+        assertEq(names.resolve("alice"), alice);
+
+        vm.prank(bob);
+        names.transferFrom(alice, carol, id);
+        assertEq(names.ownerOf(id), carol);
+        assertEq(names.getApproved(id), address(0));
+        assertEq(names.resolve("alice"), carol);
+
+        vm.prank(alice);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", alice);
+
+        vm.prank(bob);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", bob);
+
+        vm.prank(carol);
+        names.setAddr("alice", bob);
+        assertEq(names.resolve("alice"), bob);
+    }
+
+    function test_BlanketApprovalAllowsTransferButNotResolutionAfterReregistration() public {
+        uint256 id = _registerAlice();
+        vm.startPrank(alice);
+        names.approve(bob, id);
+        names.setApprovalForAll(carol, true);
+        vm.stopPrank();
+
+        vm.prank(carol);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", carol);
+
+        vm.warp(uint256(names.expiries(id)) + GRACE + 1);
+        bytes32 newSecret = bytes32(uint256(2));
+        _commit(alice, "alice", 1, newSecret);
+        vm.warp(vm.getBlockTimestamp() + names.MIN_COMMITMENT_AGE());
+        vm.prank(alice);
+        assertEq(names.register{value: P5}("alice", 1, newSecret), id);
+        assertEq(names.getApproved(id), address(0));
+        assertTrue(names.isApprovedForAll(alice, carol));
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(IERC721Errors.ERC721InsufficientApproval.selector, bob, id));
+        names.transferFrom(alice, bob, id);
+
+        vm.prank(carol);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", carol);
+        assertEq(names.resolve("alice"), alice);
+
+        vm.prank(carol);
+        names.transferFrom(alice, bob, id);
+        assertEq(names.ownerOf(id), bob);
+        assertEq(names.resolve("alice"), bob);
+
+        vm.prank(carol);
+        vm.expectRevert(GL1Names.NotAuthorized.selector);
+        names.setAddr("alice", carol);
+    }
+
     function test_SetAddrRevertsWhenExpired() public {
         uint256 id = _registerAlice();
         vm.warp(names.expiries(id) + 1);
@@ -704,6 +867,37 @@ contract GL1NamesTest is Test {
         assertEq(names.resolve("alice"), bob); // não herda o apontamento antigo
     }
 
+    function test_SafeTransferRejectsContractWithoutReceiverAndPreservesState() public {
+        uint256 id = _registerAlice();
+        RefundRecipient recipient = new RefundRecipient(names, true);
+        vm.startPrank(alice);
+        names.setAddr("alice", carol);
+        names.approve(bob, id);
+        vm.expectRevert(abi.encodeWithSelector(IERC721Errors.ERC721InvalidReceiver.selector, address(recipient)));
+        names.safeTransferFrom(alice, address(recipient), id);
+        vm.stopPrank();
+
+        assertEq(names.ownerOf(id), alice);
+        assertEq(names.getApproved(id), bob);
+        assertEq(names.resolve("alice"), carol);
+    }
+
+    function test_SafeTransferReceiverCanForwardWithoutStaleOwnerOrResolver() public {
+        uint256 id = _registerAlice();
+        uint256 expiry = names.expiries(id);
+        uint256 version = names.registrationVersions(id);
+        ForwardingNameReceiver recipient = new ForwardingNameReceiver(names, bob);
+
+        vm.prank(alice);
+        names.safeTransferFrom(alice, address(recipient), id);
+
+        assertEq(recipient.resolutionDuringCallback(), address(recipient));
+        assertEq(names.ownerOf(id), bob);
+        assertEq(names.resolve("alice"), bob);
+        assertEq(names.expiries(id), expiry);
+        assertEq(names.registrationVersions(id), version);
+    }
+
     // ------------------------------------------------------------ admin
     function test_WithdrawOnlyOwner() public {
         _registerAlice();
@@ -715,6 +909,47 @@ contract GL1NamesTest is Test {
         vm.prank(owner);
         names.withdraw();
         assertEq(owner.balance, P5);
+        assertEq(address(names).balance, 0);
+    }
+
+    function test_TreasuryAuthorityChangesOnlyAfterOwnershipAcceptance() public {
+        uint256 id = _registerAlice();
+        uint256 version = names.registrationVersions(id);
+        vm.prank(owner);
+        names.transferOwnership(bob);
+        assertEq(names.owner(), owner);
+        assertEq(names.pendingOwner(), bob);
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        names.acceptOwnership();
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob));
+        names.withdraw();
+        assertEq(address(names).balance, P5);
+
+        uint256 initialOwnerBalance = owner.balance;
+        vm.prank(owner);
+        names.withdraw();
+        assertEq(owner.balance, initialOwnerBalance + P5);
+
+        vm.prank(bob);
+        names.acceptOwnership();
+        assertEq(names.owner(), bob);
+        assertEq(names.pendingOwner(), address(0));
+
+        vm.prank(alice);
+        names.renew{value: P5}("alice", 1, version);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, owner));
+        names.withdraw();
+        assertEq(address(names).balance, P5);
+
+        uint256 newOwnerBalance = bob.balance;
+        vm.prank(bob);
+        names.withdraw();
+        assertEq(bob.balance, newOwnerBalance + P5);
         assertEq(address(names).balance, 0);
     }
 
@@ -745,6 +980,17 @@ contract GL1NamesTest is Test {
         new GL1Names("gl1", P3, 0, P5);
         vm.expectRevert(GL1Names.InvalidPrice.selector);
         new GL1Names("gl1", P3, P4, 0);
+    }
+
+    function test_ConstructorRejectsUnexpectedNamespace() public {
+        vm.expectRevert(GL1Names.InvalidNamespace.selector);
+        new GL1Names(".gl1", P3, P4, P5);
+
+        vm.expectRevert(GL1Names.InvalidNamespace.selector);
+        new GL1Names("GL1", P3, P4, P5);
+
+        vm.expectRevert(GL1Names.InvalidNamespace.selector);
+        new GL1Names("", P3, P4, P5);
     }
 
     function test_SetPricesRejectsZeroPriceInEachTier() public {
@@ -833,7 +1079,56 @@ contract GL1NamesTest is Test {
 
     function test_TokenURI() public {
         uint256 id = _registerAlice();
-        string memory uri = names.tokenURI(id);
-        assertGt(bytes(uri).length, 30);
+        assertEq(names.tld(), "gl1");
+        bytes memory metadata = abi.encodePacked(
+            '{"name":"alice.gl1","description":"GenesisL1 name","attributes":[{"trait_type":"expires",',
+            '"display_type":"date","value":',
+            Strings.toString(vm.getBlockTimestamp() + YEAR),
+            "}]}"
+        );
+        assertEq(names.tokenURI(id), string.concat("data:application/json;base64,", Base64.encode(metadata)));
+    }
+}
+
+// No ERC721Receiver hook. Exact-payment registration can still mint to this contract.
+contract RefundRecipient {
+    GL1Names private immutable _registry;
+    bool private immutable _rejectRefunds;
+    uint256 public refundsReceived;
+
+    constructor(GL1Names registry, bool rejectRefunds) {
+        _registry = registry;
+        _rejectRefunds = rejectRefunds;
+    }
+
+    receive() external payable {
+        require(!_rejectRefunds, "Refund rejected");
+        ++refundsReceived;
+
+        _expectReentrancyGuard(abi.encodeCall(GL1Names.register, ("nested", 1, bytes32(uint256(1)))));
+        _expectReentrancyGuard(abi.encodeCall(GL1Names.renew, ("alice", 1, 1)));
+    }
+
+    function _expectReentrancyGuard(bytes memory data) private {
+        (bool ok, bytes memory result) = address(_registry).call{value: 10 ether}(data);
+        require(!ok && bytes4(result) == ReentrancyGuard.ReentrancyGuardReentrantCall.selector, "Expected guard");
+    }
+}
+
+contract ForwardingNameReceiver is IERC721Receiver {
+    GL1Names private immutable _registry;
+    address private immutable _recipient;
+    address public resolutionDuringCallback;
+
+    constructor(GL1Names registry, address recipient) {
+        _registry = registry;
+        _recipient = recipient;
+    }
+
+    function onERC721Received(address, address, uint256 id, bytes calldata) external returns (bytes4) {
+        require(msg.sender == address(_registry), "Unexpected NFT contract");
+        resolutionDuringCallback = _registry.resolve(_registry.nameOf(id));
+        _registry.transferFrom(address(this), _recipient, id);
+        return IERC721Receiver.onERC721Received.selector;
     }
 }
