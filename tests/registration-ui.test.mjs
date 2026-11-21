@@ -82,7 +82,7 @@ test('registration duration and pending status stay in sync', async t => {
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
-      localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
+      walletNetworkMode: 'local', localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
       normalizeInput, isShortNameReserved,
       async recheckWalletAuthorization(expected) {
@@ -479,7 +479,7 @@ test('My Names is on demand, clears stale rows on session changes and links to n
       querySelectorAll: () => [], createElement: () => new Element(), addEventListener: (_name, handler) => handler()
     },
     window: { addEventListener() {}, location: { href: 'http://localhost/' } },
-    localRegistry: { address, rpcUrl: 'http://127.0.0.1:8545', chainId: 31337n },
+    walletNetworkMode: 'local', localRegistry: { address, rpcUrl: 'http://127.0.0.1:8545', chainId: 31337n },
     URL, AbortController, setTimeout: () => 0, clearTimeout() {}, clearInterval() {}, normalizeInput, isShortNameReserved,
     getWalletSession: () => session, onWalletSessionChange: listener => listeners.push(listener),
     createRegistry: async () => ({}),

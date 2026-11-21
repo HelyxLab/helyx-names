@@ -125,7 +125,7 @@
         <section id="my-names" class="search-result-area search-result-card" aria-labelledby="my-names-heading">
           <div class="result-card-header">
             <h2 id="my-names-heading" class="result-name">My Names</h2>
-            <span class="status-badge">Local Anvil</span>
+            <span id="my-names-network" class="status-badge">Local Anvil</span>
           </div>
           <p id="my-names-status" class="result-meta-note" role="status">Connect a Local Anvil wallet to see your names.</p>
           <ul id="my-names-list" class="address-mappings" hidden></ul>
@@ -164,7 +164,7 @@
             <div class="step-number">02</div>
             <h3 class="step-title">Connect your EVM wallet</h3>
             <p class="step-text">
-              Connect MetaMask, Rabby, or another browser EVM wallet. For this development preview, select Local Anvil (chain ID 31337).
+              Connect MetaMask, Rabby, or another browser EVM wallet. For local development, select Local Anvil (chain ID 31337).
             </p>
             <div class="step-note">
               Submit your commitment, then wait for the 60-second minimum before completing registration.
@@ -301,7 +301,7 @@
               Helyx Names is being developed for the Genesis L1 EVM. The registry records .gl1 ownership, expiry, and EVM address records on-chain.
             </p>
             <p style="font-size: 0.88rem; color: var(--text-muted);">
-              The development preview uses a local registry for searches and transactions.
+              The local preview uses Anvil for searches and transactions. Genesis L1 preview mode checks network connectivity.
             </p>
           </div>
 

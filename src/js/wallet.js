@@ -1,5 +1,6 @@
 /* EIP-6963 discovery and EIP-1193 account/network access. */
 import { localRegistry, walletNetworkMode } from './registry.local.js';
+import { genesisRegistry } from './registry.production.js';
 let walletSession = Object.freeze({ provider: null, account: '', chainId: null, version: 0 });
 const sessionEvents = new EventTarget();
 class WalletRefreshInterruptedError extends Error {}
@@ -27,12 +28,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const network = document.getElementById('wallet-network');
   const switchButton = document.getElementById('wallet-switch');
   const closeButton = document.getElementById('modal-close-btn');
-  // https://github.com/ethereum-lists/chains/blob/master/_data/chains/eip155-29.json
   const genesis = {
-    chainId: '0x1d',
+    chainId: '0x' + genesisRegistry.chainId.toString(16),
     chainName: 'Genesis L1',
     nativeCurrency: { name: 'L1 coin', symbol: 'L1', decimals: 18 },
-    rpcUrls: ['https://rpc.genesisl1.org'],
+    rpcUrls: [genesisRegistry.rpcUrl],
     blockExplorerUrls: ['https://explorer.genesisl1.org']
   };
   if (!['local', 'production'].includes(walletNetworkMode)) {
@@ -46,7 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
     rpcUrls: ['http://127.0.0.1:8545']
   } : genesis;
   const networkName = local ? 'Local Anvil (development)' : 'Genesis L1';
-  const networkRequirement = local ? 'Local Anvil (chain ID 31337)' : 'Genesis L1 (chain ID 29)';
+  const networkRequirement = local ? 'Local Anvil (chain ID 31337)' : 'Genesis L1 (chain ID ' + genesisRegistry.chainId + ')';
   const wallets = new Map();
   let selected = null;
   let account = '';

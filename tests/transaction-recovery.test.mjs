@@ -42,7 +42,7 @@ test('canonical recovery across the real write modules', async t => {
   async function openTab(name) {
     const path = join(folder, name);
     mkdirSync(path);
-    for (const file of [...modules, 'registry.local']) {
+    for (const file of [...modules, 'registry.local', 'registry.production']) {
       copyFileSync(new URL(file + '.js', source), join(path, file + '.js'));
     }
     copyFileSync(new URL('commitment.js', source), join(path, 'commitment.js'));

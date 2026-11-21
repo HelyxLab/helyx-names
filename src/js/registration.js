@@ -1,6 +1,6 @@
 // Commitments are hashed locally. Reveal calldata goes to the loopback estimator and selected wallet.
 import { getWalletSession } from './wallet.js';
-import { localRegistry } from './registry.local.js';
+import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
@@ -33,6 +33,7 @@ export function validateRegistrationParameters({ label, numYears }) {
 }
 
 function localEndpoint() {
+  assertLocalWritesEnabled();
   const url = new URL(localRegistry.rpcUrl);
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.port !== '8545'
     || url.pathname !== '/' || url.search || url.hash || url.username || url.password
@@ -393,11 +394,13 @@ async function verifyRuntimeCode(record, abi, request = rpc) {
 }
 
 export async function validateLocalTransactionContext() {
+  assertLocalWritesEnabled();
   return validateContext(await metadata());
 }
 
 // Only signing needs the wallet's block and bytecode queries.
 export async function validateWalletTransactionContext(expectedContext) {
+  assertLocalWritesEnabled();
   if (!expectedContext) throw new Error('Missing local transaction context. Review the action again.');
   return validateContext(await metadata(), expectedContext);
 }

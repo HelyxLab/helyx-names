@@ -44,7 +44,7 @@ test('Set address displays preflight failures and preserves pending submission l
       location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} }
     },
     URL, setTimeout: () => 0, clearTimeout() {}, clearInterval() {},
-    localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: owner, chainId: 31337n },
+    walletNetworkMode: 'local', localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: owner, chainId: 31337n },
     getWalletSession: () => session, onWalletSessionChange() {},
     normalizeInput, isShortNameReserved,
     createRegistry: async () => ({ snapshot: async () => ({
@@ -112,7 +112,7 @@ test('management recovery preserves pending status on lock contention and drops 
       addEventListener: (_name, handler) => handler()
     },
     window: { addEventListener() {}, location: { href: 'http://localhost/' } },
-    localRegistry: { address: account },
+    walletNetworkMode: 'local', localRegistry: { address: account },
     URL, clearInterval() {}, TransactionLockBusyError,
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
     clearTimeout: id => timers.delete(id),

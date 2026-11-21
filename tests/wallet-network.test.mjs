@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { localRegistry } from '../src/js/registry.local.js';
+import { genesisRegistry } from '../src/js/registry.production.js';
 
 const source = readFileSync(new URL('../src/js/wallet.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replace(/^export /gm, '');
@@ -65,7 +66,7 @@ async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rp
       addEventListener(name, handler) { if (name === 'DOMContentLoaded') handler(); },
       createElement: () => new Element()
     },
-    window, localRegistry, walletNetworkMode: mode, EventTarget, Event, URL, AbortSignal,
+    window, localRegistry, genesisRegistry, walletNetworkMode: mode, EventTarget, Event, URL, AbortSignal,
     localStorage: {
       getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)

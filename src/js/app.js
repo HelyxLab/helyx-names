@@ -1,6 +1,7 @@
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { readMyNames } from './my-names.js';
-import { localRegistry } from './registry.local.js';
+import { localRegistry, walletNetworkMode } from './registry.local.js';
+import { checkGenesisConnection, genesisRegistry } from './registry.production.js';
 import { getWalletSession, onWalletSessionChange, recheckWalletAuthorization } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
 import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
@@ -16,6 +17,47 @@ document.addEventListener('DOMContentLoaded', () => {
   const suggestionPills = document.querySelectorAll('.pill-suggestion');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
+  bindMobileNavigation();
+
+  if (walletNetworkMode !== 'local') {
+    searchInput.disabled = true;
+    searchForm.querySelector('[type="submit"]').disabled = true;
+    searchForm.addEventListener('submit', event => event.preventDefault());
+    suggestionPills.forEach(pill => { pill.disabled = true; });
+
+    const registryStatus = genesisRegistry.deployment === null
+      ? 'Registry not deployed.' : 'Registry reads require a verified Genesis L1 deployment.';
+    document.getElementById('my-names-network').textContent = 'Genesis L1';
+    document.getElementById('my-names-status').textContent = registryStatus;
+    document.getElementById('my-names-load').disabled = true;
+    document.getElementById('my-names-continue').hidden = true;
+
+    const card = element('div', 'search-result-card', '');
+    const title = element('h2', 'result-name', 'Genesis L1 · Read-only');
+    const status = element('p', 'result-meta-note', '');
+    status.setAttribute('role', 'status');
+    const check = element('button', 'btn registration-secondary name-action', 'Check connection');
+    check.type = 'button';
+    async function checkConnection() {
+      if (check.disabled) return;
+      check.disabled = true;
+      status.textContent = 'Checking Genesis L1 RPC…';
+      try {
+        const { chainId, blockNumber } = await checkGenesisConnection();
+        status.textContent = 'Genesis L1 reachable · Chain ID ' + chainId + ' · Block ' + blockNumber;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        check.disabled = false;
+      }
+    }
+    check.addEventListener('click', checkConnection);
+    card.append(title, element('p', 'demo-disclaimer-banner', registryStatus), status, check);
+    searchResultArea.replaceChildren(card);
+    checkConnection();
+    return;
+  }
+
   const zeroAddress = '0x' + '0'.repeat(40);
   let searchVersion = 0;
   let commitBusy = false;
@@ -1354,8 +1396,8 @@ document.addEventListener('DOMContentLoaded', () => {
     reset();
   }
 
-  // --- Mobile Navigation Toggle ---
-  if (mobileToggle && navLinks) {
+  function bindMobileNavigation() {
+    if (!mobileToggle || !navLinks) return;
     const mobileNavigation = window.matchMedia('(max-width: 900px)');
     const firstLink = navLinks.querySelector('a');
     const isExpanded = () => mobileToggle.getAttribute('aria-expanded') === 'true';

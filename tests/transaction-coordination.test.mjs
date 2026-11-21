@@ -37,7 +37,7 @@ test('coordinate real write modules across simulated tabs', async t => {
   async function openTab(name) {
     const path = join(folder, name);
     mkdirSync(path);
-    for (const file of [...modules, 'registry.local']) {
+    for (const file of [...modules, 'registry.local', 'registry.production']) {
       copyFileSync(new URL(file + '.js', src), join(path, file + '.js'));
     }
     copyFileSync(new URL('commitment.js', src), join(path, 'commitment.js'));
