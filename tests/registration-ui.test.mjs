@@ -424,3 +424,75 @@ test('registration duration and pending status stay in sync', async t => {
     assert.deepEqual(shortPriceRequests, [['a', 1], ['a0', 1], ['a0', 2], ['a0', 1]]);
   });
 });
+
+test('My Names is on demand, clears stale rows on session changes and links to name search', async () => {
+  const source = readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
+  const htmlIds = ['search-form', 'search-input', 'search-result-area', 'search-status', 'my-names-status',
+    'my-names-list', 'my-names-load', 'my-names-continue'];
+  const nodes = Object.fromEntries(htmlIds.map(id => [id, new Element()]));
+  const list = nodes['my-names-list'], load = nodes['my-names-load'], status = nodes['my-names-status'];
+  const address = '0x' + 'a'.repeat(40);
+  const other = '0x' + 'b'.repeat(40);
+  let session = { account: '', chainId: null };
+  const listeners = [];
+  let inFlight, reads = 0;
+  const replies = [];
+  const result = { target: { blockNumber: 4n }, balance: 2n, owned: new Set([1n]), canContinue: true,
+    details: new Map([[1n, { label: 'a', expiry: 90n, resolved: address, status: 'Active' }]]) };
+  runInNewContext(source, {
+    document: {
+      getElementById: id => nodes[id], querySelector: selector => selector === '#my-names' ? new Element() : null,
+      querySelectorAll: () => [], createElement: () => new Element(), addEventListener: (_name, handler) => handler()
+    },
+    window: { addEventListener() {}, location: { href: 'http://localhost/' } },
+    localRegistry: { address, rpcUrl: 'http://127.0.0.1:8545', chainId: 31337n },
+    URL, AbortController, setTimeout: () => 0, clearTimeout() {}, clearInterval() {}, normalizeInput, isShortNameReserved,
+    getWalletSession: () => session, onWalletSessionChange: listener => listeners.push(listener),
+    createRegistry: async () => ({}),
+    readMyNames: async (_registry, { signal }) => {
+      reads++;
+      const reply = Promise.withResolvers();
+      inFlight = { signal, ...reply };
+      replies.push(inFlight);
+      return reply.promise;
+    }
+  });
+  const changeSession = (account, chainId) => {
+    session = { account, chainId };
+    listeners.forEach(listener => listener());
+  };
+  assert.equal(load.disabled, true);
+  changeSession(address, '0x7a69');
+  assert.equal(load.disabled, false);
+  assert.equal(reads, 0);
+
+  const oldRequest = load.handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  changeSession(other, '0x7a69');
+  assert.equal(replies[0].signal.aborted, true);
+  replies[0].resolve(result);
+  await oldRequest;
+  assert.equal(list.hidden, true);
+  const wrongChainRequest = load.handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  changeSession(other, '0x1d');
+  inFlight.resolve(result);
+  await wrongChainRequest;
+  assert.equal(load.disabled, true);
+  assert.equal(list.hidden, true);
+
+  changeSession(address, '0x7a69');
+  const current = load.handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  inFlight.resolve(result);
+  await current;
+  assert.equal(status.textContent, '1 of 2 names verified · Block 4');
+  assert.equal(list.hidden, false);
+  const row = list.children[0];
+  assert.equal(new URL(row.children[0].href).searchParams.get('name'), 'a.gl1');
+  assert.match(row.children[1].textContent, /Active · Expires/);
+  assert.equal(row.children[2].textContent, 'Resolution ' + address);
+  changeSession('', null);
+  assert.equal(list.hidden, true);
+  assert.equal(list.children.length, 0);
+});

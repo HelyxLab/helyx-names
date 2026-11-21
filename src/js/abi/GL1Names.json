@@ -636,6 +636,44 @@
       "type": "error",
       "name": "ShortNameCommitmentBeforeRelease",
       "inputs": []
+    },
+    {
+      "type": "function",
+      "name": "balanceOf",
+      "inputs": [
+        {
+          "name": "owner",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "nameOf",
+      "inputs": [
+        {
+          "name": "id",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "string",
+          "internalType": "string"
+        }
+      ],
+      "stateMutability": "view"
     }
   ],
   "methodIdentifiers": {
@@ -656,7 +694,9 @@
     "registrationVersions(uint256)": "0x1233c23e",
     "renew(string,uint256,uint256)": "0xa6100fca",
     "safeTransferFrom(address,address,uint256)": "0x42842e0e",
-    "shortNamesReleaseAt()": "0x5b261bb6"
+    "shortNamesReleaseAt()": "0x5b261bb6",
+    "balanceOf(address)": "0x70a08231",
+    "nameOf(uint256)": "0x051a2664"
   },
   "eventIdentifiers": {
     "CommitmentCancelled(address,bytes32)": "0x9df57495f69da3f02a0bd14f9c6f6fd4ae4967918c3014c2bf58e8e4649a3b85",

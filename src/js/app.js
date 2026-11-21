@@ -1,4 +1,5 @@
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
+import { readMyNames } from './my-names.js';
 import { localRegistry } from './registry.local.js';
 import { getWalletSession, onWalletSessionChange, requireWalletReconnect } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
@@ -1250,6 +1251,100 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   window.addEventListener('popstate', restoreSearch);
   restoreSearch();
+
+  const myNames = document.querySelector('#my-names');
+  if (myNames) {
+    const status = document.getElementById('my-names-status');
+    const list = document.getElementById('my-names-list');
+    const load = document.getElementById('my-names-load');
+    const more = document.getElementById('my-names-continue');
+    let state;
+    let inFlight;
+
+    function clearList() {
+      list.replaceChildren();
+      list.hidden = true;
+      more.hidden = true;
+    }
+
+    function reset() {
+      inFlight?.abort();
+      inFlight = null;
+      state = null;
+      clearList();
+      load.disabled = !isCurrentLocalSession(getWalletSession());
+      load.textContent = 'Load my names';
+      status.textContent = load.disabled ? 'Connect a Local Anvil wallet to see your names.' : '';
+    }
+
+    function nameRow(id, details) {
+      const row = element('li', 'address-row', '');
+      if (!details) {
+        row.append(element('span', 'result-meta-note registry-address', 'Name details unavailable for token 0x' + id.toString(16) + '.'));
+        return row;
+      }
+      const name = details.label + '.gl1';
+      const link = element('a', 'result-name', name);
+      const url = new URL(window.location.href);
+      url.searchParams.set('name', name);
+      link.href = url.href;
+      link.addEventListener('click', event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        searchInput.value = name;
+        search();
+        searchInput.focus();
+      });
+      row.append(link, element('span', 'result-meta-note', details.status + ' · Expires ' + formatDate(details.expiry)),
+        element('span', 'address-val', details.resolved === zeroAddress ? 'No active EVM resolution' : 'Resolution ' + details.resolved));
+      return row;
+    }
+
+    async function showNames(resume = false) {
+      const session = getWalletSession();
+      if (inFlight || !isCurrentLocalSession(session)) return;
+      const request = new AbortController();
+      inFlight = request;
+      const current = () => inFlight === request && isCurrentLocalSession(session);
+      load.disabled = more.disabled = true;
+      status.textContent = 'Checking wallet ownership on Local Anvil…';
+      try {
+        validateLocalConfig();
+        const registry = await createRegistry({ address: localRegistry.address, rpcUrl: localRegistry.rpcUrl,
+          expectedChainId: localRegistry.chainId, signal: request.signal });
+        const result = await readMyNames(registry, { account: session.account, deploymentTxHash: localRegistry.deploymentTxHash,
+          previous: state, resume, signal: request.signal });
+        if (!current()) return;
+        state = result;
+        const block = ' · Block ' + state.target.blockNumber;
+        const loaded = [...state.details.values()].filter(Boolean).length;
+        const detailGap = loaded < state.owned.size;
+        status.textContent = state.balance === 0n ? 'No .gl1 names owned by this wallet' + block
+          : state.owned.size + ' of ' + state.balance + ' names verified' + block
+            + (detailGap ? ' · ' + loaded + ' shown' : '') + (state.issue ? '. ' + state.issue : '');
+        list.replaceChildren(...[...state.details].map(([id, details]) => nameRow(id, details)));
+        list.hidden = !state.details.size;
+        load.textContent = 'Refresh my names';
+        more.hidden = !(state.canContinue || detailGap);
+        more.textContent = state.canContinue ? 'Continue scan' : state.details.size < state.owned.size ? 'Load more names' : 'Retry name details';
+      } catch (error) {
+        if (!current()) return;
+        clearList();
+        status.textContent = error.message;
+      } finally {
+        if (current()) {
+          inFlight = null;
+          load.disabled = more.disabled = false;
+        }
+      }
+    }
+
+    load.addEventListener('click', () => showNames());
+    more.addEventListener('click', () => showNames(true));
+    onWalletSessionChange(reset);
+    window.addEventListener('pagehide', reset);
+    reset();
+  }
 
   // --- Mobile Navigation Toggle ---
   if (mobileToggle && navLinks) {

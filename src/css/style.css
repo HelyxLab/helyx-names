@@ -564,6 +564,10 @@ body {
   margin-top: 18px;
 }
 
+#my-names-list { list-style: none; }
+#my-names-list[hidden] { display: none; }
+#my-names-list .result-name { overflow-wrap: anywhere; }
+
 .address-row {
   display: flex;
   flex-direction: column;

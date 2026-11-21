@@ -2,6 +2,9 @@
 const UINT256_MAX = (1n << 256n) - 1n;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const NONEXISTENT_TOKEN = '0x7e273289';
+const HASH = /^0x[0-9a-f]{64}$/i;
+const ADDRESS = /^0x[0-9a-f]{40}$/i;
+export const TRANSFER_LOG_RANGE = 1024n;
 
 export async function verifyRegistryRuntime(code, expectedFingerprint, source) {
   if (typeof expectedFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/i.test(expectedFingerprint)) {
@@ -32,6 +35,19 @@ function encodeString(value) {
   const bytes = new TextEncoder().encode(value);
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   return uint(bytes.length) + hex.padEnd(Math.ceil(bytes.length / 32) * 64, '0');
+}
+
+function decodeName(value) {
+  const invalid = () => new Error('Invalid name returned by the registry.');
+  if (typeof value !== 'string' || !/^0x(?:[0-9a-f]{64}){3,4}$/i.test(value)
+    || value.slice(2, 66) !== uint(32)) throw invalid();
+  const length = BigInt('0x' + value.slice(66, 130));
+  if (length < 1n || length > 63n) throw invalid();
+  const end = 130 + 2 * Number(length);
+  if (value.length !== 130 + 64 * Math.ceil(Number(length) / 32) || /[^0]/.test(value.slice(end))) throw invalid();
+  const label = String.fromCharCode(...value.slice(130, end).match(/../g).map(byte => parseInt(byte, 16)));
+  if (normalizeName(label) !== label) throw invalid();
+  return label;
 }
 
 function quantity(value) {
@@ -75,7 +91,8 @@ export function normalizeName(label) {
 export async function createRegistry({
   address,
   rpcUrl = 'http://127.0.0.1:8545',
-  expectedChainId = 31337n
+  expectedChainId = 31337n,
+  signal
 } = {}) {
   if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address) || address.toLowerCase() === ZERO_ADDRESS) {
     throw new TypeError('Configure a nonzero deployed registry address.');
@@ -87,15 +104,20 @@ export async function createRegistry({
   uint(expectedChainId);
   const expected = BigInt(expectedChainId);
   let requestId = 0;
+  function requestSignal() {
+    const timeout = AbortSignal.timeout(10000);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
   const metadataResponse = await fetch(new URL('./abi/GL1Names.json', import.meta.url), {
-    signal: AbortSignal.timeout(10000),
+    signal: requestSignal(),
     credentials: 'omit'
   });
   if (!metadataResponse.ok) throw new Error('Registry ABI metadata could not be loaded.');
-  const { methodIdentifiers, runtimeCodeSha256 } = await metadataResponse.json();
+  const { methodIdentifiers, eventIdentifiers, runtimeCodeSha256 } = await metadataResponse.json();
+  const transferTopic = eventIdentifiers?.['Transfer(address,address,uint256)'];
   const signatures = {
     available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
-    idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)',
+    idOf: 'idOf(string)', ownerOf: 'ownerOf(uint256)', balanceOf: 'balanceOf(address)', nameOf: 'nameOf(uint256)',
     resolve: 'resolve(string)', expiries: 'expiries(uint256)',
     registrationVersions: 'registrationVersions(uint256)', shortNamesReleaseAt: 'shortNamesReleaseAt()'
   };
@@ -111,14 +133,14 @@ export async function createRegistry({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-        signal: AbortSignal.timeout(10000),
+        signal: requestSignal(),
         credentials: 'omit',
         redirect: 'error'
       });
     } catch {
       throw new Error('Registry RPC unavailable or timed out.');
     }
-    if (!response.ok) throw new Error('Registry RPC HTTP error ' + response.status + '.');
+    if (!response.ok) throw Object.assign(new Error('Registry RPC HTTP error ' + response.status + '.'), { status: response.status });
     const payload = await response.json();
     if (payload.jsonrpc !== '2.0' || payload.id !== id) throw new Error('Invalid registry RPC response.');
     if (payload.error) throw new RegistryRpcError(payload.error.code, payload.error.data);
@@ -130,12 +152,57 @@ export async function createRegistry({
     if (quantity(await rpc('eth_chainId', [])) !== expected) throw new Error('Unexpected registry chain ID.');
   }
 
-  async function snapshot() {
+  async function isCanonical({ blockNumber, blockHash }) {
     await verifyChain();
-    const block = await rpc('eth_getBlockByNumber', ['latest', false]);
+    const block = await rpc('eth_getBlockByNumber', ['0x' + blockNumber.toString(16), false]);
+    return block != null && quantity(block.number) === blockNumber && block.hash?.toLowerCase() === blockHash;
+  }
+
+  async function deploymentAnchor(transactionHash) {
+    if (typeof transactionHash !== 'string' || transactionHash.length !== 66 || !HASH.test(transactionHash)) {
+      throw new Error('Configure the registry creation transaction hash before scanning history.');
+    }
+    await verifyChain();
+    const receipt = await rpc('eth_getTransactionReceipt', [transactionHash]);
+    if (receipt?.status !== '0x1' || receipt.to !== null || receipt.contractAddress?.toLowerCase() !== address.toLowerCase()
+      || receipt.transactionHash?.toLowerCase() !== transactionHash.toLowerCase() || !HASH.test(receipt.blockHash)) {
+      throw new Error('The configured registry creation receipt could not be verified.');
+    }
+    const anchor = { blockNumber: quantity(receipt.blockNumber), blockHash: receipt.blockHash.toLowerCase() };
+    if (!await isCanonical(anchor)) throw new Error('The registry deployment block is no longer canonical.');
+    return anchor;
+  }
+
+  async function incomingTransferIds(account, fromBlock, toBlock) {
+    if (!HASH.test(transferTopic) || !ADDRESS.test(account) || account.length !== 42
+      || typeof fromBlock !== 'bigint' || typeof toBlock !== 'bigint' || fromBlock < 0n
+      || toBlock < fromBlock || toBlock - fromBlock >= TRANSFER_LOG_RANGE) throw new Error('Invalid registry Transfer filter.');
+    const recipient = '0x' + account.slice(2).toLowerCase().padStart(64, '0');
+    const logs = await rpc('eth_getLogs', [{ address, topics: [transferTopic, null, recipient],
+      fromBlock: '0x' + fromBlock.toString(16), toBlock: '0x' + toBlock.toString(16) }]);
+    if (!Array.isArray(logs)) throw new Error('Invalid registry log response.');
+    if (logs.length > 512) throw new RegistryRpcError(-32005);
+    return logs.map(log => {
+      if (log?.removed || log?.address?.toLowerCase() !== address.toLowerCase() || log.data !== '0x'
+        || log.topics?.length !== 4 || log.topics[0]?.toLowerCase() !== transferTopic || !/^0x0{24}[0-9a-f]{40}$/i.test(log.topics[1])
+        || log.topics[2]?.toLowerCase() !== recipient || !HASH.test(log.topics[3]) || !HASH.test(log.blockHash)
+        || quantity(log.blockNumber) < fromBlock || quantity(log.blockNumber) > toBlock) {
+        throw new Error('Invalid registry Transfer event.');
+      }
+      return BigInt(log.topics[3]);
+    });
+  }
+
+  async function snapshot(anchor) {
+    await verifyChain();
+    const tag = anchor ? '0x' + anchor.blockNumber.toString(16) : 'latest';
+    const block = await rpc('eth_getBlockByNumber', [tag, false]);
     if (!block || !/^0x[0-9a-f]{64}$/i.test(block.hash)) throw new Error('Registry block unavailable.');
     const number = quantity(block.number);
     const timestamp = quantity(block.timestamp);
+    if (anchor && (number !== anchor.blockNumber || block.hash.toLowerCase() !== anchor.blockHash)) {
+      throw new Error('The previous registry snapshot is no longer canonical.');
+    }
     // EIP-1898 pins code and calls to the same canonical block, including across reorgs.
     const blockRef = { blockHash: block.hash, requireCanonical: true };
     const code = await rpc('eth_getCode', [address, blockRef]);
@@ -147,7 +214,10 @@ export async function createRegistry({
       const selector = methodIdentifiers[signatures[method]];
       let encoded;
       if (method === 'shortNamesReleaseAt') encoded = '';
-      else if (method === 'ownerOf' || method === 'expiries' || method === 'registrationVersions') encoded = uint(args[0]);
+      else if (method === 'balanceOf') {
+        if (!ADDRESS.test(args[0]) || args[0].length !== 42) throw new Error('Invalid balance owner address.');
+        encoded = args[0].slice(2).padStart(64, '0');
+      } else if (['nameOf', 'ownerOf', 'expiries', 'registrationVersions'].includes(method)) encoded = uint(args[0]);
       else if (method === 'rentPrice') encoded = uint(64) + uint(args[1]) + encodeString(args[0]);
       else encoded = uint(32) + encodeString(args[0]);
       let result;
@@ -163,6 +233,7 @@ export async function createRegistry({
         throw error;
       }
       await verifyChain();
+      if (method === 'nameOf') return decodeName(result);
       if (typeof result !== 'string' || !/^0x[0-9a-f]{64}$/i.test(result)) throw new Error('Invalid registry return data.');
       const value = BigInt(result);
       if (method === 'available') {
@@ -184,7 +255,8 @@ export async function createRegistry({
   // Verify configuration eagerly, then repeat verification for every new snapshot.
   await snapshot();
   return Object.freeze({
-    snapshot,
+    snapshot, isCanonical, deploymentAnchor, incomingTransferIds,
+    identity: [expected.toString(), address.toLowerCase(), runtimeCodeSha256.toLowerCase()].join(':'),
     ...Object.fromEntries(Object.keys(signatures).map(method => [
       method, async (...args) => (await snapshot())[method](...args)
     ]))
