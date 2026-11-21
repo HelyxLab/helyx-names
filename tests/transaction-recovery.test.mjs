@@ -54,7 +54,7 @@ test('canonical recovery across the real write modules', async t => {
   const txs = new Map();
   const receipts = new Map();
   const sends = [];
-  let blocks, minedNonce, nextHash, locked, expiry, owner, walletResponse, rpcHook, logReads, openingTime;
+  let blocks, minedNonce, nextHash, locked, expiry, owner, walletResponse, rpcHook, storageWrite, logReads, openingTime;
   const head = () => blocks.at(-1);
   const blockFor = tag => tag === 'latest' ? head() : blocks.find(block => block.number === tag);
   function reset() {
@@ -65,7 +65,7 @@ test('canonical recovery across the real write modules', async t => {
     locked = false;
     expiry = 500n;
     owner = account;
-    walletResponse = rpcHook = null;
+    walletResponse = rpcHook = storageWrite = null;
     logReads = 0;
     openingTime = 0n;
   }
@@ -79,7 +79,8 @@ test('canonical recovery across the real write modules', async t => {
     });
   }
   replaceGlobal('localStorage', {
-    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => { storageWrite?.(key, value); storage.set(key, value); },
     removeItem: key => storage.delete(key)
   });
   replaceGlobal('navigator', { locks: { async request(_key, { ifAvailable }, action) {
@@ -116,7 +117,7 @@ test('canonical recovery across the real write modules', async t => {
     blocks.push(block);
     return block;
   }
-  const token = '0x' + word(1);
+  const token = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee';
   const indexed = address => '0x' + word(address);
   function eventFor(tx, block) {
     const selector = tx.input.slice(0, 10);
@@ -195,8 +196,9 @@ test('canonical recovery across the real write modules', async t => {
         }
         if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond(indexed(owner));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(expiry));
-        if ([methods['idOf(string)'], methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
-          methods['available(string)']].includes(selector)) return respond(token);
+        if (selector === methods['idOf(string)']) return respond(token);
+        if ([methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
+          methods['available(string)']].includes(selector)) return respond('0x' + word(1));
         return respond('0x');
       }
       default: return assert.fail('Unexpected RPC ' + method);
@@ -226,6 +228,100 @@ test('canonical recovery across the real write modules', async t => {
     ['Transfer', async () => first.submitTransfer(await first.quoteTransfer(params.label, recipient)),
       () => second.recoverTransfer(), 'pending', 'success']
   ];
+
+  function holdWalletResponse(operation) {
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    walletResponse = tx => {
+      if (operation === 'reveal' && tx.input.startsWith(methods['commit(bytes32)'])) return tx.hash;
+      entered.resolve(tx);
+      return reply.promise;
+    };
+    return { entered: entered.promise, reply };
+  }
+
+  for (const [name, submit, recover, , confirmed] of operations) {
+    const hashField = name === 'commit' ? 'commitTxHash' : name === 'reveal' ? 'revealTxHash' : 'hash';
+
+    await scenario(name + ' saves the first delayed wallet hash for the original account after a session switch', async () => {
+      const { entered, reply } = holdWalletResponse(name);
+      const originalSession = sessions.get('first');
+      const submission = assert.rejects(submit(), /Wallet changed/);
+      try {
+        const tx = await Promise.race([entered, submission.then(() => assert.fail('Wallet prompt was never reached'))]);
+        const [key, saved] = [...storage.entries()][0];
+        const otherKey = key.slice(0, -account.length) + recipient;
+        const otherRecord = JSON.stringify({ account: recipient });
+        storage.set(otherKey, otherRecord);
+        sessions.set('first', { ...originalSession, account: recipient });
+        mine(tx, { replacement: false });
+        let hashWrites = 0;
+        storageWrite = (writtenKey, value) => {
+          assert.equal(writtenKey, key);
+          assert.equal(JSON.parse(value)[hashField], tx.hash);
+          assert.equal(locked, true);
+          hashWrites++;
+        };
+        rpcHook = method => assert.notEqual(method, 'eth_getTransactionReceipt', 'stale session cannot settle');
+        // Simulate a provider emitting two completions for the same request.
+        reply.resolve({ then(resolve) { resolve(tx.hash); resolve(hashOf('f')); } });
+        await submission;
+        assert.equal(hashWrites, 1);
+        const persisted = JSON.parse(storage.get(key));
+        const expected = { ...JSON.parse(saved), [hashField]: tx.hash };
+        if (name === 'commit') expected.commitState = 'submitted';
+        if (name === 'reveal') expected.reveal.state = 'submitted';
+        assert.deepEqual(persisted, expected);
+        assert.equal(storage.get(otherKey), otherRecord);
+
+        storageWrite = rpcHook = null;
+        assert.equal((await recover()).state, confirmed);
+        assert.equal(storage.get(otherKey), otherRecord);
+        assert.equal(sends.length, name === 'reveal' ? 2 : 1);
+      } finally {
+        sessions.set('first', originalSession);
+        reply.resolve(null);
+      }
+    });
+
+    await scenario(name + ' keeps the original intent if writing the wallet hash fails', async () => {
+      const { entered, reply } = holdWalletResponse(name);
+      const submission = assert.rejects(submit(), /Cannot save commitment progress|Storage quota exceeded|Cannot persist address update/);
+      try {
+        const tx = await Promise.race([entered, submission.then(() => assert.fail('Wallet prompt was never reached'))]);
+        const saved = [...storage.entries()];
+        storageWrite = () => { throw new Error('Storage quota exceeded'); };
+        reply.resolve(tx.hash);
+        await submission;
+        assert.deepEqual([...storage.entries()], saved);
+        storageWrite = null;
+        await assert.rejects(second.submitCommitment(params), /existing pending registration|still pending or unresolved/);
+        assert.equal(sends.length, name === 'reveal' ? 2 : 1);
+      } finally {
+        reply.resolve(null);
+      }
+    });
+  }
+
+  for (const remove of [false, true]) {
+    await scenario('a late wallet hash cannot overwrite a ' + (remove ? 'removed' : 'changed') + ' renewal record', async () => {
+      const { entered, reply } = holdWalletResponse('Renew');
+      const submission = assert.rejects(renew(), /saved operation changed/);
+      try {
+        const tx = await Promise.race([entered, submission.then(() => assert.fail('Wallet prompt was never reached'))]);
+        const [key, saved] = [...storage.entries()][0];
+        const changed = JSON.stringify({ ...JSON.parse(saved), hash: hashOf('e') });
+        if (remove) storage.delete(key);
+        else storage.set(key, changed);
+        reply.resolve(tx.hash);
+        await submission;
+        assert.equal(storage.get(key), remove ? undefined : changed);
+        assert.equal(sends.length, 1);
+      } finally {
+        reply.resolve(null);
+      }
+    });
+  }
 
   await scenario('short-name input accepts 1–63 ASCII characters and rejects malformed boundaries', () => {
     for (const label of ['a', 'a0', 'a-b', 'a'.repeat(63)]) {

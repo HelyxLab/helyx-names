@@ -138,7 +138,8 @@ test('coordinate real write modules across simulated tabs', async t => {
           methods['safeTransferFrom(address,address,uint256)'], methods['cancelCommitment(bytes32)']].includes(selector)) return respond('0x');
         if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond('0x' + word(account));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(500));
-        if ([methods['idOf(string)'], methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
+        if (selector === methods['idOf(string)']) return respond('0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee');
+        if ([methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
           methods['available(string)']].includes(selector)) return respond('0x' + word(1));
         return assert.fail('Unexpected call ' + selector);
       }

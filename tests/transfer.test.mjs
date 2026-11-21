@@ -10,8 +10,10 @@ const hashOf = digit => '0x' + digit.repeat(64);
 const [owner, recipient, registryAddress, forwarded] = ['a', 'b', 'c', 'd'].map(address);
 const hash = hashOf('1');
 const blockHash = hashOf('2');
-const id = (1n << 255n) + 123n;
-const tokenWord = '0x' + id.toString(16).padStart(64, '0');
+// Reference from cast keccak lucas. The high bit checks full uint256 precision.
+const tokenWord = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee';
+const id = BigInt(tokenWord);
+const otherOwnedId = 0x88c59a257436444c67e371f5aeb5139dec00694c5f830065baf3e226411a9f6an; // bravo.gl1
 const indexedAddress = value => '0x' + value.slice(2).padStart(64, '0');
 const topic = abi.eventIdentifiers['Transfer(address,address,uint256)'];
 const selector = abi.methodIdentifiers['safeTransferFrom(address,address,uint256)'];
@@ -22,11 +24,11 @@ const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
   .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
-    'import ' + bindings + ' from ' + JSON.stringify(['./transaction-coordination.js', './transaction-recovery.js'].includes(path) ? new URL(path, sourceUrl).href : stub) + ';')
+    'import ' + bindings + ' from ' + JSON.stringify(['./transaction-coordination.js', './transaction-recovery.js', './vendor/keccak256.js'].includes(path) ? new URL(path, sourceUrl).href : stub) + ';')
   .replace('import.meta.url', JSON.stringify(sourceUrl.href)));
 
 test('local safe transfers, receiver callbacks, and receipt recovery', async t => {
-  let state, session, transaction, storage, failure, mined, sends, locked, successful, receiver;
+  let state, session, transaction, storage, failure, mined, sends, simulations, locked, successful, receiver;
   const provider = { async request({ method, params: [tx] }) {
     assert.equal(method, 'eth_sendTransaction');
     assert.deepEqual(tx, { from: owner, to: registryAddress, chainId: '0x7a69', nonce: '0x2', value: '0x0', data: input });
@@ -41,7 +43,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     return hash;
   } };
   function reset() {
-    state = { owner, expiry: 1000n, now: 1000n, version: 1n };
+    state = { owner, expiry: 1000n, now: 1000n, version: 1n, reportedId: id };
     session = { provider, account: owner };
     storage = new Map();
     transaction = null;
@@ -50,6 +52,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     mined = true;
     successful = true;
     sends = 0;
+    simulations = 0;
     locked = false;
   }
   reset();
@@ -63,8 +66,9 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     localRegistry: { rpcUrl: 'http://127.0.0.1:8545' },
     createRegistry: async () => ({ snapshot: async () => ({
       timestamp: state.now,
-      idOf: async label => { assert.equal(label, 'lucas'); return id; },
-      ownerOf: async () => mined && transaction && successful ? (receiver === 'forwarding' ? forwarded : recipient) : state.owner,
+      idOf: async label => { assert.equal(label, 'lucas'); return state.reportedId; },
+      ownerOf: async tokenId => tokenId === otherOwnedId ? owner
+        : mined && transaction && successful ? (receiver === 'forwarding' ? forwarded : recipient) : state.owner,
       resolve: async () => receiver === 'forwarding' ? forwarded : recipient,
       expiries: async () => state.expiry,
       registrationVersions: async () => state.version
@@ -84,6 +88,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
       switch (method) {
         case 'eth_getTransactionCount': return typeof params[1] === 'object' && mined && transaction ? '0x3' : '0x2';
         case 'eth_call':
+          simulations++;
           assert.equal(params[0].from, owner);
           assert.equal(params[0].data, input);
           if (receiver === 'rejecting') {
@@ -139,6 +144,15 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
   reset();
   session.account = forwarded;
   await assert.rejects(quote(), /current owner/);
+  reset();
+  const originalQuote = await quote();
+  state.reportedId = otherOwnedId;
+  await assert.rejects(quote(), /token ID does not match/);
+  await assert.rejects(api.submitTransfer(originalQuote), /token ID does not match/);
+  assert.equal(simulations, 0);
+  assert.equal(sends, 0);
+  assert.equal(storage.size, 0);
+
   reset();
   for (const value of ['', '0xab', address('0'), owner]) await assert.rejects(quote(value));
   for (const timestamp of [1001n, 1000n + 30n * 86400n, 1001n + 30n * 86400n]) {

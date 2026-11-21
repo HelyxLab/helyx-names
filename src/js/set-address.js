@@ -117,9 +117,9 @@ export async function submitAddressChange(accepted) {
       throw new PendingAddressChangeError('Invalid transaction hash. Check pending status before retrying.');
     }
     try {
-      sameSession(session);
       assertPendingRecordUnchanged(read, record);
       save({ ...record, hash: hash.toLowerCase() });
+      sameSession(session);
       return await reconcileAddressUnderLock(context, session);
     } catch (error) {
       throw new PendingAddressChangeError(error.message);

@@ -463,15 +463,17 @@ export async function submitCommitment(parameters, onStage) {
       return { state: rejected ? 'rejected' : 'unknown', label: record.label, numYears: record.numYears,
         detail: commitFailureDetail(commitFailure, rejected), authorizationRequired: !rejected && commitFailure.includes(4100) };
     }
-    assertSession(session);
     assertPendingRecordUnchanged(storedRecord, requesting);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
+      assertSession(session);
       const commitFailure = hash == null || hash === '' ? 'missingHash' : 'invalidHash';
       save({ ...requesting, commitState: 'uncertain', commitFailure });
       return { state: 'unknown', label: record.label, numYears: record.numYears, detail: commitFailureDetail(commitFailure) };
     }
     const submitted = { ...requesting, commitTxHash: hash.toLowerCase(), commitState: 'submitted' };
+    // Record the wallet response for the original operation before consulting the active UI session.
     save(submitted);
+    assertSession(session);
     reportStage('blockchain');
     return checkCommitment(submitted, session);
   });
@@ -869,14 +871,15 @@ export async function completeRegistration(acceptedQuote) {
       save(pending);
       return { state: codes.includes(4001) ? 'revealRejected' : 'revealUnknown', label: record.label, numYears: record.numYears };
     }
-    assertSession(session);
     assertPendingRecordUnchanged(storedRecord, pending);
     if (typeof hash !== 'string' || !HASH.test(hash)) {
+      assertSession(session);
       pending.reveal.state = 'uncertain'; save(pending);
       return { state: 'revealUnknown', label: record.label, numYears: record.numYears };
     }
     pending = { ...pending, revealTxHash: hash.toLowerCase(), reveal: { ...pending.reveal, state: 'submitted' } };
     save(pending);
+    assertSession(session);
     return reconcileReveal(pending, abi, session);
   });
 }

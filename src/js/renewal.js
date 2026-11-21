@@ -139,10 +139,10 @@ export async function submitRenewal(accepted) {
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) throw new PendingTransactionError('Wallet returned no valid hash. Check pending status before retrying.');
     try {
-      assertSession(session);
       assertPendingRecordUnchanged(read, record);
       const submitted = { ...record, hash: hash.toLowerCase() };
       save(submitted);
+      assertSession(session);
       return await reconcile(submitted, abi, session);
     } catch (error) {
       throw new PendingTransactionError(error.message);

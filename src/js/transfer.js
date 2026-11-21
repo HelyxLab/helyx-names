@@ -1,6 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry } from './registry.js';
+import { keccak_256 } from './vendor/keccak256.js';
 import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, normalizeCandidateHash, recoverOperation, recheckRecovery } from './transaction-recovery.js';
@@ -71,17 +72,26 @@ function registryFor(context) {
   return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n });
 }
 
+async function verifiedTokenId(snapshot, label) {
+  const digest = keccak_256(new TextEncoder().encode(label));
+  const tokenId = '0x' + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  if (await snapshot.idOf(label) !== BigInt(tokenId)) {
+    throw new Error('Registry token ID does not match the .gl1 label. Transfer verification stopped.');
+  }
+  return tokenId;
+}
+
 async function quoteAt(context, label, recipient) {
   const registry = await registryFor(context);
   const snapshot = await registry.snapshot();
-  const id = await snapshot.idOf(label);
+  const tokenId = await verifiedTokenId(snapshot, label);
+  const id = BigInt(tokenId);
   const [owner, expiry, version] = await Promise.all([
     snapshot.ownerOf(id), snapshot.expiries(id), snapshot.registrationVersions(id)
   ]);
   if (!owner || owner.toLowerCase() !== context.account) throw new Error('Only the current owner can transfer this name.');
   if (snapshot.timestamp > expiry) throw new Error('This name has expired. Renew it before transferring.');
-  return { account: context.account, contract: context.contract, label, recipient,
-    tokenId: '0x' + id.toString(16).padStart(64, '0'), expiry, version };
+  return { account: context.account, contract: context.contract, label, recipient, tokenId, expiry, version };
 }
 
 export async function quoteTransfer(label, destination) {
@@ -151,10 +161,10 @@ export async function submitTransfer(accepted) {
     }
     if (typeof hash !== 'string' || !HASH.test(hash)) return { state: 'unknown', label };
     try {
-      assertSession(session);
       assertPendingRecordUnchanged(read, record);
       const submitted = { ...record, hash: hash.toLowerCase() };
       save(submitted);
+      assertSession(session);
       return await reconcile(submitted, abi, session);
     } catch (error) {
       throw new PendingTransactionError(error.message);
@@ -187,8 +197,9 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   if (state === 'success') {
     final = await budget.read(20, async () => {
       const snapshot = await (await registryFor(record)).snapshot();
-      const id = await snapshot.idOf(record.label);
-      if (id !== BigInt(record.tokenId)) throw new Error('Saved token ID does not match the name.');
+      const tokenId = await verifiedTokenId(snapshot, record.label);
+      if (tokenId !== record.tokenId) throw new Error('Saved token ID does not match the name.');
+      const id = BigInt(tokenId);
       const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
       return { owner, resolved, expiry };
     });
