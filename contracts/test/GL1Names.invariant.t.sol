@@ -40,6 +40,10 @@ contract Handler is Test {
         return pool[i];
     }
 
+    function accounts() external view returns (address[3] memory) {
+        return actors;
+    }
+
     function register(uint256 idx, uint256 yrs, uint256 extra, uint256 who) external {
         string memory n = pool[idx % pool.length];
         yrs = bound(yrs, 1, 10);
@@ -93,6 +97,27 @@ contract Handler is Test {
                 if (names.resolve(n) != to) ghostResolveBroken = true;
             } catch {}
         } catch {}
+    }
+
+    function setResolver(uint256 idx, uint256 who) external {
+        string memory label = pool[idx % pool.length];
+        try names.ownerOf(names.idOf(label)) returns (address tokenOwner) {
+            vm.prank(tokenOwner);
+            try names.setAddr(label, actors[who % actors.length]) {} catch {}
+        } catch {}
+    }
+
+    function selectPrimaryName(uint256 idx) external {
+        string memory label = pool[idx % pool.length];
+        address resolved = names.resolve(label);
+        if (resolved == address(0)) return;
+        vm.prank(resolved);
+        names.setPrimaryName(label);
+    }
+
+    function clearPrimaryName(uint256 who) external {
+        vm.prank(actors[who % actors.length]);
+        names.clearPrimaryName();
     }
 
     function passTime(uint256 dt) external {
@@ -155,6 +180,25 @@ contract GL1NamesInvariantTest is Test {
     /// transferência nunca deixa a resolução apontando para o dono antigo
     function invariant_TransferNeverLeavesStaleResolution() public view {
         assertFalse(handler.ghostResolveBroken());
+    }
+
+    function invariant_NonemptyReverseResolutionMatchesActiveForwardResolution() public view {
+        address[3] memory accounts = handler.accounts();
+        uint256 labelCount = handler.poolLength();
+        for (uint256 i; i < accounts.length; ++i) {
+            bytes memory fullName = bytes(names.reverseResolve(accounts[i]));
+            if (fullName.length == 0) continue;
+            bool found;
+            for (uint256 j; j < labelCount; ++j) {
+                string memory label = handler.poolName(j);
+                if (keccak256(bytes(string.concat(label, ".gl1"))) == keccak256(fullName)) {
+                    assertEq(names.resolve(label), accounts[i]);
+                    found = true;
+                    break;
+                }
+            }
+            assertTrue(found, "reverse name is outside the registered label pool");
+        }
     }
 
     function invariant_ShortRegistrationRequiresPostOpeningCommit() public view {

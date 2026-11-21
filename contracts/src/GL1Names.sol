@@ -26,6 +26,11 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     uint256 private constant CONSUMED_COMMITMENT = type(uint256).max;
 
     // ---------------------------------------------------------------- estado
+    struct PrimaryName {
+        uint256 tokenId;
+        bool selected;
+    }
+
     string public tld;
 
     /// @notice preço por ano, em wei da moeda nativa (L1)
@@ -42,6 +47,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     uint256 public price1 = 100_000 ether;
     uint256 public price2 = 20_000 ether;
     uint256 public shortNamesReleaseAt; // zero enquanto não agendado
+    mapping(address => PrimaryName) private _primaryNames;
 
     // ---------------------------------------------------------------- eventos
     event NameRegistered(uint256 indexed id, string name, address indexed owner, uint256 expires);
@@ -52,6 +58,8 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     event ShortNamesReleaseScheduled(uint256 openingTime);
     event NameCommitted(address indexed registrant, bytes32 indexed commitment, uint256 expires);
     event CommitmentCancelled(address indexed registrant, bytes32 indexed commitment);
+    event PrimaryNameSet(address indexed account, uint256 indexed tokenId);
+    event PrimaryNameCleared(address indexed account);
 
     // ---------------------------------------------------------------- erros
     error InvalidNamespace();
@@ -74,6 +82,7 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
     error ShortNameCommitmentBeforeRelease();
     error ShortNamesReleaseAlreadyScheduled();
     error InvalidShortNamesReleaseTime();
+    error InvalidPrimaryName();
 
     constructor(string memory tld_, uint256 p3, uint256 p4, uint256 p5)
         ERC721("GenesisL1 Names", "GL1N")
@@ -114,9 +123,31 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
 
     /// @notice endereço para o qual o nome aponta (0x0 se não existe ou expirou)
     function resolve(string calldata name) external view returns (address) {
-        uint256 id = idOf(name);
-        if (_ownerOf(id) == address(0) || block.timestamp > expiries[id]) return address(0);
-        return _resolved[id];
+        return _resolveId(idOf(name));
+    }
+
+    /// @notice Returns the account's active primary .gl1 name, or an empty string.
+    function reverseResolve(address account) external view returns (string memory fullName) {
+        if (account == address(0)) return "";
+        PrimaryName storage primary = _primaryNames[account];
+        if (!primary.selected || _resolveId(primary.tokenId) != account) return "";
+        return string.concat(_names[primary.tokenId], ".", tld);
+    }
+
+    /// @notice Selects an active name that resolves to the caller. Use a bare label.
+    function setPrimaryName(string calldata label) external {
+        _validate(label);
+        uint256 id = idOf(label);
+        address resolved = _resolveId(id);
+        if (resolved == address(0) || resolved != msg.sender) revert InvalidPrimaryName();
+        _primaryNames[msg.sender] = PrimaryName({tokenId: id, selected: true});
+        emit PrimaryNameSet(msg.sender, id);
+    }
+
+    /// @notice Clears the caller's selection, including an expired selection.
+    function clearPrimaryName() external {
+        delete _primaryNames[msg.sender];
+        emit PrimaryNameCleared(msg.sender);
     }
 
     function nameOf(uint256 id) external view returns (string memory) {
@@ -217,6 +248,8 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         uint256 cost = _price(len, numYears);
         if (msg.value < cost) revert InsufficientPayment();
 
+        // Renewal in the grace period restores forward resolution without reviving old consent.
+        if (block.timestamp > expiries[id]) _invalidatePrimaryName(_resolved[id], id);
         expiries[id] = uint64(newExp);
         emit NameRenewed(id, name, newExp);
         _refund(msg.value - cost);
@@ -228,7 +261,11 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
         address nameOwner = _requireOwned(id);
         if (block.timestamp > expiries[id]) revert NameExpired();
         if (msg.sender != nameOwner) revert NotAuthorized();
-        _resolved[id] = addr;
+        address previous = _resolved[id];
+        if (previous != addr) {
+            _invalidatePrimaryName(previous, id);
+            _resolved[id] = addr;
+        }
         emit AddrChanged(id, addr);
     }
 
@@ -277,7 +314,20 @@ contract GL1Names is ERC721, Ownable2Step, ReentrancyGuard {
             revert NameExpired();
         }
         from = super._update(to, tokenId, auth);
+        address previous = _resolved[tokenId];
+        if (from != to || previous != to) _invalidatePrimaryName(previous, tokenId);
         _resolved[tokenId] = to;
+    }
+
+    function _resolveId(uint256 id) private view returns (address) {
+        if (_ownerOf(id) == address(0) || block.timestamp > expiries[id]) return address(0);
+        return _resolved[id];
+    }
+
+    function _invalidatePrimaryName(address account, uint256 id) private {
+        if (account == address(0)) return;
+        PrimaryName storage primary = _primaryNames[account];
+        if (primary.selected && primary.tokenId == id) delete _primaryNames[account];
     }
 
     function _isAvailable(uint256 id) internal view returns (bool) {
