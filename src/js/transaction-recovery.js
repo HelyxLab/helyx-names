@@ -5,6 +5,10 @@ const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const SEARCH_BLOCKS = 12n;
 const REQUEST_LIMIT = 56;
 const TIME_LIMIT = 5000;
+// Public RPCs can take over eight seconds for 12 block reads alone. Limit
+// historical reads separately and leave time for canonical checks before saving.
+const HISTORICAL_SCAN_LIMIT = 8500;
+const HISTORICAL_RECOVERY_LIMIT = 12000;
 
 export class TransactionIntentMismatchError extends Error {}
 
@@ -16,13 +20,14 @@ export function normalizeCandidateHash(hash) {
 }
 
 export function createRecoveryBudget(rpc) {
-  const deadline = performance.now() + TIME_LIMIT;
+  const startedAt = performance.now();
+  let deadline = startedAt + TIME_LIMIT;
   let remaining = REQUEST_LIMIT;
   // Fixed-size snapshot and context reads reserve their RPC count as a group.
   // Only read operations may run through this budget.
-  async function read(count, action) {
+  async function read(count, action, limit = deadline) {
     const error = new Error('Recovery search budget reached. Check pending status again.');
-    const time = deadline - performance.now();
+    const time = limit - performance.now();
     if (time <= 0 || count > remaining) throw error;
     remaining -= count;
     let timer;
@@ -31,13 +36,27 @@ export function createRecoveryBudget(rpc) {
         new Promise((_, reject) => { timer = setTimeout(() => reject(error), time); }),
         action()
       ]);
-      if (performance.now() >= deadline) throw error;
+      if (performance.now() >= limit) throw error;
       return result;
     } finally {
       clearTimeout(timer);
     }
   }
-  return { read, request: (...args) => read(1, () => rpc(...args)) };
+  function startHistoricalScan() {
+    deadline = startedAt + HISTORICAL_RECOVERY_LIMIT;
+    const scanDeadline = startedAt + HISTORICAL_SCAN_LIMIT;
+    let slowestRead = 0;
+    return {
+      async request(...args) {
+        const started = performance.now();
+        const result = await read(1, () => rpc(...args), scanDeadline);
+        slowestRead = Math.max(slowestRead, performance.now() - started);
+        return result;
+      },
+      canContinue: () => scanDeadline - performance.now() > slowestRead
+    };
+  }
+  return { read, request: (...args) => read(1, () => rpc(...args)), startHistoricalScan };
 }
 
 function sameQuantity(value, expected) {
@@ -180,9 +199,10 @@ function verifiedNonce(intent) {
   return intent.hash ? intent.submittedNonce ?? (intent.nonceVerified === true ? intent.nonce : undefined) : undefined;
 }
 
-export async function recoverOperation(request, record, intent, candidateHash) {
-  if (candidateHash === undefined) return recoverTransaction(request, record, intent);
+export async function recoverOperation(budget, record, intent, candidateHash) {
+  if (candidateHash === undefined) return recoverTransaction(budget, record, intent);
 
+  const { request } = budget;
   const submittedNonce = verifiedNonce(intent);
   const original = candidateHash === intent.hash;
   const result = await verifyTransactionCandidate(request, record, { ...intent, hash: candidateHash, nonce: submittedNonce },
@@ -196,7 +216,8 @@ export async function recoverOperation(request, record, intent, candidateHash) {
   return result;
 }
 
-export async function recoverTransaction(request, record, intent) {
+export async function recoverTransaction(budget, record, intent) {
+  const { request } = budget;
   const { hash } = intent;
   const anchor = await verifyRecoveryAnchor(request, record);
   let submittedNonce = verifiedNonce(intent);
@@ -216,7 +237,7 @@ export async function recoverTransaction(request, record, intent) {
     detail: 'Check the original transaction in your wallet. Its submitted nonce could not be verified.' };
 
   try {
-    return await scanReplacements(request, record, intent, anchor, pending);
+    return await scanReplacements(budget, record, intent, anchor, pending);
   } catch {
     return { ...pending, detail: 'Historical replacement search paused. Canonical history could not be verified; check pending status again.' };
   }
@@ -233,7 +254,8 @@ export function replacementProgress(record, result) {
   return cursor && JSON.stringify(cursor) !== JSON.stringify(record.replacementCursor) ? { replacementCursor: cursor } : null;
 }
 
-async function scanReplacements(request, record, intent, anchor, pending) {
+async function scanReplacements(budget, record, intent, anchor, pending) {
+  const { request, canContinue } = budget.startHistoricalScan();
   const { hash, submittedNonce } = pending;
   const head = await request('eth_getBlockByNumber', ['latest', false]);
   if (!HASH.test(head?.hash) || !QUANTITY.test(head?.number)) throw new Error('Canonical recovery head unavailable.');
@@ -258,44 +280,61 @@ async function scanReplacements(request, record, intent, anchor, pending) {
   }
 
   const limit = number + SEARCH_BLOCKS;
-  for (; number <= height && number < limit; number++) {
-    const tag = '0x' + number.toString(16);
-    const block = await request('eth_getBlockByNumber', [tag, true]);
-    if (!sameQuantity(block?.number, tag) || !HASH.test(block.hash)
-      || (!previous && block.hash.toLowerCase() !== anchor.hash.toLowerCase())
-      || (previous && block.parentHash?.toLowerCase() !== previous.hash.toLowerCase())
-      || (number === height && block.hash.toLowerCase() !== head.hash.toLowerCase())
-      || !Array.isArray(block.transactions) || block.transactions.some(tx => !HASH.test(tx?.hash)
-        || !/^0x[0-9a-f]{40}$/i.test(tx.from) || !QUANTITY.test(tx.nonce))) {
-      throw new Error('Canonical recovery block unavailable.');
-    }
-    const candidates = block.transactions.filter(tx => tx.from?.toLowerCase() === record.account
-      && sameQuantity(tx.nonce, submittedNonce));
-    if (candidates.length > 1) return { ...pending, detail: 'Conflicting transactions at the verified nonce. Recovery is unresolved.' };
-    const [tx] = candidates;
-    if (tx) {
-      if (!matchesSender(tx, record) || !sameQuantity(tx.blockNumber, block.number)) throw new Error('Invalid replacement transaction.');
-      const exact = matchesIntent(tx, record, intent);
-      const selfSend = tx.hash.toLowerCase() !== hash && isSelfSend(tx, record);
-      if (!exact && !selfSend) return { ...pending, detail: 'An unrecognized transaction used the verified nonce. Recovery is unresolved.' };
-      const receipt = await request('eth_getTransactionReceipt', [tx.hash]);
-      if (!await canonicalReceipt(request, record, tx, receipt, block)) throw new Error('Replacement receipt unavailable.');
-      if (!exact && !await isCanonicalCancellation(request, record, receipt, block)) {
-        return { ...pending, detail: 'The same-nonce transaction could not be verified as a cancellation. Recovery is unresolved.' };
+  let scanned;
+  let paused = false;
+  try {
+    for (; number <= height && number < limit; number++) {
+      const tag = '0x' + number.toString(16);
+      const block = await request('eth_getBlockByNumber', [tag, true]);
+      if (!sameQuantity(block?.number, tag) || !HASH.test(block.hash)
+        || (!previous && block.hash.toLowerCase() !== anchor.hash.toLowerCase())
+        || (previous && block.parentHash?.toLowerCase() !== previous.hash.toLowerCase())
+        || (number === height && block.hash.toLowerCase() !== head.hash.toLowerCase())
+        || !Array.isArray(block.transactions) || block.transactions.some(tx => !HASH.test(tx?.hash)
+          || !/^0x[0-9a-f]{40}$/i.test(tx.from) || !QUANTITY.test(tx.nonce))) {
+        throw new Error('Canonical recovery block unavailable.');
       }
-      await verifyBlock(request, head.number, head.hash);
-      await verifyRecoveryAnchor(request, record);
-      const state = exact ? (receipt.status === '0x1' ? 'success' : 'reverted') : 'transactionCancelled';
-      return { state, hash: tx.hash.toLowerCase(), receipt, block, submittedNonce };
+      const candidates = block.transactions.filter(tx => tx.from?.toLowerCase() === record.account
+        && sameQuantity(tx.nonce, submittedNonce));
+      if (candidates.length > 1) return { ...pending, detail: 'Conflicting transactions at the verified nonce. Recovery is unresolved.' };
+      const [tx] = candidates;
+      if (tx) {
+        if (!matchesSender(tx, record) || !sameQuantity(tx.blockNumber, block.number)) throw new Error('Invalid replacement transaction.');
+        const exact = matchesIntent(tx, record, intent);
+        const selfSend = tx.hash.toLowerCase() !== hash && isSelfSend(tx, record);
+        if (!exact && !selfSend) return { ...pending, detail: 'An unrecognized transaction used the verified nonce. Recovery is unresolved.' };
+        const receipt = await request('eth_getTransactionReceipt', [tx.hash]);
+        if (!await canonicalReceipt(request, record, tx, receipt, block)) throw new Error('Replacement receipt unavailable.');
+        if (!exact && !await isCanonicalCancellation(request, record, receipt, block)) {
+          return { ...pending, detail: 'The same-nonce transaction could not be verified as a cancellation. Recovery is unresolved.' };
+        }
+        await verifyBlock(request, head.number, head.hash);
+        await verifyRecoveryAnchor(request, record);
+        const state = exact ? (receipt.status === '0x1' ? 'success' : 'reverted') : 'transactionCancelled';
+        return { state, hash: tx.hash.toLowerCase(), receipt, block, submittedNonce };
+      }
+      previous = scanned = block;
+      if (!canContinue()) break;
     }
-    previous = block;
+  } catch {
+    if (!scanned) throw new Error('No historical block could be verified.');
+    paused = true;
   }
-  await verifyRecoveryAnchor(request, record);
-  await verifyBlock(request, head.number, head.hash);
-  if (previous.number !== head.number) await verifyBlock(request, previous.number, previous.hash);
+
+  if (scanned) {
+    // A failed or timed-out read leaves a gap. Only checkpoint the contiguous
+    // prefix before it, after independently rechecking the numbered headers.
+    const verify = budget.request;
+    await Promise.all([
+      verifyRecoveryAnchor(verify, record),
+      verifyBlock(verify, head.number, head.hash),
+      ...(scanned.number === head.number ? [] : [verifyBlock(verify, scanned.number, scanned.hash)])
+    ]);
+  }
   const replacementCursor = { hash, nonce: submittedNonce, blockNumber: previous.number, blockHash: previous.hash.toLowerCase() };
   const reached = BigInt(previous.number);
   return { ...pending, replacementCursor,
-    detail: 'Historical replacement search verified through block ' + reached + ' of ' + height
+    detail: (paused ? 'Historical replacement search paused after verifying through block '
+      : 'Historical replacement search verified through block ') + reached + ' of ' + height
       + '. No verified replacement found yet; the operation remains unresolved.' };
 }

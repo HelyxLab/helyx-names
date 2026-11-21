@@ -1163,6 +1163,154 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal(sends.length, 1);
   });
 
+  await scenario('slow RPC saves a verified prefix beyond the old deadline and resumes at the next block', async t => {
+    await renew();
+    const original = sends.at(-1);
+    const [key] = storage.keys();
+    const saved = JSON.parse(storage.get(key));
+    txs.delete(original.hash);
+    for (let index = 0; index < 14; index++) advance();
+    const replacement = mine(original);
+    const fullReads = [];
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    rpcHook = (method, [tag, full]) => {
+      now += 750;
+      if (method === 'eth_getBlockByNumber' && full) fullReads.push(BigInt(tag));
+    };
+
+    const partial = await second.recoverRenewal();
+    assert.equal(partial.state, 'unknown');
+    assert.match(partial.detail, /verified through block.*remains unresolved/);
+    assert.ok(fullReads.length * 750 > 5000, 'full block reads alone exceeded the former budget');
+    assert.ok(fullReads.length < 12, 'observed latency limited the batch');
+    const { replacementCursor, ...intent } = JSON.parse(storage.get(key));
+    const last = fullReads.at(-1);
+    assert.deepEqual(intent, saved);
+    assert.deepEqual(replacementCursor, { hash: original.hash, nonce: original.nonce,
+      blockNumber: hex(last), blockHash: blockFor(hex(last)).hash });
+
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber' && full) fullReads.push(BigInt(tag));
+    };
+    fullReads.length = 0;
+    const settled = await first.recoverRenewal();
+    assert.equal(fullReads[0], last + 1n);
+    assert.equal(settled.hash, replacement.hash);
+    assert.equal(settled.state, 'success');
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+  });
+
+  for (const failure of ['missing block', 'RPC failure', 'checkpoint hash mismatch']) {
+    await scenario('a ' + failure + ' after a contiguous prefix only saves a canonical checkpoint', async () => {
+      await renew();
+      const original = sends.at(-1);
+      const [key] = storage.keys();
+      const saved = JSON.parse(storage.get(key));
+      txs.delete(original.hash);
+      const tip = advance();
+      const gap = advance();
+      const replacement = mine(original);
+      const tipIndex = blocks.indexOf(tip);
+      const gapIndex = blocks.indexOf(gap);
+      if (failure === 'missing block') blocks.splice(gapIndex, 1);
+      rpcHook = (method, [tag, full]) => {
+        if (method === 'eth_getBlockByNumber' && full && tag === gap.number && failure !== 'missing block') {
+          if (failure === 'checkpoint hash mismatch') blocks[tipIndex] = { ...tip, hash: hashOf('e') };
+          throw new Error('RPC failure');
+        }
+      };
+      const partial = await second.recoverRenewal();
+      assert.equal(partial.state, 'unknown');
+      assert.match(partial.detail, /search paused/);
+      const { replacementCursor, ...intent } = JSON.parse(storage.get(key));
+      assert.deepEqual(intent, saved);
+      assert.deepEqual(replacementCursor, failure === 'checkpoint hash mismatch' ? undefined : {
+        hash: original.hash, nonce: original.nonce, blockNumber: tip.number, blockHash: tip.hash
+      });
+
+      if (failure === 'missing block') blocks.splice(gapIndex, 0, gap);
+      blocks[tipIndex] = tip;
+      const resumed = [];
+      rpcHook = (method, [tag, full]) => {
+        if (method === 'eth_getBlockByNumber' && full) resumed.push(tag);
+      };
+      assert.equal((await first.recoverRenewal()).hash, replacement.hash);
+      assert.equal(resumed[0], replacementCursor ? gap.number : saved.anchorBlockNumber);
+      assert.equal(sends.length, 1);
+    });
+  }
+
+  await scenario('a timed-out scan saves only the verified prefix under the shared lock', async t => {
+    await renew();
+    const original = sends.at(-1);
+    const [key] = storage.keys();
+    const saved = JSON.parse(storage.get(key));
+    txs.delete(original.hash);
+    const tip = advance();
+    const replacement = mine(original);
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber' && full && tag === replacement.blockNumber) {
+        entered.resolve();
+        return response.promise;
+      }
+    };
+    const recovery = first.recoverRenewal();
+    await Promise.race([entered.promise, recovery.then(() => assert.fail('Historical block read did not start'))]);
+    try {
+      await assert.rejects(second.submitCommitment(params), second.TransactionLockBusyError);
+      assert.deepEqual(JSON.parse(storage.get(key)), saved);
+    } finally {
+      now += 9000;
+      t.mock.timers.tick(9000);
+      const partial = await recovery;
+      assert.equal(partial.state, 'unknown');
+      assert.match(partial.detail, /search paused after verifying through block 17/);
+      response.resolve();
+    }
+    const { replacementCursor, ...intent } = JSON.parse(storage.get(key));
+    assert.deepEqual(intent, saved);
+    assert.equal(replacementCursor.blockNumber, tip.number);
+    assert.equal(replacementCursor.blockHash, tip.hash);
+
+    const resumed = [];
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber' && full) resumed.push(tag);
+    };
+    assert.equal((await second.recoverRenewal()).hash, replacement.hash);
+    assert.deepEqual(resumed, [replacement.blockNumber]);
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+  });
+
+  await scenario('a complete scan without a match keeps the wallet hash and the payment blocked', async () => {
+    await renew();
+    const original = sends.at(-1);
+    const [key] = storage.keys();
+    const saved = JSON.parse(storage.get(key));
+    txs.delete(original.hash);
+    advance();
+    minedNonce = BigInt(original.nonce) + 1n; // Fixture for nonce movement with no matching EVM transaction.
+
+    assert.equal((await second.recoverRenewal()).state, 'unknown');
+    const { replacementCursor, ...intent } = JSON.parse(storage.get(key));
+    assert.deepEqual(intent, saved);
+    assert.equal(replacementCursor.blockNumber, head().number);
+    rpcHook = (method, [tag, full]) => {
+      if (method === 'eth_getBlockByNumber') assert.equal(full, false, 'the verified head needs no rescan');
+    };
+    assert.equal((await first.recoverRenewal()).state, 'unknown');
+    await assert.rejects(second.submitCommitment(params), /saved renewal is still pending/);
+    assert.deepEqual(JSON.parse(storage.get(key)), { ...saved, replacementCursor });
+    assert.equal(sends.length, 1);
+  });
+
   await scenario('a displaced replacement cursor restarts from the signing anchor', async () => {
     await renew();
     const original = sends.at(-1);

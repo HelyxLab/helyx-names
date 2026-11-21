@@ -173,7 +173,7 @@ export async function submitTransfer(accepted) {
 }
 
 async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
-  const result = await recoverOperation(budget.request, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash);
+  const result = await recoverOperation(budget, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
   const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;

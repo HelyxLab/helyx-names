@@ -142,7 +142,7 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
   const abi = await budget.read(0, metadata);
-  const result = await recoverOperation(budget.request, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
+  const result = await recoverOperation(budget, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
   const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;

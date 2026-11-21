@@ -563,7 +563,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     if (walletHash) result.submittedNonce = result.nonce;
     else if (submittedNonce !== undefined) result.submittedNonce = submittedNonce;
   } else {
-    result = await recoverTransaction(request, record, { ...intent, submittedNonce, replacementCursor: record.replacementCursor });
+    result = await recoverTransaction(budget, record, { ...intent, submittedNonce, replacementCursor: record.replacementCursor });
   }
   const { state, hash, receipt, block } = result;
   const summary = { state, label: record.label, numYears: record.numYears, hash,
@@ -916,7 +916,7 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
   const { anchorBlockNumber, anchorBlockHash } = record.reveal.anchor;
   const signingContext = { ...record, anchorBlockNumber, anchorBlockHash };
   await verifyRuntimeCode(record, abi, request);
-  const result = await recoverOperation(request, signingContext, {
+  const result = await recoverOperation(budget, signingContext, {
     hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
     submittedNonce: record.reveal.submittedNonce, replacementCursor: record.reveal.replacementCursor,
     input: registrationInput(record, abi), value: record.reveal.price
