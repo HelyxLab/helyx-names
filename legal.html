@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Legal &amp; Transparency | Helyx Names</title>
+  <meta name="description" content="Terms of use, risks, privacy, and licensing for the experimental Helyx Names service.">
+  <link rel="icon" type="image/svg+xml" href="./public/favicon.svg">
+  <link rel="stylesheet" href="./src/css/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+</head>
+<body class="about-page">
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./index.html" class="brand-link">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round">
+            <path d="M4 6v12M20 6v12M4 12h16"></path>
+            <circle cx="12" cy="12" r="3" fill="#6366f1"></circle>
+          </svg>
+        </span>
+        <span class="brand-name">Helyx Names</span>
+      </a>
+      <nav aria-label="Primary navigation">
+        <a href="./index.html" class="nav-link">Home</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container about-content">
+    <h1 class="hero-title">Legal &amp; Transparency</h1>
+    <p>Helyx Names is an independent, experimental naming service being developed for Genesis L1. The initial release is EVM-only and uses the .gl1 namespace. Public Genesis L1 transactions are currently disabled.</p>
+
+    <section class="about-section" aria-labelledby="terms">
+      <h2 id="terms" class="section-title">Terms of Use</h2>
+      <p>Use Helyx Names lawfully and only with wallets you are authorized to use. Protect your recovery phrase and private keys. Before signing, check the network, wallet account, .gl1 name, destination address, and amounts shown by your wallet.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="transaction-risks">
+      <h2 id="transaction-risks" class="section-title">Blockchain and transaction risks</h2>
+      <p>Smart contract defects, network faults, or wallet errors can affect name ownership, resolution, or funds. When transactions are available, registration or renewal charges may apply in addition to network fees. A transaction that reverts on-chain can still incur a network fee, and confirmed transactions may be irreversible.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="expiry">
+      <h2 id="expiry" class="section-title">Expiration and renewal</h2>
+      <p>.gl1 registrations expire unless they are renewed. Check your name’s expiration and allow time for your renewal to settle on-chain. An expired name may stop resolving and can become available to someone else after the grace period.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="availability">
+      <h2 id="availability" class="section-title">Availability and dependencies</h2>
+      <p>Availability depends on Genesis L1, RPC providers, and compatible EVM wallets. These services may be interrupted, delayed, or temporarily out of sync. If a transaction’s outcome is uncertain, check its status before trying again.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="privacy">
+      <h2 id="privacy" class="section-title">Privacy and browser storage</h2>
+      <p>The frontend uses browser local storage to remember the selected wallet provider and retain information for pending-operation recovery. Pending registration data may include a locally stored secret needed to complete or recover the registration. Clearing site data or switching browsers can affect recovery.</p>
+      <p>The frontend currently uses no application-defined cookies or analytics. It requests fonts from Google Fonts and uses RPC endpoints for network requests. Your wallet may use its own RPC provider. External providers may receive request data and network information under their own practices. Wallet addresses and transaction details can be publicly visible on the blockchain.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="warranties">
+      <h2 id="warranties" class="section-title">Warranties, liability, and your rights</h2>
+      <p>To the extent permitted by applicable law, Helyx Names is provided as is and as available, without warranties of uninterrupted access, accuracy, security, or fitness for a particular purpose. Liability for indirect or consequential losses arising from use of the service is excluded only to the extent permitted by applicable law. All liabilities, rights, and remedies that cannot be excluded or limited under applicable law are preserved.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="licensing">
+      <h2 id="licensing" class="section-title">Open-source and third-party licensing</h2>
+      <p>Third-party components are governed by their respective licenses.</p>
+      <ul class="licenses-list">
+        <li><a href="./licenses.html">Open Source Licenses</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-bottom">
+      <span>&copy; 2026 Helyx Names. Independent naming protocol for Genesis L1.</span>
+      <a class="footer-link" href="./index.html">Back to Helyx Names</a>
+    </div>
+  </footer>
+</body>
+</html>
