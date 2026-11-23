@@ -140,7 +140,7 @@ test('management recovery preserves pending status on lock contention and drops 
   let recover = async () => ({ state: 'pending', hash: '0x123' });
   const verified = [];
   const check = (operation, hash) => {
-    if (hash === undefined) return recover();
+    if (hash === undefined) return recover(operation);
     verified.push([operation, hash]);
     return { state: 'candidateConfirmed' };
   };
@@ -150,7 +150,7 @@ test('management recovery preserves pending status on lock contention and drops 
       querySelector: () => null, querySelectorAll: () => [], createElement: () => new Element(),
       addEventListener: (_name, handler) => handler()
     },
-    window: { addEventListener() {}, location: { href: 'http://localhost/' } },
+    window: { addEventListener() {}, location: { href: 'http://localhost/' }, history: { replaceState() {} } },
     walletNetworkMode: 'local', localRegistry: { address: account },
     URL, clearInterval() {}, TransactionLockBusyError,
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
@@ -196,9 +196,42 @@ test('management recovery preserves pending status on lock contention and drops 
   assert.deepEqual(verified, operations.map(([, , operation]) => [operation, hash]));
   assert.deepEqual(statuses.map(node => node.textContent), pendingMessages);
 
+  const [addressCheck, renewalCheck, transferCheck] = operations.map(([, label]) =>
+    results.siblings.find(node => node.textContent === label));
+  const addressStatus = statuses.find(node => node.textContent.includes('Address update'));
+  const renewalStatus = statuses.find(node => node.textContent.includes('Renewal'));
+  const transferStatus = statuses.find(node => node.textContent.includes('Transfer'));
+  assert.ok(statuses.every(node => node.className.includes('transaction-status')));
+  recover = async () => ({ state: 'success', label: 'lucas', clearing: true, hash });
+  await addressCheck.handlers.click();
+  assert.match(addressStatus.textContent, /Address cleared and verified/);
+  assert.ok(addressStatus.textContent.includes(hash));
+  assert.equal(renewalCheck.hidden, false);
+  assert.match(renewalStatus.textContent, /pending confirmation/);
+
+  recover = async () => { throw new Error('Transfer status unavailable.'); };
+  await transferCheck.handlers.click();
+  recover = async () => ({ state: 'success', label: 'lucas', hash });
+  await renewalCheck.handlers.click();
+  assert.equal(addressStatus.hidden, true);
+  assert.match(renewalStatus.textContent, /Renewal confirmed/);
+  assert.ok(renewalStatus.textContent.includes(hash));
+  assert.equal(transferStatus.hidden, false);
+  assert.equal(transferStatus.textContent, 'Transfer status unavailable.');
+  assert.equal(transferCheck.hidden, false);
+
+  recover = async () => ({ state: 'pending', hash });
+  await renewalCheck.handlers.click();
+  recover = async () => ({ state: 'success', label: 'lucas', hash });
+  await transferCheck.handlers.click();
+  assert.match(transferStatus.textContent, /Transfer confirmed/);
+  assert.equal(renewalStatus.hidden, false);
+  assert.equal(renewalCheck.hidden, false);
+  assert.match(renewalStatus.textContent, /pending confirmation/);
+
   recover = async () => ({ state: 'none' });
   for (const [timerName] of operations) {
-    await retries(timerName)[0].fn();
+    await retries(timerName)[0]?.fn();
     assert.equal(retries(timerName).length, 0);
   }
 

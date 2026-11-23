@@ -208,8 +208,19 @@ document.addEventListener('DOMContentLoaded', () => {
     return { button, controls, show };
   }
 
+  let latestConfirmation;
+  function setManagementStatus(status, message, confirmed = false) {
+    if (confirmed && latestConfirmation && latestConfirmation !== status) {
+      latestConfirmation.textContent = '';
+      latestConfirmation.hidden = true;
+    }
+    if (confirmed || latestConfirmation === status) latestConfirmation = confirmed ? status : undefined;
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
   let transferControls;
-  const transferStatus = element('p', 'wallet-status registry-address', '');
+  const transferStatus = element('p', 'wallet-status registry-address transaction-status', '');
   transferStatus.hidden = true;
   transferStatus.setAttribute('role', 'status');
   const checkTransfer = element('button', 'btn registration-secondary', 'Check pending transfer');
@@ -227,9 +238,9 @@ document.addEventListener('DOMContentLoaded', () => {
       finalityPending: 'Transfer receipt found. Waiting for Local Anvil finality.',
       reverted: 'Transfer reverted.', transactionCancelled: 'Transfer cancelled in the wallet.', success: 'Transfer confirmed.'
     };
-    transferStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
-      + (progress.hash ? ' Transaction: ' + progress.hash : '');
-    transferStatus.hidden = progress.state === 'none';
+    setManagementStatus(transferStatus, progress.state === 'none' ? '' : messages[progress.state]
+      + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
+      progress.state === 'success');
     checkTransfer.hidden = !transferPending;
     transferVerification.show(transferPending ? 'Transfer' : null);
     if (transferPending) transferTimer = setTimeout(checkTransferProgress, 3000);
@@ -240,8 +251,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function showTransferError(error) {
-    transferStatus.hidden = false;
-    transferStatus.textContent = error.message;
+    setManagementStatus(transferStatus, error.message);
     checkTransfer.hidden = false;
     transferPending ||= error instanceof PendingTransactionError;
     transferVerification.show(transferPending ? 'Transfer' : null);
@@ -273,7 +283,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let renewalBusy = false;
   let renewalPending = false;
   let renewalControls;
-  const renewalStatus = element('p', 'wallet-status registry-address', '');
+  const renewalStatus = element('p', 'wallet-status registry-address transaction-status', '');
   renewalStatus.hidden = true;
   renewalStatus.setAttribute('role', 'status');
   const checkRenewal = element('button', 'btn registration-secondary', 'Check pending renewal');
@@ -294,9 +304,9 @@ document.addEventListener('DOMContentLoaded', () => {
       reverted: 'Renewal reverted. Review a fresh quote before retrying.',
       transactionCancelled: 'Renewal cancelled in the wallet. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
     };
-    renewalStatus.textContent = messages[progress.state] + (progress.detail ? ' ' + progress.detail : '')
-      + (progress.hash ? ' Transaction: ' + progress.hash : '');
-    renewalStatus.hidden = progress.state === 'none';
+    setManagementStatus(renewalStatus, progress.state === 'none' ? '' : messages[progress.state]
+      + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
+      progress.state === 'success');
     if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
     if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
@@ -322,13 +332,13 @@ document.addEventListener('DOMContentLoaded', () => {
         renewalTimer = setTimeout(checkRenewalProgress, recoveryRetryDelay);
         return;
       }
-      renewalStatus.textContent = error.message;
-      renewalStatus.hidden = false;
+      setManagementStatus(renewalStatus, error.message);
       checkRenewal.hidden = false;
     }
   }
   checkRenewal.addEventListener('click', checkRenewalProgress);
-  const addressStatus = element('p', 'wallet-status registry-address', '');
+  const addressStatus = element('p', 'wallet-status registry-address transaction-status', '');
+  addressStatus.hidden = true;
   addressStatus.setAttribute('role', 'status');
   addressStatus.setAttribute('aria-live', 'polite');
   const checkAddress = element('button', 'btn registration-secondary', 'Check pending address update');
@@ -344,8 +354,9 @@ document.addEventListener('DOMContentLoaded', () => {
       success: progress.clearing ? 'Address cleared and verified.' : 'Address updated and verified.',
       reverted: 'Address update reverted. Review before retrying.',
       transactionCancelled: 'Address update cancelled in the wallet.' };
-    addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
-      + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : '');
+    setManagementStatus(addressStatus, progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
+      + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
+      progress.state === 'success');
     checkAddress.hidden = !addressPending;
     addressVerification.show(addressPending ? 'Set Address' : null);
     clearTimeout(addressTimer);
@@ -375,7 +386,7 @@ document.addEventListener('DOMContentLoaded', () => {
         addressTimer = setTimeout(checkAddressProgress, recoveryRetryDelay);
         return;
       }
-      addressStatus.textContent = 'Local Anvil · ' + error.message;
+      setManagementStatus(addressStatus, 'Local Anvil · ' + error.message);
       checkAddress.hidden = false;
     }
   }
@@ -636,19 +647,19 @@ document.addEventListener('DOMContentLoaded', () => {
     addressPending = false;
     ++transferVersion;
     clearTimeout(transferTimer);
-    transferStatus.hidden = checkTransfer.hidden = true;
+    setManagementStatus(transferStatus, '');
+    checkTransfer.hidden = true;
     if (transferControls) transferControls.hidden = true;
     ++renewalVersion;
     clearTimeout(renewalTimer);
     renewalPending = false;
-    renewalStatus.textContent = '';
-    renewalStatus.hidden = true;
+    setManagementStatus(renewalStatus, '');
     checkRenewal.hidden = true;
     if (renewalControls) renewalControls.hidden = true;
     ++addressVersion;
     clearTimeout(addressTimer);
     if (addressControls) addressControls.hidden = true;
-    addressStatus.textContent = '';
+    setManagementStatus(addressStatus, '');
     checkAddress.hidden = true;
     stopStatusPolling();
     stopCountdown();
@@ -873,11 +884,11 @@ document.addEventListener('DOMContentLoaded', () => {
       clear.addEventListener('click', () => { if (!clear.hidden) return saveAddress(true); });
       async function saveAddress(clearing) {
         if (clearing && addressPending) {
-          addressStatus.textContent = 'An address update is already pending. Check its status before retrying.';
+          setManagementStatus(addressStatus, 'An address update is already pending. Check its status before retrying.');
           return;
         }
         if (submissionInProgress()) {
-          if (clearing) addressStatus.textContent = busyMessage;
+          if (clearing) setManagementStatus(addressStatus, busyMessage);
           else validation.textContent = busyMessage;
           return;
         }
@@ -892,7 +903,7 @@ document.addEventListener('DOMContentLoaded', () => {
             : 'Change ' + quote.label + '.gl1 from ' + quote.current + ' to ' + quote.address + '.';
           if (!clearing) proposed.textContent = confirmation;
           if (!window.confirm(confirmation + ' Network gas fees apply on Local Anvil.')) return;
-          addressStatus.textContent = 'Local Anvil · Confirm the address update in your wallet.';
+          setManagementStatus(addressStatus, 'Local Anvil · Confirm the address update in your wallet.');
           const progress = await submitAddressChange(quote);
           if (version === addressVersion) {
             showAddressProgress(progress);
@@ -902,7 +913,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (version === addressVersion) {
             addressPending ||= error instanceof PendingAddressChangeError;
             validation.textContent = error.message;
-            addressStatus.textContent = 'Local Anvil · ' + error.message;
+            setManagementStatus(addressStatus, 'Local Anvil · ' + error.message);
             checkAddress.hidden = !addressPending;
             addressVerification.show(addressPending ? 'Set Address' : null);
           }
@@ -1120,8 +1131,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (version !== transferVersion) return;
         if (!window.confirm('Transfer ' + label + '.gl1 to ' + quote.recipient
           + '? This moves ownership and resets resolution. Local Anvil, gas only.')) return;
-        transferStatus.hidden = false;
-        transferStatus.textContent = 'Checking the transfer before opening your wallet.';
+        setManagementStatus(transferStatus, 'Checking the transfer before opening your wallet.');
         const progress = await submitTransfer(quote);
         if (version === transferVersion) showTransfer(progress);
       } catch (error) {
@@ -1193,15 +1203,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const version = ++renewalVersion;
       clearTimeout(renewalTimer);
       duration.disabled = save.disabled = cancel.disabled = true;
-      renewalStatus.textContent = 'Checking the renewal quote before opening your wallet.';
-      renewalStatus.hidden = false;
+      setManagementStatus(renewalStatus, 'Checking the renewal quote before opening your wallet.');
       try {
         const progress = await submitRenewal(quote);
         if (version === renewalVersion) showRenewal(progress);
       } catch (error) {
         if (version === renewalVersion) {
           renewalPending ||= error instanceof PendingTransactionError;
-          renewalStatus.textContent = error.message;
+          setManagementStatus(renewalStatus, error.message);
           checkRenewal.hidden = !renewalPending;
           renewalVerification.show(renewalPending ? 'Renewal' : null);
           if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
