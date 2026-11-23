@@ -102,15 +102,18 @@ export async function createRegistry({
   rpcUrl = 'http://127.0.0.1:8545',
   expectedChainId = 31337n,
   abiVersion = '5.0',
+  abiMetadata,
+  provider,
   signal
 } = {}) {
   if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address) || address.toLowerCase() === ZERO_ADDRESS) {
     throw new TypeError('Configure a nonzero deployed registry address.');
   }
-  const endpoint = new URL(rpcUrl);
-  if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+  const endpoint = provider === undefined ? new URL(rpcUrl) : null;
+  if (endpoint && (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password)) {
     throw new TypeError('Use an HTTP RPC URL without embedded credentials.');
   }
+  if (!endpoint && typeof provider?.request !== 'function') throw new TypeError('Use a provider with a request method.');
   uint(expectedChainId);
   const expected = BigInt(expectedChainId);
   let requestId = 0;
@@ -118,12 +121,13 @@ export async function createRegistry({
     const timeout = AbortSignal.timeout(10000);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
-  const metadataResponse = await fetch(registryAbiUrl(abiVersion), {
-    signal: requestSignal(),
-    credentials: 'omit'
-  });
-  if (!metadataResponse.ok) throw new Error('Registry ABI metadata could not be loaded.');
-  const { methodIdentifiers, eventIdentifiers, runtimeCodeSha256 } = await metadataResponse.json();
+  const metadataUrl = registryAbiUrl(abiVersion);
+  if (abiMetadata === undefined) {
+    const response = await fetch(metadataUrl, { signal: requestSignal(), credentials: 'omit' });
+    if (!response.ok) throw new Error('Registry ABI metadata could not be loaded.');
+    abiMetadata = await response.json();
+  }
+  const { methodIdentifiers, eventIdentifiers, runtimeCodeSha256 } = abiMetadata;
   const transferTopic = eventIdentifiers?.['Transfer(address,address,uint256)'];
   const signatures = {
     available: 'available(string)', rentPrice: 'rentPrice(string,uint256)',
@@ -137,6 +141,25 @@ export async function createRegistry({
   }
 
   async function rpc(method, params, includeRevertData = false) {
+    if (!endpoint) {
+      const request = requestSignal();
+      let onAbort;
+      try {
+        request.throwIfAborted();
+        const timeout = new Promise((_, reject) => {
+          onAbort = () => reject(request.reason);
+          request.addEventListener('abort', onAbort, { once: true });
+        });
+        return await Promise.race([timeout, provider.request({ method, params })]);
+      } catch (error) {
+        if (!request.aborted && Number.isSafeInteger(error?.code)) {
+          throw new RegistryRpcError(error.code, includeRevertData ? error.data : undefined);
+        }
+        throw new Error('Registry RPC unavailable or timed out.');
+      } finally {
+        request.removeEventListener('abort', onAbort);
+      }
+    }
     const id = ++requestId;
     let response;
     try {

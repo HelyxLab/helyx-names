@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Developers | Helyx Names</title>
+  <meta name="description" content="Integrate .gl1 name and address lookups with the read-only Helyx Names resolver SDK.">
+  <link rel="icon" type="image/svg+xml" href="./public/favicon.svg">
+  <link rel="stylesheet" href="./src/css/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+</head>
+<body class="about-page">
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./index.html" class="brand-link">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round">
+            <path d="M4 6v12M20 6v12M4 12h16"></path>
+            <circle cx="12" cy="12" r="3" fill="#6366f1"></circle>
+          </svg>
+        </span>
+        <span class="brand-name">Helyx Names</span>
+      </a>
+      <nav aria-label="Primary navigation">
+        <a href="./index.html" class="nav-link">Home</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container about-content">
+    <h1 class="hero-title">Developers</h1>
+    <p>Use the Helyx Names SDK to look up a .gl1 name’s EVM address or an address’s primary .gl1 name. The SDK is ready for integration. Mainnet resolution is unavailable until a GL1Names deployment is published.</p>
+
+    <section class="about-section" aria-labelledby="configuration">
+      <h2 id="configuration" class="section-title">Network and configuration</h2>
+      <dl class="about-validator">
+        <dt>Network</dt><dd>Genesis L1 EVM</dd>
+        <dt>Chain ID</dt><dd>29</dd>
+        <dt>Namespace</dt><dd><code>.gl1</code></dd>
+      </dl>
+      <p class="registry-address">Keep <code>src/js/resolver-sdk.js</code>, <code>src/js/registry.js</code>, and <code>src/js/abi/GL1Names.v5.1.json</code> in their repository layout. Import the SDK from a browser ES module served over HTTPS or localhost, or from an ES module on Node.js 22 or later. Supply the address of the verified GL1Names 5.1 deployment and a Genesis L1 RPC URL that supports block-hash-pinned reads. Browser requests also need CORS access from your site. A compatible <code>provider</code> with <code>request({ method, params })</code> can be supplied in place of <code>rpcUrl</code>.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="examples">
+      <h2 id="examples" class="section-title">Forward and reverse lookups</h2>
+      <p>This example is a module at the repository root. Pass the verified deployment address, your RPC URL, and the EVM address you want to look up.</p>
+      <pre><code>import {
+  createGl1Resolver
+} from './src/js/resolver-sdk.js';
+
+export async function lookup(
+  contractAddress, rpcUrl, address
+) {
+  const resolver =
+    await createGl1Resolver({
+      contractAddress, rpcUrl
+    });
+
+  const destination = await resolver
+    .resolveGl1('example.gl1');
+  const primaryName = await resolver
+    .reverseResolveGl1(address);
+  return {
+    destination, primaryName
+  };
+}</code></pre>
+      <p>Forward lookup accepts a lowercase .gl1 name or bare label. Both methods return <code>null</code> when the contract has no active resolution for the input. Invalid inputs, RPC failures, a wrong chain ID, and mismatched registry bytecode produce errors. The SDK uses read-only calls and requires no wallet connection or transaction signing.</p>
+    </section>
+
+    <section class="about-section" aria-labelledby="source">
+      <h2 id="source" class="section-title">Source</h2>
+      <ul class="licenses-list">
+        <li><a href="https://github.com/HelyxLab/helyx-names">Helyx Names on GitHub</a></li>
+        <li><a href="./licenses.html">Open Source Licenses</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-bottom">
+      <span>&copy; 2026 Helyx Names. Independent naming protocol for Genesis L1.</span>
+      <a class="footer-link" href="./index.html">Back to Helyx Names</a>
+    </div>
+  </footer>
+</body>
+</html>
