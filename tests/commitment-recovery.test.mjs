@@ -26,11 +26,12 @@ const inputs = { account, chainId: '0x7a69', contract, label: 'lucas', numYears:
 const record = { schema: 1, ...inputs,
   anchorBlockNumber: '0x1', anchorBlockHash: hash('1'), commitTxHash: hash('4'), revealTxHash: null,
   commitment: calculateCommitment(inputs), commitState: 'submitted', commitNonce: '0x0', reveal: null };
-const commitBlock = { number: '0x2', hash: hash('2'), timestamp: quantity(1000) };
+const commitBlock = { number: '0x2', hash: hash('2'), timestamp: quantity(1000), transactions: [record.commitTxHash] };
+const position = block => ({ blockNumber: block.number, blockHash: block.hash, transactionIndex: '0x0' });
 const accountTopic = '0x' + account.slice(2).padStart(64, '0');
 const committed = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
 const cancelled = abi.eventIdentifiers['CommitmentCancelled(address,bytes32)'];
-const log = (topic, block, index, data) => ({ address: contract, blockNumber: block.number, blockHash: block.hash,
+const log = (topic, block, index, data) => ({ address: contract, ...position(block),
   logIndex: quantity(index), topics: [topic, accountTopic, record.commitment], data, transactionHash: record.commitTxHash });
 const commitLog = log(committed, commitBlock, 0, '0x' + word(87400));
 
@@ -71,30 +72,32 @@ test('commitment recovery verifies current state before reporting readiness or d
         annualPrice = priceAfterBalance ?? annualPrice;
         return response('0x1000');
       case 'eth_getCode': return response(code);
-      case 'eth_getBlockByNumber':
-        return response(params[0] === '0x1' ? { number: '0x1', hash: hash('1') }
-          : params[0] === '0x2' ? commitBlock : params[0] === 'latest' || params[0] === head.number ? head : previous.get(params[0]) ?? null);
+      case 'eth_getBlockByNumber': {
+        const block = params[0] === '0x1' ? { number: '0x1', hash: hash('1') }
+          : params[0] === '0x2' ? commitBlock : params[0] === 'latest' || params[0] === head.number ? head : previous.get(params[0]) ?? null;
+        return response(revealStatus && block?.hash === revealBlock.hash ? { ...block, transactions: [hash('5')] } : block);
+      }
       case 'eth_getTransactionByHash':
         if (params[0] === hash('5') && revealStatus !== null) {
           return response({ hash: hash('5'), from: account, to: contract, chainId: record.chainId, value: '0x1',
-            nonce: '0x1', blockHash: revealBlock.hash, input: abi.methodIdentifiers['register(string,uint256,bytes32)']
+            nonce: '0x1', ...position(revealBlock), input: abi.methodIdentifiers['register(string,uint256,bytes32)']
               + word(96) + word(1) + record.secret.slice(2) + word(5) + '6c75636173'.padEnd(64, '0') });
         }
         return response(params[0] === record.commitTxHash ? { hash: record.commitTxHash, from: account, to: contract,
-          chainId: record.chainId, value: '0x0', nonce: record.commitNonce, blockHash: commitBlock.hash,
+          chainId: record.chainId, value: '0x0', nonce: record.commitNonce, ...position(commitBlock),
           input: abi.methodIdentifiers['commit(bytes32)'] + minedCommitment.slice(2) } : null);
       case 'eth_getTransactionReceipt':
         if (params[0] === hash('5') && revealStatus) {
           const expires = BigInt(revealBlock.timestamp) + 365n * 86400n;
-          return response({ transactionHash: hash('5'), from: account, to: contract, blockHash: revealBlock.hash,
-            blockNumber: revealBlock.number, status: revealStatus, logs: [{
-              address: contract, topics: [abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'],
+          return response({ transactionHash: hash('5'), from: account, to: contract, ...position(revealBlock),
+            status: revealStatus, logs: [{
+              ...position(revealBlock), transactionHash: hash('5'), address: contract,
+              topics: [abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'],
                 '0x' + word(1), accountTopic], data: '0x' + word(64) + word(expires) + word(5) + '6c75636173'.padEnd(64, '0')
             }] });
         }
         return response(params[0] === record.commitTxHash && commitStatus ? {
-          transactionHash: record.commitTxHash, from: account, to: contract, blockHash: commitBlock.hash,
-          blockNumber: commitBlock.number, status: commitStatus,
+          transactionHash: record.commitTxHash, from: account, to: contract, ...position(commitBlock), status: commitStatus,
           logs: [{ ...commitLog, topics: [committed, accountTopic, minedCommitment] }]
         } : null);
       case 'eth_getLogs': {

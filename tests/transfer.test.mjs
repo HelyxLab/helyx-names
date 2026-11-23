@@ -11,6 +11,7 @@ const hashOf = digit => '0x' + digit.repeat(64);
 const [owner, recipient, registryAddress, forwarded] = ['a', 'b', 'c', 'd'].map(address);
 const hash = hashOf('1');
 const blockHash = hashOf('2');
+const position = { blockHash, blockNumber: '0x11', transactionIndex: '0x0' };
 // Reference from cast keccak lucas. The high bit checks full uint256 precision.
 const tokenWord = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee';
 const id = BigInt(tokenWord);
@@ -39,7 +40,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
     assert(!Object.hasOwn(saved, 'secret'));
     sends++;
     if (failure === 'declined') throw { code: 4001 };
-    transaction = { ...tx, hash, blockHash, input: tx.data };
+    transaction = { ...tx, ...position, hash, input: tx.data };
     if (failure === 'unknown') throw new Error('Wallet response interrupted');
     return hash;
   } };
@@ -59,7 +60,8 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
   reset();
 
   const transferLog = (from = owner, to = recipient) => ({
-    address: registryAddress, topics: [topic, indexedAddress(from), indexedAddress(to), tokenWord], data: '0x'
+    ...position, transactionHash: hash, address: registryAddress,
+    topics: [topic, indexedAddress(from), indexedAddress(to), tokenWord], data: '0x'
   });
 
   globalThis.transferFixture = {
@@ -107,7 +109,7 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
         case 'eth_getTransactionByHash': return transaction;
         case 'eth_getTransactionReceipt':
           if (!mined) return null;
-          return { transactionHash: hash, from: owner, to: registryAddress, blockNumber: '0x11',
+          return { ...position, transactionHash: hash, from: owner, to: registryAddress,
             blockHash: failure === 'canonical' ? hash : blockHash, status: successful ? '0x1' : '0x0',
             logs: [failure === 'event' ? transferLog(owner, forwarded) : transferLog(),
               ...(receiver === 'forwarding' ? [transferLog(recipient, forwarded)] : [])] };

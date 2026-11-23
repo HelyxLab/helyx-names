@@ -127,7 +127,7 @@ test('canonical recovery across the real write modules', async t => {
   function eventFor(tx, block) {
     const selector = tx.input.slice(0, 10);
     const log = { address: contract, blockHash: block.hash, blockNumber: block.number, logIndex: '0x0',
-      transactionHash: tx.hash, data: '0x' };
+      transactionHash: tx.hash, transactionIndex: tx.transactionIndex, data: '0x' };
     if (selector === methods['commit(bytes32)']) return { ...log,
       topics: [events['NameCommitted(address,bytes32,uint256)'], indexed(account), '0x' + tx.input.slice(10)],
       data: '0x' + word(BigInt(block.timestamp) + 86400n) };
@@ -153,11 +153,11 @@ test('canonical recovery across the real write modules', async t => {
   function mine(original, { replacement = true, status = '0x1', changes, event = true, gasUsed, finalize = true } = {}) {
     const hash = replacement ? '0x' + word(nextHash++) : original.hash;
     const block = advance();
-    const tx = { ...original, ...changes, hash, blockHash: block.hash, blockNumber: block.number };
+    const tx = { ...original, ...changes, hash, blockHash: block.hash, blockNumber: block.number, transactionIndex: '0x0' };
     block.transactions.push(tx);
     txs.set(hash, tx);
     if (tx.from === account && BigInt(tx.nonce) >= minedNonce) minedNonce = BigInt(tx.nonce) + 1n;
-    receipts.set(hash, { transactionHash: hash, blockHash: block.hash, blockNumber: block.number,
+    receipts.set(hash, { transactionHash: hash, blockHash: block.hash, blockNumber: block.number, transactionIndex: tx.transactionIndex,
       from: tx.from, to: tx.to, status, gasUsed, logs: event && status === '0x1' ? [eventFor(tx, block)] : [] });
     if (finalize) advance(0n);
     return tx;
@@ -1072,6 +1072,31 @@ test('canonical recovery across the real write modules', async t => {
     assert.equal((await second.checkPendingCommitment()).state, 'revealReverted');
     assert.equal(registration().secret, secret);
     assert.equal(registration().reveal, null);
+  });
+
+  await scenario('inconsistent block and log positions leave a renewal recoverable', async () => {
+    await renew();
+    const tx = mine(sends.at(-1), { replacement: false });
+    const saved = [...storage.entries()];
+    const block = blockFor(tx.blockNumber);
+    const receipt = receipts.get(tx.hash);
+    for (const transactions of [[], [hashOf('f'), tx.hash]]) {
+      block.transactions = transactions;
+      await assert.rejects(second.recoverRenewal(), /canonical receipt position/);
+      assert.deepEqual([...storage.entries()], saved);
+    }
+    block.transactions = [tx.hash];
+    tx.transactionIndex = '0x1';
+    await assert.rejects(second.recoverRenewal(), /receipt indices disagree/);
+    assert.deepEqual([...storage.entries()], saved);
+    tx.transactionIndex = '0x0';
+    receipt.logs[0].transactionIndex = '0x1';
+    await assert.rejects(second.recoverRenewal(), /Receipt log position/);
+    assert.deepEqual([...storage.entries()], saved);
+    receipt.logs[0].transactionIndex = '0x0';
+    assert.equal((await second.recoverRenewal()).state, 'success');
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
   });
 
   await scenario('a stale receipt on a different branch does not hide a canonical replacement', async () => {

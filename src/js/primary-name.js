@@ -167,12 +167,7 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
     return summary;
   }
 
-  const index = isQuantity(receipt.transactionIndex) ? BigInt(receipt.transactionIndex) : -1n;
-  const included = Array.isArray(block.transactions) ? block.transactions[index] : undefined;
-  if ((typeof included === 'string' ? included : included?.hash)?.toLowerCase() !== hash) {
-    throw new Error('Primary name transaction is missing from the canonical receipt position.');
-  }
-  if (state === 'success') verifyEvent(record, abi, receipt, hash);
+  if (state === 'success') verifyEvent(record, abi, receipt.logs);
   await budget.read(8, validateLocalTransactionContext);
   const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, record, block);
   await recheckRecovery(request, record, result);
@@ -186,15 +181,13 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
   return summary;
 }
 
-function verifyEvent(record, abi, receipt, hash) {
+function verifyEvent(record, abi, logs) {
   const account = '0x' + record.account.slice(2).padStart(64, '0');
   const topics = record.label === null ? [abi.clearTopic, account] : [abi.setTopic, account,
     '0x' + Array.from(keccak_256(new TextEncoder().encode(record.label)), byte => byte.toString(16).padStart(2, '0')).join('')];
   // GL1Names emits PrimaryNameCleared on every successful clear, including an empty selection.
-  if (!Array.isArray(receipt.logs) || receipt.logs.filter(log => log?.address?.toLowerCase() === record.contract
-    && log.removed !== true && log.data === '0x' && log.transactionHash?.toLowerCase() === hash
-    && log.blockHash?.toLowerCase() === receipt.blockHash.toLowerCase() && log.blockNumber === receipt.blockNumber
-    && log.transactionIndex === receipt.transactionIndex && Array.isArray(log.topics) && log.topics.length === topics.length
+  if (logs.filter(log => log.address?.toLowerCase() === record.contract
+    && log.removed !== true && log.data === '0x' && Array.isArray(log.topics) && log.topics.length === topics.length
     && topics.every((topic, index) => log.topics[index]?.toLowerCase() === topic)).length !== 1) {
     throw new Error('Matching primary name event missing or ambiguous.');
   }

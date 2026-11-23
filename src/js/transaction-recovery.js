@@ -121,7 +121,7 @@ export async function hasLocalFinalizedTimestamp(request, record, head, timestam
 
 async function canonicalReceipt(request, record, tx, receipt, foundBlock) {
   if (!receipt) return null;
-  if (!tx || !HASH.test(receipt.blockHash) || !QUANTITY.test(receipt.blockNumber)
+  if (!tx || !HASH.test(receipt.blockHash) || typeof receipt.blockNumber !== 'string' || !QUANTITY.test(receipt.blockNumber)
     || BigInt(receipt.blockNumber) < BigInt(record.anchorBlockNumber)
     || tx.blockHash?.toLowerCase() !== receipt.blockHash.toLowerCase()
     || receipt.transactionHash?.toLowerCase() !== tx.hash.toLowerCase()
@@ -130,17 +130,29 @@ async function canonicalReceipt(request, record, tx, receipt, foundBlock) {
     || !['0x0', '0x1'].includes(receipt.status)) {
     throw new Error('Invalid transaction receipt. Check pending status again.');
   }
-  if (foundBlock) {
-    if (!sameQuantity(receipt.blockNumber, foundBlock.number) || receipt.blockHash.toLowerCase() !== foundBlock.hash.toLowerCase()) {
-      throw new Error('Replacement receipt does not match the canonical block.');
-    }
-    return foundBlock;
-  }
-  const block = await request('eth_getBlockByNumber', [receipt.blockNumber, false]);
+  const block = foundBlock ?? await request('eth_getBlockByNumber', [receipt.blockNumber, false]);
   if (!sameQuantity(block?.number, receipt.blockNumber) || !HASH.test(block.hash)) {
     throw new Error('Transaction receipt block unavailable.');
   }
-  return block.hash.toLowerCase() === receipt.blockHash.toLowerCase() ? block : null;
+  // A receipt from an old branch can still lead to a canonical replacement.
+  if (block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return null;
+  if (!sameQuantity(tx.blockNumber, receipt.blockNumber)) {
+    throw new Error('Transaction and receipt block numbers disagree. Check pending status again.');
+  }
+  if (typeof receipt.transactionIndex !== 'string' || !QUANTITY.test(receipt.transactionIndex)
+    || !sameQuantity(tx.transactionIndex, receipt.transactionIndex)) {
+    throw new Error('Transaction and receipt indices disagree or are unavailable. Check pending status again.');
+  }
+  const included = Array.isArray(block.transactions) ? block.transactions[BigInt(receipt.transactionIndex)] : undefined;
+  if ((typeof included === 'string' ? included : included?.hash)?.toLowerCase() !== tx.hash.toLowerCase()) {
+    throw new Error('Transaction is missing from the canonical receipt position. Check pending status again.');
+  }
+  if (!Array.isArray(receipt.logs) || receipt.logs.some(log => log?.transactionHash?.toLowerCase() !== tx.hash.toLowerCase()
+    || log.blockHash?.toLowerCase() !== block.hash.toLowerCase() || !sameQuantity(log.blockNumber, receipt.blockNumber)
+    || !sameQuantity(log.transactionIndex, receipt.transactionIndex))) {
+    throw new Error('Receipt log position does not match the canonical transaction. Check pending status again.');
+  }
+  return block;
 }
 
 function matchesIntent(tx, record, { input, value }) {
@@ -182,9 +194,6 @@ export async function verifyTransactionCandidate(request, record, intent, allowC
   if (!receipt && tx.blockHash == null && tx.blockNumber == null) return { state: 'pending', hash, nonce };
   const block = await canonicalReceipt(request, record, tx, receipt);
   if (!block) throw new Error('The candidate has no canonical receipt. Check its status in your wallet.');
-  if (!sameQuantity(tx.blockNumber, block.number)) {
-    throw new Error('Candidate transaction and receipt block numbers disagree. Check pending status again.');
-  }
   if (!matchesIntent(tx, record, intent)) {
     if (!await isCanonicalCancellation(request, record, receipt, block)) {
       throw new Error('The candidate could not be verified as a cancellation. The operation remains unresolved.');

@@ -28,6 +28,7 @@ const moduleUrl = 'data:text/javascript,' + encodeURIComponent(moduleSource);
 
 test('local renewal quotes, payments, receipts and recovery', async t => {
   let state, session, tx, receipt, sends, fail, mined, locked, storage;
+  const position = { blockHash, blockNumber: '0x11', transactionIndex: '0x0' };
   const provider = { async request({ method, params }) {
     assert.equal(method, 'eth_sendTransaction');
     const record = JSON.parse([...storage.values()][0]);
@@ -39,7 +40,7 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
     assert.equal(params[0].data, selector + word(96) + word(record.numYears) + word(state.version)
       + word(5) + '6c75636173'.padEnd(64, '0'));
     sends++;
-    tx = { ...params[0], input: params[0].data, hash, blockHash };
+    tx = { ...params[0], ...position, input: params[0].data, hash };
     if (fail === 'reject') { tx = null; throw { code: 4001 }; }
     if (fail === 'unknown') throw Error('Wallet transport interrupted');
     return hash;
@@ -91,9 +92,9 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
           if (!mined) return null;
           const record = JSON.parse([...storage.values()][0]);
           const expiry = BigInt(record.expiry) + BigInt(record.numYears) * year;
-          return { transactionHash: hash, from: session.account, to: contract, blockNumber: '0x11',
+          return { ...position, transactionHash: hash, from: session.account, to: contract,
             blockHash: fail === 'canonical' ? hash : blockHash, status: receipt,
-            logs: [{ address: contract, topics: [fail === 'event' ? hash : event, '0x' + word(7)],
+            logs: [{ ...position, transactionHash: hash, address: contract, topics: [fail === 'event' ? hash : event, '0x' + word(7)],
               data: '0x' + word(64) + word(expiry) + word(5) + '6c75636173'.padEnd(64, '0') }] };
         }
         default: throw Error('Unexpected mock RPC ' + method);

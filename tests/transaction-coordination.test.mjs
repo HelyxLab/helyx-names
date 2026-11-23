@@ -62,10 +62,12 @@ test('coordinate real write modules across simulated tabs', async t => {
   let failSave;
   let mutateOnWalletCode;
   let tip;
+  const position = { blockNumber: head.number, blockHash: head.hash, transactionIndex: '0x0' };
   const successor = { number: '0x11', hash: hash('4'), parentHash: head.hash, timestamp: head.timestamp };
   const blockAt = tag => {
     const latest = receipt && tip === head ? successor : tip;
-    return tag === 'latest' || tag === latest.number ? latest : tag === head.number ? head : null;
+    const block = tag === 'latest' || tag === latest.number ? latest : tag === head.number ? head : null;
+    return block === head && receipt ? { ...head, transactions: [txHash] } : block;
   };
   function provideSession(tab, sender) {
     const provider = { async request({ method, params }) {
@@ -79,7 +81,7 @@ test('coordinate real write modules across simulated tabs', async t => {
           assert.ok([...storage.values()].some(value => JSON.parse(value).account === sender), 'intent is durable before prompting');
           prompts.push({ tab, ...params[0] });
           const result = await walletResponse(tab);
-          if (result === txHash) latestTx = { ...params[0], input: params[0].data, hash: txHash, blockHash: head.hash };
+          if (result === txHash) latestTx = { ...params[0], ...position, input: params[0].data, hash: txHash };
           return result;
         }
         default: return assert.fail('Unexpected wallet method ' + method);
@@ -152,8 +154,8 @@ test('coordinate real write modules across simulated tabs', async t => {
   const quoteAddress = () => first.quoteAddressChange(label, destination);
   const quoteRenewal = (tab = second) => tab.quoteRenewal(parameters);
   function minedReceipt(status, logs = []) {
-    return { transactionHash: txHash, from: account, to: contract, blockNumber: head.number,
-      blockHash: head.hash, status, logs };
+    return { transactionHash: txHash, from: account, to: contract, ...position, status,
+      logs: logs.map(log => ({ ...log, transactionIndex: position.transactionIndex })) };
   }
 
   async function scenario(name, run) {
