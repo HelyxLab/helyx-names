@@ -45,7 +45,7 @@ function read(context) {
   try { if (raw.length > 4096) throw new Error(); record = JSON.parse(raw); } catch { throw new Error('Invalid saved address update.'); }
   if (!record || record.account !== context.account || record.contract !== context.contract || record.chainId !== '0x7a69'
     || !record.label || normalizeName(record.label) !== record.label
-    || typeof record.address !== 'string' || !addressPattern.test(record.address) || record.address === zero
+    || typeof record.address !== 'string' || !addressPattern.test(record.address)
     || typeof record.nonce !== 'string' || !quantity.test(record.nonce)
     || typeof record.anchorBlockNumber !== 'string' || !quantity.test(record.anchorBlockNumber)
     || !hashPattern.test(record.anchorBlockHash) || (record.hash !== null && !hashPattern.test(record.hash))
@@ -69,7 +69,15 @@ async function reader(context) {
   return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
 }
 
-export async function quoteAddressChange(label, destination) {
+export function quoteAddressChange(label, destination) {
+  return quoteChange(label, destination);
+}
+
+export function quoteClearAddress(label) {
+  return quoteChange(label, zero, true);
+}
+
+async function quoteChange(label, destination, clearing = false) {
   label = validateRegistrationParameters({ label, numYears: 1 }).label;
   const session = getWalletSession();
   const context = await validateLocalTransactionContext();
@@ -77,9 +85,10 @@ export async function quoteAddressChange(label, destination) {
   const id = await snapshot.idOf(label);
   const [owner, expiry, resolved] = await Promise.all([snapshot.ownerOf(id), snapshot.expiries(id), snapshot.resolve(label)]);
   sameSession(session);
-  if (owner !== context.account) throw new Error('Only the current name owner can use Set address.');
+  if (owner !== context.account) throw new Error('Only the current name owner can change the resolved address.');
   if (snapshot.timestamp > expiry) throw new Error('The name has expired, including its grace period for address changes.');
-  return Object.freeze({ label, address: validateResolvedAddress(destination, resolved), current: resolved,
+  if (clearing && resolved === zero) throw new Error('This name has no address to clear.');
+  return Object.freeze({ label, address: clearing ? zero : validateResolvedAddress(destination, resolved), current: resolved,
     account: context.account, contract: context.contract });
 }
 
@@ -91,7 +100,8 @@ export async function submitAddressChange(accepted) {
     if (read(context)) throw new PendingAddressChangeError('An address update is already pending. Check its status before retrying.');
     await assertNoOtherPendingTransactions(context, session, 'address');
     sameSession(session);
-    const quote = await quoteAddressChange(accepted.label, accepted.address);
+    const quote = accepted.address === zero ? await quoteClearAddress(accepted.label)
+      : await quoteAddressChange(accepted.label, accepted.address);
     if (Object.keys(quote).some(field => quote[field] !== accepted[field])) throw new Error('Address update details changed. Review the change again.');
     const abi = await metadata();
     const nonce = await rpc('eth_getTransactionCount', [context.account, 'pending']);
@@ -144,7 +154,8 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   const abi = await budget.read(0, metadata);
   const result = await recoverOperation(budget, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
   const { state, hash, receipt } = result;
-  const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
+  const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail,
+    ...(record.address === zero && { clearing: true }) };
   const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
   sameSession(session);
   if (state === 'pending' || state === 'unknown') {

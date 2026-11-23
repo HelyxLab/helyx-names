@@ -59,7 +59,7 @@ test('canonical recovery across the real write modules', async t => {
   const txs = new Map();
   const receipts = new Map();
   const sends = [];
-  let blocks, minedNonce, nextHash, locked, expiry, owner, walletResponse, rpcHook, storageWrite, logReads, openingTime;
+  let blocks, minedNonce, nextHash, locked, expiry, owner, resolved, walletResponse, rpcHook, storageWrite, logReads, openingTime;
   const head = () => blocks.at(-1);
   const blockFor = tag => tag === 'latest' ? head() : blocks.find(block => block.number === tag);
   function reset() {
@@ -70,6 +70,7 @@ test('canonical recovery across the real write modules', async t => {
     locked = false;
     expiry = 500n;
     owner = account;
+    resolved = undefined;
     walletResponse = rpcHook = storageWrite = null;
     logReads = 0;
     openingTime = 0n;
@@ -143,7 +144,7 @@ test('canonical recovery across the real write modules', async t => {
         data: '0x' + word(64) + word(expiry) + labelData };
     }
     if (selector === methods['setAddr(string,address)']) return { ...log,
-      topics: [events['AddrChanged(uint256,address)'], token], data: indexed(recipient) };
+      topics: [events['AddrChanged(uint256,address)'], token], data: '0x' + tx.input.slice(74, 138) };
     if (selector === methods['safeTransferFrom(address,address,uint256)']) {
       owner = recipient;
       return { ...log, topics: [events['Transfer(address,address,uint256)'], indexed(account), indexed(recipient), token] };
@@ -197,7 +198,8 @@ test('canonical recovery across the real write modules', async t => {
           assert.deepEqual(args[1], { blockHash: head().hash, requireCanonical: true });
           return respond('0x' + word(openingTime));
         }
-        if ([methods['ownerOf(uint256)'], methods['resolve(string)']].includes(selector)) return respond(indexed(owner));
+        if (selector === methods['ownerOf(uint256)']) return respond(indexed(owner));
+        if (selector === methods['resolve(string)']) return respond(indexed(resolved ?? owner));
         if (selector === methods['expiries(uint256)']) return respond('0x' + word(expiry));
         if (selector === methods['idOf(string)']) return respond(token);
         if ([methods['rentPrice(string,uint256)'], methods['registrationVersions(uint256)'],
@@ -231,6 +233,53 @@ test('canonical recovery across the real write modules', async t => {
     ['Transfer', async () => first.submitTransfer(await first.quoteTransfer(params.label, recipient)),
       () => second.recoverTransfer(), 'pending', 'success']
   ];
+
+  await scenario('Clear Address uses the shared owner, expiry, pending and receipt checks', async () => {
+    const zero = '0x' + '0'.repeat(40);
+    await assert.rejects(first.quoteAddressChange(params.label, zero), /zero address/);
+    const quote = await first.quoteClearAddress(params.label);
+    owner = recipient;
+    await assert.rejects(first.submitAddressChange(quote), /current name owner/);
+    owner = account;
+    expiry = 1n;
+    await assert.rejects(first.submitAddressChange(quote), /expired/);
+    expiry = 500n;
+    assert.equal(sends.length, 0);
+
+    assert.equal((await first.submitAddressChange(quote)).state, 'pending');
+    assert.equal(sends[0].input, methods['setAddr(string,address)'] + word(64) + word(0) + labelData);
+    const saved = [...storage.entries()];
+    assert.equal(JSON.parse(saved[0][1]).address, zero);
+    await assert.rejects(second.submitAddressChange(quote), /already pending/);
+    const tx = mine(sends[0], { replacement: false, finalize: false });
+    const log = receipts.get(tx.hash).logs[0];
+    log.data = indexed(recipient);
+    await assert.rejects(second.recoverAddressChange(), /Matching AddrChanged event missing/);
+    assert.deepEqual([...storage.entries()], saved);
+    log.data = '0x' + word(0);
+    resolved = zero;
+    assert.equal((await second.recoverAddressChange()).state, 'finalityPending');
+    advance();
+    const settled = await second.recoverAddressChange();
+    assert.equal(settled.state, 'success');
+    assert.equal(settled.clearing, true);
+    assert.equal(settled.resolved, zero);
+    assert.equal(storage.size, 0);
+    assert.equal(sends.length, 1);
+    await assert.rejects(first.quoteClearAddress(params.label), /no address to clear/);
+  });
+
+  await scenario('Clear Address shares wallet rejection and finalized revert handling', async () => {
+    const quote = await first.quoteClearAddress(params.label);
+    walletResponse = () => { throw { code: 4001 }; };
+    await assert.rejects(first.submitAddressChange(quote), /declined/);
+    assert.equal(storage.size, 0);
+    walletResponse = null;
+    assert.equal((await first.submitAddressChange(quote)).state, 'pending');
+    mine(sends.at(-1), { replacement: false, status: '0x0' });
+    assert.equal((await second.recoverAddressChange()).state, 'reverted');
+    assert.equal(storage.size, 0);
+  });
 
   for (const [name, submit, recover, , confirmed] of operations) {
     await scenario(name + ' keeps an included operation and blocks other writes until finality', async () => {

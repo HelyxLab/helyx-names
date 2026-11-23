@@ -27,12 +27,17 @@ test('Set address displays preflight failures and preserves pending submission l
   const results = new Element();
   const searchStatus = new Element();
   const owner = '0x' + 'a'.repeat(40);
+  const zero = '0x' + '0'.repeat(40);
   const session = { account: owner, chainId: '0x7a69' };
   const event = { preventDefault() {} };
   const find = (root, predicate) => predicate(root) ? root : root.children.map(node => find(node, predicate)).find(Boolean);
   class PendingAddressChangeError extends Error {}
   let error = new Error('Wallet does not have the Local Anvil block yet.');
   let attempts = 0;
+  let resolved = owner;
+  let expiry = 10n;
+  let confirmation;
+  let accept = true;
   runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
     document: {
       getElementById: id => ({ 'search-form': searchForm, 'search-input': searchInput, 'search-result-area': results, 'search-status': searchStatus })[id],
@@ -40,7 +45,7 @@ test('Set address displays preflight failures and preserves pending submission l
       addEventListener: (_name, handler) => handler()
     },
     window: {
-      confirm: () => true, addEventListener() {},
+      confirm: message => { confirmation = message; return accept; }, addEventListener() {},
       location: { href: 'http://localhost/?name=lucas.gl1' }, history: { replaceState() {} }
     },
     URL, setTimeout: () => 0, clearTimeout() {}, clearInterval() {},
@@ -49,17 +54,31 @@ test('Set address displays preflight failures and preserves pending submission l
     normalizeInput, isShortNameReserved,
     createRegistry: async () => ({ snapshot: async () => ({
       timestamp: 1n, blockNumber: 1n, idOf: async () => 1n, available: async () => false,
-      rentPrice: async () => 1n, ownerOf: async () => owner, resolve: async () => owner, expiries: async () => 10n
+      rentPrice: async () => 1n, ownerOf: async () => owner, resolve: async () => resolved, expiries: async () => expiry
     }) }),
     checkPendingCommitment: async () => ({ state: 'none' }),
     recoverAddressChange: async () => ({ state: 'none' }),
     recoverRenewal: async () => ({ state: 'none' }),
     recoverTransfer: async () => ({ state: 'none' }),
     quoteAddressChange: async (label, address) => ({ label, address, current: owner }),
-    submitAddressChange: async () => { attempts++; throw error; },
+    quoteClearAddress: async label => ({ label, address: zero, current: resolved }),
+    submitAddressChange: async quote => {
+      attempts++;
+      if (error) throw error;
+      assert.equal(quote.address, zero);
+      resolved = zero;
+      return { state: 'success', label: quote.label, clearing: true };
+    },
     PendingAddressChangeError
   });
   await new Promise(resolve => setImmediate(resolve));
+  const clear = find(results, node => node.textContent === 'Clear Address');
+  assert.equal(clear.hidden, false);
+  accept = false;
+  await clear.handlers.click();
+  assert.match(confirmation, /lucas\.gl1.*no longer resolve to an EVM address/);
+  assert.equal(attempts, 0);
+  accept = true;
   find(results, node => node.textContent === 'Set address').handlers.click();
   const form = find(results, node => node.className === 'set-address-form');
   const input = find(form, node => node.className === 'search-input');
@@ -84,6 +103,26 @@ test('Set address displays preflight failures and preserves pending submission l
   assert.equal(attempts, 4, 'the durable gate checks the latest pending state');
   assert.equal(feedback.textContent, error.message);
   assert.equal(checkPending.hidden, false);
+  await clear.handlers.click();
+  assert.equal(attempts, 4, 'clear shares the pending operation guard');
+  await checkPending.handlers.click();
+  error = null;
+  await clear.handlers.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 5);
+  assert.ok(results.siblings.some(node => node.textContent.includes('Address cleared and verified.')));
+  assert.equal(find(results, node => node.textContent === 'Clear Address').hidden, true);
+  assert.ok(find(results, node => node.textContent === 'Set address'));
+  resolved = owner;
+  session.account = '0x' + 'b'.repeat(40);
+  await searchForm.handlers.submit(event);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(find(results, node => node.textContent === 'Clear Address'), undefined);
+  session.account = owner;
+  expiry = 0n;
+  await searchForm.handlers.submit(event);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(find(results, node => node.textContent === 'Clear Address'), undefined);
 });
 
 test('management recovery preserves pending status on lock contention and drops stale retries', async () => {

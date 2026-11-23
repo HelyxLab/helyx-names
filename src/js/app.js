@@ -4,7 +4,7 @@ import { localRegistry, walletNetworkMode } from './registry.local.js';
 import { checkGenesisConnection, genesisRegistry } from './registry.production.js';
 import { getWalletSession, onWalletSessionChange, recheckWalletAuthorization } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
-import { quoteAddressChange, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
+import { quoteAddressChange, quoteClearAddress, submitAddressChange, recoverAddressChange, PendingAddressChangeError } from './set-address.js';
 import { quoteRenewal, submitRenewal, recoverRenewal } from './renewal.js';
 import { validateTransferRecipient, quoteTransfer, submitTransfer, recoverTransfer } from './transfer.js';
 import { pendingOperationKey, PendingTransactionError, TransactionLockBusyError } from './transaction-coordination.js';
@@ -341,7 +341,8 @@ document.addEventListener('DOMContentLoaded', () => {
     addressPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = { none: '', pending: 'Address update pending.', unknown: 'Submission outcome unknown. Check your wallet before retrying.',
       finalityPending: 'Address update receipt found. Waiting for Local Anvil finality.',
-      success: 'Address updated and verified.', reverted: 'Address update reverted. Review before retrying.',
+      success: progress.clearing ? 'Address cleared and verified.' : 'Address updated and verified.',
+      reverted: 'Address update reverted. Review before retrying.',
       transactionCancelled: 'Address update cancelled in the wallet.' };
     addressStatus.textContent = progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
       + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : '');
@@ -812,6 +813,9 @@ document.addEventListener('DOMContentLoaded', () => {
       addressControls = element('div', 'set-address-controls', '');
       const open = element('button', 'btn registration-secondary name-action', 'Set address');
       open.type = 'button';
+      const clear = element('button', 'btn registration-secondary name-action', 'Clear Address');
+      clear.type = 'button';
+      clear.hidden = state.resolved === zeroAddress;
       const form = element('form', 'set-address-form', '');
       form.hidden = true;
       form.append(element('p', 'result-meta-note registry-address', 'Current EVM resolution: ' + state.resolved));
@@ -860,23 +864,34 @@ document.addEventListener('DOMContentLoaded', () => {
       buttons.append(save, cancel);
       form.append(field, validation, proposed, buttons);
       bindManagementForm(open, form, destination, cancel);
-      form.addEventListener('submit', async event => {
+      form.addEventListener('submit', event => {
         event.preventDefault();
         validationStarted = true;
         if (!validateDestination()) { destination.focus(); return; }
+        return saveAddress(false);
+      });
+      clear.addEventListener('click', () => { if (!clear.hidden) return saveAddress(true); });
+      async function saveAddress(clearing) {
+        if (clearing && addressPending) {
+          addressStatus.textContent = 'An address update is already pending. Check its status before retrying.';
+          return;
+        }
         if (submissionInProgress()) {
-          validation.textContent = busyMessage;
+          if (clearing) addressStatus.textContent = busyMessage;
+          else validation.textContent = busyMessage;
           return;
         }
         addressBusy = true;
         clearTimeout(addressTimer);
         const version = ++addressVersion;
-        save.disabled = cancel.disabled = true;
+        clear.disabled = save.disabled = cancel.disabled = true;
         try {
-          const quote = await quoteAddressChange(label, destination.value);
+          const quote = clearing ? await quoteClearAddress(label) : await quoteAddressChange(label, destination.value);
           if (version !== addressVersion) return;
-          proposed.textContent = 'Change ' + quote.label + '.gl1 from ' + quote.current + ' to ' + quote.address + '.';
-          if (!window.confirm(proposed.textContent + ' Local Anvil only; gas only.')) return;
+          const confirmation = clearing ? 'Clear the address for ' + quote.label + '.gl1? The name will no longer resolve to an EVM address.'
+            : 'Change ' + quote.label + '.gl1 from ' + quote.current + ' to ' + quote.address + '.';
+          if (!clearing) proposed.textContent = confirmation;
+          if (!window.confirm(confirmation + ' Network gas fees apply on Local Anvil.')) return;
           addressStatus.textContent = 'Local Anvil · Confirm the address update in your wallet.';
           const progress = await submitAddressChange(quote);
           if (version === addressVersion) {
@@ -893,10 +908,12 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         } finally {
           addressBusy = false;
-          save.disabled = cancel.disabled = false;
+          clear.disabled = save.disabled = cancel.disabled = false;
         }
-      });
-      addressControls.append(open, form);
+      }
+      const actions = element('div', 'registration-actions', '');
+      actions.append(open, clear);
+      addressControls.append(actions, form);
       card.insertBefore(addressControls, card.lastElementChild);
       transferControls = renderTransferForm(label, state.owner);
       card.insertBefore(transferControls, card.lastElementChild);
