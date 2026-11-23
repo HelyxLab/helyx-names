@@ -8,6 +8,27 @@ import { runInNewContext } from 'node:vm';
 import { checkGenesisConnection, genesisRegistry } from '../src/js/registry.production.js';
 
 const src = new URL('../src/js/', import.meta.url);
+const [primary, firstFallback, secondFallback] = [
+  'https://evm.genesisl1.firsttensor.com/', 'https://evm.vicky.gl1infra.online/', 'https://rpc.genesisl1.org/'
+];
+
+function rpcReply(id, result) {
+  return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) };
+}
+
+function mockConnectivity(t, respond) {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { method, params, id } = JSON.parse(options.body);
+    assert.equal(options.method, 'POST');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.deepEqual(params, []);
+    calls.push([url.href, method]);
+    return respond(url.href, method, id, options.signal);
+  });
+  return calls;
+}
 
 test('Genesis connectivity verifies the chain before reading the height', async t => {
   const originalFetch = globalThis.fetch;
@@ -47,12 +68,115 @@ test('Genesis connectivity reports unavailable and timed-out RPCs', async t => {
   globalThis.fetch = async () => ({ ok: false, status: 503 });
   await assert.rejects(checkGenesisConnection(), /RPC is unavailable/);
   const controller = new AbortController();
+  let requests = 0;
   globalThis.fetch = async (url, { signal }) => {
-    assert.equal(signal, controller.signal);
+    requests++;
     controller.abort(new DOMException('Timed out', 'TimeoutError'));
     signal.throwIfAborted();
   };
   await assert.rejects(checkGenesisConnection({ signal: controller.signal }), /timed out/);
+  assert.equal(requests, 1, 'caller abort stops the entire check');
+});
+
+test('primary success never contacts a fallback', async t => {
+  const calls = mockConnectivity(t, (_, method, id) => rpcReply(id, method === 'eth_chainId' ? '0x1d' : '0x2a'));
+  assert.deepEqual(await checkGenesisConnection(), { chainId: 29n, blockNumber: 42n });
+  assert.deepEqual(calls, [[primary, 'eth_chainId'], [primary, 'eth_blockNumber']]);
+});
+
+test('transport failure falls back and verifies the replacement chain before reading height', async t => {
+  const calls = mockConnectivity(t, (url, method, id) => {
+    if (url === primary) throw new TypeError('Network error');
+    return rpcReply(id, method === 'eth_chainId' ? '0x1d' : '0x2a');
+  });
+  assert.deepEqual(await checkGenesisConnection(), { chainId: 29n, blockNumber: 42n });
+  assert.deepEqual(calls, [
+    [primary, 'eth_chainId'], [firstFallback, 'eth_chainId'], [firstFallback, 'eth_blockNumber']
+  ]);
+});
+
+test('HTTP rate limiting and a JSON-RPC limit error reach only the approved second fallback', async t => {
+  const calls = mockConnectivity(t, (url, method, id) => {
+    if (url === primary) return { ok: false, status: 429 };
+    if (url === firstFallback) return { ok: true, json: async () => ({ jsonrpc: '2.0', id, error: { code: -32005 } }) };
+    return rpcReply(id, method === 'eth_chainId' ? '0x1d' : '0x2a');
+  });
+  assert.deepEqual(await checkGenesisConnection(), { chainId: 29n, blockNumber: 42n });
+  assert.deepEqual(calls, [
+    [primary, 'eth_chainId'], [firstFallback, 'eth_chainId'], [secondFallback, 'eth_chainId'], [secondFallback, 'eth_blockNumber']
+  ]);
+});
+
+test('an all-provider outage is bounded and explicit URLs remain single-endpoint checks', async t => {
+  const calls = mockConnectivity(t, (_, method, id) => method === 'eth_chainId'
+    ? rpcReply(id, '0x1d') : { ok: false, status: 503 });
+  await assert.rejects(checkGenesisConnection(), /RPC is unavailable/);
+  assert.deepEqual(calls.splice(0), [primary, firstFallback, secondFallback].flatMap(url => [
+    [url, 'eth_chainId'], [url, 'eth_blockNumber']
+  ]));
+  await assert.rejects(checkGenesisConnection({ rpcUrl: primary }), /RPC is unavailable/);
+  assert.deepEqual(calls, [[primary, 'eth_chainId'], [primary, 'eth_blockNumber']]);
+});
+
+test('wrong-chain or malformed height evidence fails closed without another provider', async t => {
+  let chainId = '0x7a69';
+  let primaryUnavailable = false;
+  const calls = mockConnectivity(t, (url, method, id) => {
+    if (url === primary && primaryUnavailable) {
+      return method === 'eth_chainId' ? rpcReply(id, '0x1d') : { ok: false, status: 503 };
+    }
+    return rpcReply(id, method === 'eth_chainId' ? chainId : 'invalid');
+  });
+  await assert.rejects(checkGenesisConnection(), /chain mismatch.*29.*31337/i);
+  assert.deepEqual(calls.splice(0), [[primary, 'eth_chainId']]);
+  primaryUnavailable = true;
+  await assert.rejects(checkGenesisConnection(), /chain mismatch.*29.*31337/i);
+  assert.deepEqual(calls.splice(0), [
+    [primary, 'eth_chainId'], [primary, 'eth_blockNumber'], [firstFallback, 'eth_chainId']
+  ]);
+  chainId = '0x1d';
+  await assert.rejects(checkGenesisConnection(), /invalid eth_blockNumber/);
+  assert.deepEqual(calls, [
+    [primary, 'eth_chainId'], [primary, 'eth_blockNumber'], [firstFallback, 'eth_chainId'], [firstFallback, 'eth_blockNumber']
+  ]);
+});
+
+test('a provider timeout can fall back but the total deadline cancels the remaining attempts', async t => {
+  const timers = [];
+  t.mock.method(AbortSignal, 'timeout', delay => {
+    const controller = new AbortController();
+    timers.push({ delay, controller });
+    return controller.signal;
+  });
+  let holdFallback = false;
+  const calls = mockConnectivity(t, (url, method, id, signal) => {
+    if (method === 'eth_chainId') return rpcReply(id, '0x1d');
+    if (url !== primary && !holdFallback) return rpcReply(id, '0x2a');
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const started = () => new Promise(resolve => setImmediate(resolve));
+
+  const succeeds = checkGenesisConnection();
+  await started();
+  assert.deepEqual(timers.map(timer => timer.delay), [8000, 3000]);
+  timers[1].controller.abort();
+  assert.deepEqual(await succeeds, { chainId: 29n, blockNumber: 42n });
+  assert.deepEqual(calls.splice(0), [
+    [primary, 'eth_chainId'], [primary, 'eth_blockNumber'], [firstFallback, 'eth_chainId'], [firstFallback, 'eth_blockNumber']
+  ]);
+
+  holdFallback = true;
+  timers.length = 0;
+  const expires = checkGenesisConnection();
+  await started();
+  timers[1].controller.abort();
+  await started();
+  assert.deepEqual(timers.map(timer => timer.delay), [8000, 3000, 3000]);
+  timers[0].controller.abort();
+  await assert.rejects(expires, /RPC check timed out/);
+  assert.deepEqual(calls, [
+    [primary, 'eth_chainId'], [primary, 'eth_blockNumber'], [firstFallback, 'eth_chainId'], [firstFallback, 'eth_blockNumber']
+  ]);
 });
 
 test('Genesis UI checks connectivity without entering local registry or wallet flows', async () => {

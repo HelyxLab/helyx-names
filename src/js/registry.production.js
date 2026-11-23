@@ -6,42 +6,70 @@ export const genesisRegistry = Object.freeze({
   deployment: null
 });
 
-export async function checkGenesisConnection({ rpcUrl = genesisRegistry.rpcUrl,
-  signal = AbortSignal.timeout(8000) } = {}) {
-  let endpoint;
-  try { endpoint = new URL(rpcUrl); } catch { /* Handled by configuration validation below. */ }
-  if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password) {
-    throw new Error('Configure a Genesis L1 HTTPS RPC URL without embedded credentials.');
-  }
+const fallbackRpcUrls = ['https://evm.vicky.gl1infra.online', 'https://rpc.genesisl1.org'];
+const unavailable = 'Genesis L1 RPC is unavailable.';
+const timedOut = 'Genesis L1 RPC check timed out.';
 
-  async function readQuantity(method, id) {
-    let payload;
+class GenesisRpcUnavailableError extends Error {}
+
+async function readQuantity(endpoint, method, id, signal) {
+  let response, payload;
+  try {
+    signal.throwIfAborted();
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [] }),
+      credentials: 'omit',
+      redirect: 'error',
+      signal
+    });
+    if (response.ok) payload = await response.json();
+    signal.throwIfAborted();
+  } catch {
+    throw new GenesisRpcUnavailableError(signal.aborted ? timedOut : unavailable);
+  }
+  if (!response.ok) {
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new GenesisRpcUnavailableError(response.status === 408 ? timedOut : unavailable);
+    }
+    throw new Error(unavailable);
+  }
+  if (payload?.jsonrpc === '2.0' && payload.id === id && payload.error?.code === -32005 && !Object.hasOwn(payload, 'result')) {
+    throw new GenesisRpcUnavailableError(unavailable);
+  }
+  if (payload?.jsonrpc !== '2.0' || payload.id !== id || payload.error
+    || typeof payload.result !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(payload.result)) {
+    throw new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
+  }
+  return BigInt(payload.result);
+}
+
+export async function checkGenesisConnection({ rpcUrl, signal } = {}) {
+  const endpoints = rpcUrl === undefined ? [genesisRegistry.rpcUrl, ...fallbackRpcUrls] : [rpcUrl];
+  const deadline = AbortSignal.timeout(8000);
+  const overall = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  let lastError;
+  for (const url of endpoints) {
+    if (overall.aborted) throw new Error(timedOut);
+    let endpoint;
+    try { endpoint = new URL(url); } catch { /* Handled by configuration validation below. */ }
+    if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password) {
+      throw new Error('Configure a Genesis L1 HTTPS RPC URL without embedded credentials.');
+    }
+    const attempt = endpoints.length === 1 ? overall : AbortSignal.any([overall, AbortSignal.timeout(3000)]);
     try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [] }),
-        credentials: 'omit',
-        redirect: 'error',
-        signal
-      });
-      if (!response.ok) throw new Error();
-      payload = await response.json();
-      signal.throwIfAborted();
-    } catch {
-      throw new Error(signal.aborted ? 'Genesis L1 RPC check timed out.' : 'Genesis L1 RPC is unavailable.');
+      const chainId = await readQuantity(endpoint, 'eth_chainId', 1, attempt);
+      if (chainId !== genesisRegistry.chainId) {
+        throw new Error('Genesis L1 RPC chain mismatch. Expected chain ' + genesisRegistry.chainId
+          + ', received ' + chainId + '.');
+      }
+      return { chainId, blockNumber: await readQuantity(endpoint, 'eth_blockNumber', 2, attempt) };
+    } catch (error) {
+      if (overall.aborted) throw new Error(timedOut);
+      if (!(error instanceof GenesisRpcUnavailableError)) throw error;
+      lastError = error;
     }
-    if (payload?.jsonrpc !== '2.0' || payload.id !== id || payload.error
-      || typeof payload.result !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(payload.result)) {
-      throw new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
-    }
-    return BigInt(payload.result);
   }
-
-  const chainId = await readQuantity('eth_chainId', 1);
-  if (chainId !== genesisRegistry.chainId) {
-    throw new Error('Genesis L1 RPC chain mismatch. Expected chain ' + genesisRegistry.chainId
-      + ', received ' + chainId + '.');
-  }
-  return { chainId, blockNumber: await readQuantity('eth_blockNumber', 2) };
+  throw lastError;
 }
