@@ -59,12 +59,13 @@ test('standalone SDK uses Genesis L1 and the existing GL1Names 5.1 interface', a
     return { calls, state, provider };
   }
 
-  await t.test('HTTP lookups use bundled metadata in Node without a DOM or wallet', async sub => {
+  await t.test('HTTPS lookups use bundled metadata in Node without a DOM or wallet', async sub => {
     const { provider, state } = mockRpc();
     sub.mock.method(globalThis, 'fetch', async (url, options) => {
       assert.equal(String(url), rpcUrl);
       assert.equal(options.method, 'POST');
       assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'error');
       const { method, params, id } = JSON.parse(options.body);
       const result = await provider.request({ method, params });
       return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) };
@@ -79,6 +80,61 @@ test('standalone SDK uses Genesis L1 and the existing GL1Names 5.1 interface', a
     assert.equal(await resolver.resolveGl1('expired.gl1'), null);
     state.name = '';
     assert.equal(await resolver.reverseResolveGl1(address), null);
+  });
+
+  await t.test('only the explicit loopback hosts can use HTTP', async sub => {
+    const { provider } = mockRpc();
+    const hosts = ['localhost', '127.0.0.1', '[::1]'];
+    const endpoints = hosts.map(host => new URL('http://' + host + ':8545/rpc'));
+    const contacted = new Set();
+    sub.mock.method(globalThis, 'fetch', async (url, options) => {
+      contacted.add(url);
+      assert.ok(endpoints.some(endpoint => endpoint.href === url));
+      assert.equal(options.redirect, 'error');
+      const { method, params, id } = JSON.parse(options.body);
+      const result = await provider.request({ method, params });
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) };
+    });
+    for (const endpoint of endpoints) {
+      const resolver = await createGl1Resolver({ contractAddress, rpcUrl: endpoint });
+      assert.equal(await resolver.resolveGl1('helyx.gl1'), address);
+    }
+    assert.equal(contacted.size, endpoints.length);
+  });
+
+  await t.test('invalid and deceptive endpoint URLs fail before any fetch', async sub => {
+    const fetch = sub.mock.method(globalThis, 'fetch', () => assert.fail('Invalid endpoint reached fetch'));
+    for (const url of ['http://genesis.example/', 'http://localhost.example/', 'http://localhost./',
+      'http://127.0.0.1.example/', 'http://127.0.0.2/', 'http://[::ffff:127.0.0.1]/',
+      'ftp://localhost/', 'file:///localhost']) {
+      await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: url }), /Use HTTPS/);
+    }
+    for (const url of ['https://user:pass@genesis.example/', 'http://localhost@genesis.example/',
+      'http://user@127.0.0.1/']) {
+      await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: url }), /embedded credentials/);
+    }
+    await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: '/rpc' }), TypeError);
+    assert.equal(fetch.mock.callCount(), 0);
+  });
+
+  await t.test('loopback HTTP still rejects a wrong chain, different runtime, or redirect', async sub => {
+    const endpoint = 'http://127.0.0.1:8545/';
+    let response = mockRpc({ chainId: '0x7a69' }).provider;
+    const fetch = sub.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, endpoint);
+      assert.equal(options.redirect, 'error');
+      if (!response) throw new TypeError('Redirect disallowed');
+      const { method, params, id } = JSON.parse(options.body);
+      const result = await response.request({ method, params });
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) };
+    });
+    await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: endpoint }), /Unexpected registry chain ID/);
+    response = mockRpc({ code: '0x6002' }).provider;
+    await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: endpoint }), /does not match the GL1Names build/);
+    response = null;
+    const before = fetch.mock.callCount();
+    await assert.rejects(createGl1Resolver({ contractAddress, rpcUrl: endpoint }), /Registry RPC unavailable/);
+    assert.equal(fetch.mock.callCount(), before + 1);
   });
 
   await t.test('provider lookups reject invalid inputs and propagate RPC or decoding errors', async () => {

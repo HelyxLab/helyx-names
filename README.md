@@ -21,7 +21,9 @@ For Genesis, the settlement policy requires agreement between FirstTensor and Vi
 
 ## Developer integration
 
-Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply the registry address and a Genesis L1 RPC that supports block-hash-pinned reads. See the [developer guide](developers.html) for the module layout, usage examples, and browser CORS requirements.
+Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply the registry address and a Genesis L1 RPC URL that supports block-hash-pinned reads, or inject a trusted provider. Remote URLs require HTTPS. HTTP is allowed for `localhost`, `127.0.0.1`, and `[::1]` for development.
+
+The SDK uses one RPC source. Block pinning and runtime verification still depend on that source to report accurate, current chain state. The SDK performs read-only lookups. Transaction settlement separately requires agreement from FirstTensor and Vicky. See the [developer guide](developers.html) and [settlement policy](contracts/README.md#genesis-transaction-settlement).
 
 ## Local development
 
