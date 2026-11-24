@@ -16,7 +16,6 @@ const messages = {
   transactionCancelled: 'Primary name update cancelled in the wallet.'
 };
 const settled = ['none', 'success', 'rejected', 'reverted', 'transactionCancelled'];
-const retryDelays = [3000, 6000, 12000, 12000]; // UI check intervals, independent of block timing.
 
 export function bindPrimaryName() {
   const local = walletNetworkMode === 'local';
@@ -24,6 +23,8 @@ export function bindPrimaryName() {
   if (local ? localRegistry.abiVersion !== '5.1' : !privateGenesis || !genesisRegistry.deployment) return () => {};
   const deployment = local ? localRegistry : genesisRegistry.deployment;
   const chainId = local ? '0x7a69' : '0x1d';
+  // Keep the same number of checks while giving Genesis blocks and RPCs longer to catch up.
+  const retryDelays = local ? [3000, 6000, 12000, 12000] : [15000, 15000, 30000, 30000];
   const panel = document.getElementById('primary-name');
   const value = document.getElementById('primary-name-value');
   const status = document.getElementById('primary-name-status');
@@ -51,6 +52,7 @@ export function bindPrimaryName() {
   async function refreshName() {
     const view = session;
     if (!current(view)) return false;
+    view.refreshPending = false;
     lookup?.abort();
     const request = new AbortController();
     lookup = request;
@@ -109,7 +111,9 @@ export function bindPrimaryName() {
     if (!current(view) || busy || (!checking && (!verified || unresolved))) return;
     cancelTimer(view);
     busy = true;
-    status.textContent = checking ? 'Checking primary name status…' : 'Waiting for your wallet and verification…';
+    status.textContent = checking
+      ? (local ? 'Checking primary name status…' : 'Checking primary name status with both RPC providers…')
+      : 'Verifying the update. Confirm in your wallet when prompted.';
     render();
     try {
       if (mode === 'manual' && !await refreshName()) {
@@ -131,6 +135,13 @@ export function bindPrimaryName() {
       const monitoring = view.retry !== undefined;
       unresolved = !settled.includes(result.state);
       status.textContent = Object.hasOwn(messages, result.state) ? messages[result.state] : messages.unknown;
+      if (!local && result.state === 'pending') {
+        status.textContent = 'Waiting for block inclusion or confirmation from both RPC providers. This can take several blocks. Do not submit again.';
+      } else if (!local && result.state === 'finalityPending') {
+        status.textContent = 'Included in a block. Waiting for confirmation from both RPC providers. Do not submit again.';
+      } else if (result.state === 'unknown') {
+        status.textContent = 'Submission outcome unknown. Check your wallet and status before submitting again.';
+      }
       if (!unresolved) view.retry = undefined;
       else if (!checking && result.hash && ['pending', 'finalityPending', 'unknown'].includes(result.state)) view.retry = 0;
       if (result.state === 'success') {
@@ -146,6 +157,7 @@ export function bindPrimaryName() {
     } finally {
       if (current(view)) {
         busy = false;
+        if (view.refreshPending) refreshName();
         render();
         scheduleCheck(view);
       }
@@ -215,5 +227,8 @@ export function bindPrimaryName() {
   });
   panel.hidden = false;
   connect();
-  return () => { if (!busy) refreshName(); };
+  return () => {
+    if (busy) session.refreshPending = true;
+    else refreshName();
+  };
 }

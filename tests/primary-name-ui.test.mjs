@@ -265,6 +265,50 @@ test('a relevant local write or cross-tab update refreshes verified state', asyn
   assert.equal(view.node('clear').disabled, true);
 });
 
+test('a verified change that arrives during a Primary Name status check still refreshes the display', async () => {
+  const view = open();
+  await loaded();
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  view.controls.recover = () => {
+    started.resolve();
+    return result.promise;
+  };
+  const checking = view.node('check').handlers.click();
+  await started.promise;
+  const before = view.calls.length;
+  view.refresh();
+  view.refresh();
+  assert.equal(view.calls.length, before);
+  view.controls.read = () => '';
+  result.resolve({ state: 'none' });
+  await checking;
+  await loaded();
+  assert.deepEqual(view.calls.slice(before), [['verify'], ['read', account]]);
+  assert.equal(view.node('value').textContent, 'No primary name selected.');
+  assert.equal(view.node('clear').disabled, true);
+});
+
+test('Genesis Primary Name lets blocks advance before rechecking and refreshes after verified settlement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = open({ mode: 'production', privateGenesis: true });
+  await loaded();
+  view.controls.setPrimary = () => ({ state: 'pending', hash });
+  await view.submit('another.gl1');
+  assert.match(view.node('status').textContent, /block inclusion.*both RPC providers.*Do not submit again/);
+  assert.doesNotMatch(view.node('status').textContent, /unknown|Anvil/i);
+  const before = view.calls.length;
+  view.controls.recover = () => ({ state: 'success', hash });
+  view.controls.read = () => 'another.gl1';
+  t.mock.timers.tick(14999);
+  assert.equal(view.calls.length, before);
+  t.mock.timers.tick(1);
+  await loaded();
+  assert.deepEqual(view.calls.slice(before), [['recover'], ['verify'], ['read', account]]);
+  assert.equal(view.node('value').textContent, 'another.gl1');
+  assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
+});
+
 for (const action of ['set', 'clear']) {
   test(`${action} confirms automatically after recovery verifies finality`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

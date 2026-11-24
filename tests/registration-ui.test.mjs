@@ -334,7 +334,17 @@ test('registration duration and pending status stay in sync', async t => {
 
       saved.state = 'revealUnknown';
       await check.handlers.click();
-      assertPending(/Registration outcome unknown/);
+      assertPending(/Transaction outcome unknown.*before submitting again/);
+
+      saved.state = 'revealPending';
+      await check.handlers.click();
+      assertPending(/Waiting for block inclusion.*both RPC providers.*Do not submit again/);
+      assert.doesNotMatch(page.panel.children[0].textContent, /unknown|Anvil/i);
+
+      saved.state = 'revealFinalityPending';
+      await check.handlers.click();
+      assertPending(/Included in a block.*both RPC providers/);
+      assert.doesNotMatch(page.panel.children[0].textContent, /Anvil/i);
     } finally {
       session = originalSession;
     }
