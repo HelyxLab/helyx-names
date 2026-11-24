@@ -1,0 +1,60 @@
+<img src="assets/images/helyx-avatar.svg" width="72" height="72" alt="Helyx Names logo">
+
+# Helyx Names
+
+Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
+
+**Status:** Pre-launch. Genesis L1 writes are disabled, and the production registry is unconfigured. The mainnet deployment address and release information will be published after verification.
+
+## MVP
+
+- Register expiring names through Commit–Reveal and hold them as ERC-721 tokens.
+- Renew and transfer names, and set or clear their forward-resolution address.
+- Set or clear a primary name. A name can be selected by the address it resolves to.
+- Look up names and addresses with the read-only resolver SDK, without a connected wallet.
+
+## Architecture and security
+
+The static HTML, CSS, and JavaScript frontend connects to an EVM wallet and reads the Solidity registry over JSON-RPC. A persistent backend is unnecessary. Local development uses Anvil.
+
+For Genesis, the settlement policy requires agreement between FirstTensor and Vicky on transaction evidence and canonical block history. Provider agreement depends on those RPC operators and does not cryptographically authenticate consensus finality. Recovery retains unresolved records and registration secrets, checks wallet sessions, and coordinates browser tabs with Web Locks. The [settlement and deployment guide](contracts/README.md) describes the checks, trust assumptions, and release requirements.
+
+## Developer integration
+
+Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply a verified GL1Names 5.1 deployment and a Genesis L1 RPC that supports block-hash-pinned reads. See the [developer guide](developers.html) for the module layout, usage examples, and browser CORS requirements.
+
+## Local development
+
+Use Node.js 22 or later, Python 3, and Foundry with Solidity 0.8.24. Clone the repository with its Git submodules, or initialize them from an existing checkout.
+
+```sh
+git submodule update --init --recursive
+node --test --experimental-test-isolation=none tests/*.test.mjs
+(cd contracts && forge test)
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local Anvil chain and a registry matching [the local configuration](src/js/registry.local.js). Use a disposable development wallet. Keep the local chain and configuration separate from Genesis L1.
+
+## Roadmap
+
+| Milestone | Status | Scope |
+| --- | --- | --- |
+| M1 · MVP and compatibility | Complete | Local registry and wallet validation, SDK, and read-only Genesis L1 compatibility review. |
+| M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
+| M3 · Deployment preparation | Next | Rehearse the approved build, signer, constructor settings, fees, and wallet flow. Validate live RPC reads and browser CORS from the intended origin. |
+| M4 · Deployment and verification | Pending | Obtain authorization, then verify and record the creation receipt, address, runtime fingerprint, administrator, and registry settings. |
+| M5 · Deployed registry validation | Pending | Validate live reads, the paired settlement path, recovery, and browser workflows against the verified deployment. |
+| M6 · Release readiness | Pending | Review deployment evidence, publish verified integration details, and obtain explicit approval for production write activation. |
+| M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
+
+## Documentation
+
+- [Settlement and deployment guide](contracts/README.md)
+- [Developer guide](developers.html)
+- [About Helyx Names](about.html)
+- [Legal & Transparency](legal.html)
+
+## License
+
+Helyx Names is released under the [MIT License](LICENSE). Third-party components retain their respective [license notices](licenses.html).
