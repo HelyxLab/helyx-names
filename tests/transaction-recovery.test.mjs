@@ -1640,14 +1640,21 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   writeFileSync(join(folder, 'package.json'), '{"type":"module"}');
   const deployment = { address: contract, deploymentTxHash: hashOf('d'), runtimeCodeSha256: abi.runtimeCodeSha256 };
-  for (const file of ['transaction-recovery', 'registry.local', 'registry', 'genesis-verification']) {
+  for (const file of [...modules, 'registry.local', 'genesis-verification', 'commitment']) {
     copyFileSync(new URL(file + '.js', source), join(folder, file + '.js'));
   }
+  mkdirSync(join(folder, 'vendor'));
+  copyFileSync(new URL('vendor/keccak256.js', source), join(folder, 'vendor', 'keccak256.js'));
   writeFileSync(join(folder, 'registry.production.js'),
     readFileSync(new URL('registry.production.js', source), 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify(deployment)));
   writeFileSync(join(folder, 'wallet.js'), 'export const getWalletSession = () => globalThis.genesisRecoverySession;');
   t.after(() => { delete globalThis.genesisRecoverySession; });
   const { recoverOperation, recoverTransaction, recheckRecovery } = await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);
+  const api = Object.assign({}, ...await Promise.all(modules.map(name => import(pathToFileURL(join(folder, name + '.js')).href))));
+  const { calculateCommitment } = await import(pathToFileURL(join(folder, 'commitment.js')).href);
+  const genesisAbi = { ...JSON.parse(readFileSync(new URL('abi/GL1Names.v5.1.json', source))), runtimeCodeSha256: abi.runtimeCodeSha256 };
+  const methods = genesisAbi.methodIdentifiers;
+  const event = name => genesisAbi.eventIdentifiers[name];
   const genesisChain = '0x1d';
   const originalHash = hashOf('a');
   const replacementHash = hashOf('b');
@@ -1674,9 +1681,31 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       blocks: [anchor, { ...included, transactions: [mined] }, descendant]
     };
   };
-  let snapshot, hook, calls;
+  const storage = new Map();
+  const locks = new Set();
+  const tokenId = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee';
+  for (const [name, value] of [
+    ['localStorage', { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key) }],
+    ['navigator', { locks: { async request(key, options, callback) {
+      assert.deepEqual(options, { mode: 'exclusive', ifAvailable: true });
+      if (locks.has(key)) return callback(null);
+      locks.add(key);
+      try { return await callback({ name: key }); } finally { locks.delete(key); }
+    } } }]
+  ]) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  }
+  let snapshot, hook, calls, historyLogs, commitProbe;
+
   const pair = ['evm.genesisl1.firsttensor.com', 'evm.vicky.gl1infra.online'];
   t.mock.method(globalThis, 'fetch', async (endpoint, options) => {
+    if (endpoint.protocol === 'file:') {
+      assert.ok(endpoint.pathname.endsWith('/abi/GL1Names.v5.1.json'));
+      return { ok: true, json: async () => genesisAbi };
+    }
     const { id, method, params } = JSON.parse(options.body);
     assert.ok(pair.includes(endpoint.hostname), 'Settlement must stay on the fixed pair');
     assert.ok(options.signal instanceof AbortSignal);
@@ -1696,14 +1725,37 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       case 'eth_getTransactionReceipt': result = snapshot.receipts.get(params[0]); break;
       case 'eth_getTransactionCount': result = snapshot.receipts.size ? '0x6' : '0x5'; break;
       case 'eth_getCode':
-        assert.deepEqual(params[1], {
-          blockHash: snapshot.receipts.size ? included.hash : anchor.hash, requireCanonical: true
-        });
+        assert.equal(params[1].requireCanonical, true);
+        assert.ok(snapshot.blocks.some(block => block.hash === params[1].blockHash));
         result = params[0] === contract ? code : '0x';
         break;
+      case 'eth_getLogs': {
+        const [filter] = params;
+        result = historyLogs.filter(log => filter.blockHash ? log.blockHash === filter.blockHash
+          : BigInt(log.blockNumber) >= BigInt(filter.fromBlock) && BigInt(log.blockNumber) <= BigInt(filter.toBlock));
+        break;
+      }
+      case 'eth_call': {
+        const [call, ref] = params;
+        assert.equal(call.to, contract);
+        assert.equal(ref.requireCanonical, true);
+        assert.ok(snapshot.blocks.some(block => block.hash === ref.blockHash));
+        switch (call.data.slice(0, 10)) {
+          case methods['idOf(string)']: result = tokenId; break;
+          case methods['ownerOf(uint256)']:
+          case methods['resolve(string)']: result = '0x' + word(account); break;
+          case methods['expiries(uint256)']: result = '0x' + word(999); break;
+          case methods['cancelCommitment(bytes32)']: result = commitProbe; break;
+          default: assert.fail('Unexpected contract call ' + call.data.slice(0, 10));
+        }
+        break;
+      }
       default: assert.fail('Unexpected recovery RPC ' + method);
     }
     result = hook?.(method, params, witness, result) ?? result;
+    if (result instanceof Error) {
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id, error: { code: 3, data: result.message } }) };
+    }
     return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result: result ?? null }) };
   });
 
@@ -1715,6 +1767,9 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       globalThis.genesisRecoverySession = session;
       snapshot = setMined();
       calls = [];
+      historyLogs = [];
+      commitProbe = '0x';
+      storage.clear();
       hook = undefined;
       await run();
     });
@@ -1907,4 +1962,287 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.equal(calls.length, 5, 'stop before the 16 evidence requests if rechecks will not fit');
     await assert.rejects(attempt.read(24, () => assert.fail('budget reset')), /budget reached/);
   });
+  const prefix = { ...record, label: params.label, nonce: '0x5', hash: originalHash };
+  const addressData = address => methods['setAddr(string,address)'] + word(64) + word(address) + labelData;
+  const operations = [
+    ['renewal', 'recoverRenewal', { ...params, id: BigInt(tokenId).toString(), owner: account, expiry: '500', version: '1', price: '7' },
+      methods['renew(string,uint256,uint256)'] + word(96) + word(1) + word(1) + labelData, '0x7',
+      [event('NameRenewed(uint256,string,uint256)'), tokenId], '0x' + word(64) + word(year + 500n) + labelData],
+    ...[recipient, '0x' + '0'.repeat(40)].map(address => ['address', 'recoverAddressChange', { address },
+      addressData(address), '0x0', [event('AddrChanged(uint256,address)'), tokenId], '0x' + word(address)]),
+    ['transfer', 'recoverTransfer', { recipient, tokenId },
+      methods['safeTransferFrom(address,address,uint256)'] + word(account) + word(recipient) + word(tokenId), '0x0',
+      [event('Transfer(address,address,uint256)'), '0x' + word(account), '0x' + word(recipient), tokenId], '0x']
+  ];
+  function store(operation, fields) {
+    const key = api.pendingOperationKey(operation, record);
+    storage.set(key, JSON.stringify({ ...prefix, ...fields }));
+    return key;
+  }
+  function mineOperation(input, value, topics, data, changes = {}) {
+    snapshot = setMined({ input, value, ...changes });
+    Object.assign(snapshot.receipts.values().next().value.logs[0], { topics, data });
+  }
+  for (const [operation, method, fields, input, value, topics, data] of operations) {
+    await scenario('Genesis operation ' + operation + (fields.address?.endsWith('0000') ? ' clear' : '') + ' settles only with its event', async () => {
+      const key = store(operation, fields);
+      mineOperation(input, value, topics, data);
+      const logs = snapshot.receipts.get(originalHash).logs;
+      snapshot.receipts.get(originalHash).logs = [];
+      const invalid = await api[method]().catch(() => ({ state: 'unknown' }));
+      assert.equal(invalid.state, 'unknown');
+      assert.ok(storage.has(key));
+      snapshot.receipts.get(originalHash).logs = logs;
+      const result = await api[method]();
+      assert.equal(result.state, 'success');
+      assert.equal(storage.has(key), false);
+      assert.ok(calls.some(call => call.witness && call.method === 'eth_getTransactionReceipt'));
+    });
+  }
+
+  await scenario('Genesis operation rechecks the pending record and wallet before deleting it', async () => {
+    const [, method, fields, input, value, topics, data] = operations[1];
+    const key = store('address', fields);
+    mineOperation(input, value, topics, data);
+    const saved = storage.get(key);
+    hook = method => {
+      if (method === 'eth_call') storage.set(key, JSON.stringify({ ...JSON.parse(saved), hash: replacementHash }));
+    };
+    await assert.rejects(api[method](), /saved operation changed/);
+    assert.equal(JSON.parse(storage.get(key)).hash, replacementHash);
+    storage.set(key, saved);
+    hook = method => {
+      if (method === 'eth_call') globalThis.genesisRecoverySession = { ...session, account: recipient };
+    };
+    await assert.rejects(api[method](), /Wallet session changed/);
+    assert.equal(storage.get(key), saved);
+  });
+
+  await scenario('conflicting address events and a changed final block keep the operation pending', async () => {
+    const [, method, fields, input, value, topics, data] = operations[1];
+    const key = store('address', fields);
+    mineOperation(input, value, topics, data);
+    const saved = storage.get(key);
+    hook = (method, _, witness, receipt) => witness && method === 'eth_getTransactionReceipt'
+      ? { ...receipt, logs: [{ ...receipt.logs[0], data: '0x' + word(account) }] } : undefined;
+    assert.equal((await api[method]()).state, 'unknown');
+    assert.equal(storage.get(key), saved);
+
+    calls = [];
+    hook = (method, [tag], witness, block) => witness && method === 'eth_getBlockByNumber'
+      && tag === descendant.number && calls.some(call => call.method === 'eth_call') ? { ...block, hash: hashOf('6') } : undefined;
+    assert.equal((await api[method]()).state, 'unknown');
+    assert.equal(storage.get(key), saved);
+    assert.ok(calls.length <= 56);
+  });
+
+  await scenario('Genesis operation recovery holds the existing account lock across verification', async () => {
+    const [operation, method, fields, input, value, topics, data] = operations[0];
+    const key = store(operation, fields);
+    mineOperation(input, value, topics, data);
+    await api.withTransactionLock(record, async () => {
+      await assert.rejects(api[method](), /another tab/);
+      assert.ok(storage.has(key));
+    });
+    assert.equal((await api[method]()).state, 'success');
+  });
+
+  function registrationRecord(reveal = null) {
+    const saved = { ...record, schema: 1, ...params, secret: hashOf('e'), commitTxHash: originalHash, commitNonce: '0x5',
+      commitState: 'submitted', reveal, revealTxHash: reveal ? originalHash : null };
+    return { ...saved, commitment: calculateCommitment(saved) };
+  }
+  const registrationKey = api.pendingOperationKey('registration', record);
+  function commitRecord({ age = 0n, stale = false } = {}) {
+    const saved = registrationRecord();
+    storage.set(registrationKey, JSON.stringify(saved));
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const checkpointTime = now - (stale ? 301n : 15n);
+    const deadline = checkpointTime - age;
+    mineOperation(methods['commit(bytes32)'] + saved.commitment.slice(2), '0x0',
+      [event('NameCommitted(address,bytes32,uint256)'), '0x' + word(account), saved.commitment], '0x' + word(deadline));
+    snapshot.blocks[1].timestamp = hex(deadline - 86400n);
+    snapshot.blocks[2] = { ...descendant, timestamp: hex(checkpointTime) };
+    snapshot.blocks.push({ number: '0x13', hash: hashOf('4'), parentHash: descendant.hash, timestamp: hex(checkpointTime + 1n), transactions: [] });
+    historyLogs = snapshot.receipts.get(originalHash).logs;
+    return saved;
+  }
+
+  await scenario('a hashless Genesis Commit recovers live state without binding the wallet hash or nonce', async () => {
+    const saved = { ...commitRecord({ age: -60n }), commitState: 'uncertain', commitTxHash: null };
+    storage.set(registrationKey, JSON.stringify(saved));
+    assert.equal((await api.verifyCommitmentTransaction(originalHash)).state, 'candidateConfirmed');
+    assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
+    calls = [];
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    assert.ok(calls.length <= 56);
+    calls = [];
+    const result = await api.checkPendingCommitment();
+    assert.equal(result.state, 'committed');
+    assert.equal(result.hash, null);
+    assert.ok(calls.length <= 56);
+    const recovered = JSON.parse(storage.get(registrationKey));
+    assert.equal(recovered.secret, saved.secret);
+    assert.equal(recovered.commitTxHash, null);
+    assert.equal(recovered.commitSubmittedNonce, undefined);
+    assert.equal(recovered.commitDiscovery.transactionHash, originalHash);
+    await assert.rejects(api.discardPendingRegistration(), /unresolved/);
+    assert.ok(storage.has(registrationKey));
+  });
+
+  await scenario('hashless discovery preserves the pending record across disagreement and a displaced candidate', async () => {
+    const saved = { ...commitRecord({ age: -60n }), commitState: 'uncertain', commitTxHash: null };
+    storage.set(registrationKey, JSON.stringify(saved));
+    hook = (method, _, witness) => method === 'eth_getLogs' && witness ? [] : undefined;
+    await assert.rejects(api.checkPendingCommitment(), /RPCs disagree/);
+    assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
+
+    hook = undefined;
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    snapshot.receipts.delete(originalHash);
+    assert.equal((await api.checkPendingCommitment()).state, 'unknown');
+    assert.equal(JSON.parse(storage.get(registrationKey)).commitDiscovery.transactionHash, originalHash);
+
+    snapshot.blocks[1] = { ...snapshot.blocks[1], hash: hashOf('8'), transactions: [] };
+    assert.equal((await api.checkPendingCommitment()).state, 'unknown');
+    assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
+    assert.ok(!JSON.stringify(calls).includes(saved.secret.slice(2)));
+  });
+
+  await scenario('Genesis commitment history advances across multiple 2048-block ranges', async () => {
+    commitRecord({ age: -60n });
+    const checkpoint = snapshot.blocks[2];
+    for (const number of [2064n, 4112n, 4113n, 4114n]) {
+      snapshot.blocks.push({ ...checkpoint, number: hex(number), hash: '0x' + word(number),
+        parentHash: snapshot.blocks.at(-1).hash });
+    }
+    for (const [start, end, state] of [[17n, 2064n, 'historyPending'], [2065n, 4112n, 'historyPending'],
+      [4113n, 4113n, 'committed']]) {
+      calls = [];
+      assert.equal((await api.checkPendingCommitment()).state, state);
+      assert.ok(calls.length <= 56);
+      assert.deepEqual(calls.filter(call => call.method === 'eth_getLogs' && call.params[0].fromBlock)
+        .map(call => [call.params[0].fromBlock, call.params[0].toBlock]), [[hex(start), hex(end)], [hex(start), hex(end)]]);
+      assert.equal(JSON.parse(storage.get(registrationKey)).commitHistory.anchorBlockNumber, hex(end));
+    }
+  });
+
+  await scenario('Genesis Commit expiry uses the pinned block and a strict deadline boundary', async () => {
+    const saved = commitRecord();
+    assert.equal((await api.checkPendingCommitment()).state, 'committed');
+    assert.ok(calls.length <= 56);
+    calls = [];
+    let result = await api.checkPendingCommitment();
+    assert.ok(calls.length <= 56);
+    assert.equal(result.state, 'committed');
+    assert.equal(result.blockTimestamp, hex(BigInt(result.expires)));
+    await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
+    const key = registrationKey;
+    assert.equal(JSON.parse(storage.get(key)).secret, saved.secret);
+    snapshot.blocks[2].timestamp = hex(BigInt(result.expires) + 1n);
+    result = await api.checkPendingCommitment();
+    assert.equal(result.state, 'expired');
+    await api.discardPendingRegistration();
+    assert.equal(storage.has(key), false);
+  });
+
+  await scenario('stale checkpoints and disagreement about commitment state preserve the record', async () => {
+    const saved = commitRecord({ age: 1n, stale: true });
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
+    commitRecord({ age: 1n });
+    hook = (method, _, witness) => {
+      if (method === 'eth_call' && witness) return new Error(genesisAbi.errorIdentifiers['InvalidCommitment()']);
+    };
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
+    assert.ok(storage.has(registrationKey));
+    hook = (method, _, witness) => {
+      if (method === 'eth_getLogs' && witness) throw new Error('historical logs unavailable');
+    };
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    assert.ok(storage.has(registrationKey));
+  });
+
+  await scenario('a corroborated recommit supersedes an expired earlier deadline', async () => {
+    const saved = commitRecord({ age: 1n });
+    assert.equal((await api.checkPendingCommitment()).state, 'expired');
+    const recommit = snapshot.blocks.at(-1);
+    const deadline = BigInt(recommit.timestamp) + 86400n;
+    snapshot.blocks.push({ number: '0x14', hash: hashOf('5'), parentHash: recommit.hash,
+      timestamp: hex(BigInt(recommit.timestamp) + 1n), transactions: [] });
+    historyLogs = [...historyLogs, { ...historyLogs[0], blockNumber: recommit.number, blockHash: recommit.hash,
+      data: '0x' + word(deadline), transactionHash: replacementHash }];
+    assert.equal((await api.checkPendingCommitment()).state, 'waiting');
+    await assert.rejects(api.discardPendingRegistration(), /still live or unresolved/);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
+  });
+
+  await scenario('Genesis commitment cancellation requires the agreed pinned probe revert', async () => {
+    commitRecord({ age: 1n });
+    historyLogs = [...historyLogs, { ...historyLogs[0], blockNumber: descendant.number, blockHash: descendant.hash,
+      topics: [event('CommitmentCancelled(address,bytes32)'), ...historyLogs[0].topics.slice(1)],
+      data: '0x', transactionHash: replacementHash }];
+    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    commitProbe = new Error(genesisAbi.errorIdentifiers['InvalidCommitment()']);
+    assert.equal((await api.checkPendingCommitment()).state, 'cancelled');
+    await api.discardPendingRegistration();
+    assert.equal(storage.has(registrationKey), false);
+  });
+
+  function revealRecord() {
+    const saved = registrationRecord({ state: 'submitted', nonce: '0x5', price: '7',
+      anchor: { anchorBlockNumber: record.anchorBlockNumber, anchorBlockHash: record.anchorBlockHash } });
+    storage.set(registrationKey, JSON.stringify(saved));
+    const input = methods['register(string,uint256,bytes32)'] + word(96) + word(1) + saved.secret.slice(2) + labelData;
+    return { saved, input };
+  }
+
+  await scenario('an unresolved Reveal blocks discard and a verified revert keeps its secret', async () => {
+    const { saved, input } = revealRecord();
+    await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
+    assert.equal(calls.length, 0);
+    snapshot = setMined({ input, value: '0x7' }, '0x0');
+    assert.equal((await api.checkPendingCommitment()).state, 'revealReverted');
+    const remaining = JSON.parse(storage.get(registrationKey));
+    assert.equal(remaining.secret, saved.secret);
+    assert.equal(remaining.reveal, null);
+  });
+
+  await scenario('a Genesis wallet cancellation clears the Reveal attempt and retains its secret', async () => {
+    const { saved } = revealRecord();
+    saved.reveal.submittedNonce = '0x5';
+    storage.set(registrationKey, JSON.stringify(saved));
+    snapshot = setMined({ hash: replacementHash, to: account, input: '0x', value: '0x0' });
+    const result = await api.checkPendingCommitment();
+    assert.equal(result.state, 'revealCancelled');
+    assert.equal(result.hash, replacementHash);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
+    assert.equal(JSON.parse(storage.get(registrationKey)).reveal, null);
+  });
+
+  await scenario('a corroborated Genesis renewal replacement settles the saved attempt', async () => {
+    const [operation, method, fields, input, value, topics, data] = operations[0];
+    const key = store(operation, { ...fields, submittedNonce: '0x5' });
+    mineOperation(input, value, topics, data, { hash: replacementHash });
+    const result = await api[method]();
+    assert.equal(result.state, 'success');
+    assert.equal(result.hash, replacementHash);
+    assert.equal(storage.has(key), false);
+  });
+
+  await scenario('Genesis Reveal validates registration event before removing the pending secret', async () => {
+    const { saved, input } = revealRecord();
+    mineOperation(input, '0x7', [event('NameRegistered(uint256,string,address,uint256)'), tokenId, '0x' + word(account)],
+      '0x' + word(64) + word(BigInt(included.timestamp) + year) + labelData);
+    const logs = snapshot.receipts.get(originalHash).logs;
+    snapshot.receipts.get(originalHash).logs = [];
+    assert.equal((await api.checkPendingCommitment()).state, 'revealUnknown');
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
+    snapshot.receipts.get(originalHash).logs = logs;
+    assert.equal((await api.checkPendingCommitment()).state, 'registered');
+    assert.equal(storage.has(registrationKey), false);
+  });
+
 });

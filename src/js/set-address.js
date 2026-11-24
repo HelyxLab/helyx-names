@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { createRegistry, normalizeName, registryAbiUrl } from './registry.js';
-import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { genesisOperationSnapshot, recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
@@ -22,10 +22,11 @@ export function validateResolvedAddress(value, current) {
   return address;
 }
 
-async function metadata() {
-  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), { signal: AbortSignal.timeout(10000), credentials: 'omit' });
+async function metadata(context) {
+  const response = await fetch(registryAbiUrl(recoveryAbiVersion(context)), { signal: AbortSignal.timeout(10000), credentials: 'omit' });
   if (!response.ok) throw new Error('Address update ABI unavailable.');
   const abi = await response.json();
+  verifyRecoveryAbi(context, abi);
   if (!/^0x[0-9a-f]{8}$/.test(abi.methodIdentifiers?.['setAddr(string,address)'])
     || !hashPattern.test(abi.eventIdentifiers?.['AddrChanged(uint256,address)'])) throw new Error('Invalid address update ABI.');
   return abi;
@@ -43,7 +44,7 @@ function read(context) {
   if (raw === null) return null;
   let record;
   try { if (raw.length > 4096) throw new Error(); record = JSON.parse(raw); } catch { throw new Error('Invalid saved address update.'); }
-  if (!record || record.account !== context.account || record.contract !== context.contract || record.chainId !== '0x7a69'
+  if (!record || record.account !== context.account || record.contract !== context.contract || record.chainId !== (context.chainId ?? '0x7a69')
     || !record.label || normalizeName(record.label) !== record.label
     || typeof record.address !== 'string' || !addressPattern.test(record.address)
     || typeof record.nonce !== 'string' || !quantity.test(record.nonce)
@@ -140,7 +141,7 @@ export async function submitAddressChange(accepted) {
 export async function recoverAddressChange(hash) {
   const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateOperationRecoveryContext(session);
   if (candidateHash === undefined && !read(context)) return { state: 'none' };
   return withTransactionLock(context, () => reconcileAddressUnderLock(context, session, true, candidateHash));
 }
@@ -151,8 +152,25 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   if (!record && candidateHash !== undefined) throw new Error('No pending address update for this wallet.');
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
-  const abi = await budget.read(0, metadata);
-  const result = await recoverOperation(budget, record, { ...record, input: input(record, abi), value: 0n }, candidateHash);
+  const abi = await budget.read(0, () => metadata(record));
+  async function readFinal(snapshot, receipt) {
+    const id = await snapshot.idOf(record.label);
+    const topic = abi.eventIdentifiers['AddrChanged(uint256,address)'];
+    if (!Array.isArray(receipt.logs) || receipt.logs.filter(log =>
+      log.address?.toLowerCase() === record.contract && log.removed !== true && log.topics?.length === 2
+      && log.topics[0]?.toLowerCase() === topic && log.topics[1]?.toLowerCase() === '0x' + word(id)
+      && log.data?.toLowerCase() === '0x' + record.address.slice(2).padStart(64, '0')).length !== 1) {
+      throw new Error('Matching AddrChanged event missing.');
+    }
+    const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
+    return { owner, resolved, expiry: expiry.toString() };
+  }
+  const result = await recoverOperation(budget, record, { ...record, input: input(record, abi), value: 0n }, candidateHash, {
+    reads: 10,
+    async check(result, { request }) {
+      if (result.state === 'success') return readFinal(await genesisOperationSnapshot(record, result.block, request), result.receipt);
+    }
+  });
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail,
     ...(record.address === zero && { clearing: true }) };
@@ -161,32 +179,18 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   if (state === 'pending' || state === 'unknown') {
     const progress = settle && replacementProgress(record, result);
     if (candidateHash !== undefined || bindNonce || progress) {
-      await recheckRecovery(budget.request, record, result);
+      if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
       sameSession(session);
       assertPendingRecordUnchanged(read, record);
     }
     if (bindNonce || progress) save({ ...record, ...progress, ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) });
     return summary;
   }
-  let final;
-  if (state === 'success') {
-    final = await budget.read(20, async () => {
-      const snapshot = await (await reader(context)).snapshot();
-      const id = await snapshot.idOf(record.label);
-      const topic = abi.eventIdentifiers['AddrChanged(uint256,address)'];
-      if (!Array.isArray(receipt.logs) || receipt.logs.filter(log =>
-        log.address?.toLowerCase() === record.contract && log.removed !== true && log.topics?.length === 2
-        && log.topics[0]?.toLowerCase() === topic && log.topics[1]?.toLowerCase() === '0x' + word(id)
-        && log.data?.toLowerCase() === '0x' + record.address.slice(2).padStart(64, '0')).length !== 1) {
-        throw new Error('Matching AddrChanged event missing.');
-      }
-      const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
-      return { owner, resolved, expiry: expiry.toString() };
-    });
-  }
-  await budget.read(8, validateLocalTransactionContext);
-  const awaitingFinality = !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
-  await recheckRecovery(budget.request, record, result);
+  const final = state === 'success' ? (record.chainId === '0x1d' ? result.inspection
+    : await budget.read(20, async () => readFinal(await (await reader(context)).snapshot(), receipt))) : undefined;
+  if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
+  if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
   sameSession(session);
   assertPendingRecordUnchanged(read, record);
   if (awaitingFinality) {

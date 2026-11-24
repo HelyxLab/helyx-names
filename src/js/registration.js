@@ -1,10 +1,11 @@
 // Commitments are hashed locally. Only the selected wallet receives the Reveal submission calldata.
 import { getWalletSession } from './wallet.js';
+import { genesisRegistry } from './registry.production.js';
 import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
+import { assertGenesisRecoveryDeployment, createGenesisRecoveryReader, createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -12,6 +13,8 @@ const HASH = /^0x[0-9a-f]{64}$/i;
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const HISTORY_BATCH = 2048n;
 const DISCOVERY_CANDIDATES = 6;
+// Veto stale provider views without using browser time to establish expiry.
+const GENESIS_CHECKPOINT_MAX_AGE_SECONDS = 300n;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const FIELDS = ['schema', 'account', 'chainId', 'contract', 'label', 'numYears', 'secret',
   'anchorBlockNumber', 'anchorBlockHash', 'commitTxHash', 'revealTxHash'];
@@ -205,7 +208,9 @@ function validHistory(history) {
 function validDiscovery(checkpoint, record) {
   return validAnchor(checkpoint)
     && BigInt(checkpoint.anchorBlockNumber) >= BigInt(record.anchorBlockNumber)
-    && (!Object.hasOwn(checkpoint, 'logIndex') || (typeof checkpoint.logIndex === 'string' && QUANTITY.test(checkpoint.logIndex)));
+    && (!Object.hasOwn(checkpoint, 'logIndex') || (typeof checkpoint.logIndex === 'string' && QUANTITY.test(checkpoint.logIndex)))
+    && (!Object.hasOwn(checkpoint, 'transactionHash') || (record.chainId === '0x1d'
+      && typeof checkpoint.transactionHash === 'string' && HASH.test(checkpoint.transactionHash)));
 }
 
 function validCommitFailure(failure) {
@@ -238,17 +243,19 @@ function commitFailureDetail(failure, rejected) {
 }
 
 function validateRecord(record, context) {
-  const legacy = record && Object.keys(record).length === FIELDS.length;
+  const genesis = context.chainId === '0x1d';
+  const legacy = !genesis && record && Object.keys(record).length === FIELDS.length;
   if (legacy) record = { ...record, commitment: null, commitState: 'prepared', commitNonce: null };
   if (record && !Object.hasOwn(record, 'reveal')) record = { ...record, reveal: null };
   if (!record || typeof record !== 'object' || Array.isArray(record)
-    || Object.keys(record).length !== FIELDS.length + COMMIT_FIELDS.length
+    || Object.keys(record).length !== FIELDS.length + COMMIT_FIELDS.length + Number(genesis)
       + Number(Object.hasOwn(record, 'commitNonceVerified')) + Number(Object.hasOwn(record, 'commitHistory'))
       + Number(Object.hasOwn(record, 'commitFailure'))
       + Number(Object.hasOwn(record, 'commitDiscovery')) + Number(Object.hasOwn(record, 'commitSubmittedNonce'))
       + Number(Object.hasOwn(record, 'replacementCursor'))
     || ![...FIELDS, ...COMMIT_FIELDS].every(key => Object.hasOwn(record, key))
-    || record.schema !== 1 || record.account !== context.account || record.chainId !== CHAIN_ID
+    || record.schema !== 1 || record.account !== context.account || record.chainId !== (genesis ? '0x1d' : CHAIN_ID)
+    || (genesis && (!HASH.test(record.deploymentTxHash) || record.deploymentTxHash !== context.deploymentTxHash))
     || record.contract !== context.contract || typeof record.secret !== 'string' || !HASH.test(record.secret)
     || typeof record.anchorBlockHash !== 'string' || !HASH.test(record.anchorBlockHash)
     || typeof record.anchorBlockNumber !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(record.anchorBlockNumber)
@@ -257,7 +264,8 @@ function validateRecord(record, context) {
     || (Object.hasOwn(record, 'commitSubmittedNonce') && (record.commitTxHash === null
       || typeof record.commitSubmittedNonce !== 'string' || !QUANTITY.test(record.commitSubmittedNonce)))
     || (Object.hasOwn(record, 'commitNonceVerified') && (record.commitNonceVerified !== true || record.commitTxHash === null))
-    || (Object.hasOwn(record, 'commitHistory') && (!validHistory(record.commitHistory) || record.commitHistory.commitTxHash !== record.commitTxHash))
+    || (Object.hasOwn(record, 'commitHistory') && (!validHistory(record.commitHistory)
+      || record.commitHistory.commitTxHash !== (record.commitTxHash ?? (genesis ? record.commitDiscovery?.transactionHash : null))))
     || (Object.hasOwn(record, 'commitDiscovery') && (record.commitTxHash !== null || !validDiscovery(record.commitDiscovery, record)))
     || (Object.hasOwn(record, 'commitFailure') && (!validCommitFailure(record.commitFailure)
       || !['uncertain', 'rejected'].includes(record.commitState)))
@@ -326,17 +334,21 @@ function prepareRegistration(context, parameters) {
 // Recovery validates local context and history, not commitment/receipt status.
 // Hashes and secrets from storage remain untrusted until reconciled on-chain.
 export async function recoverPendingRegistration() {
-  const context = await validateRegistrationContext();
-  const session = getWalletSession();
+  const initialSession = getWalletSession();
+  const genesis = initialSession.chainId === '0x1d';
+  const context = genesis ? await validateOperationRecoveryContext(initialSession) : await validateRegistrationContext();
+  const session = genesis ? initialSession : getWalletSession();
   const record = storedRecord(context);
-  if (record) await verifyAnchor(record);
+  if (record && genesis) await verifyRecoveryAnchor(createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair().request, record);
+  else if (record) await verifyAnchor(record);
   if (getWalletSession() !== session) throw new Error('Wallet changed during registration recovery.');
   return record;
 }
 
-async function withRegistrationLock(action) {
+async function withRegistrationLock(action, recovery = false) {
   const session = getWalletSession();
-  const context = await validateRegistrationContext();
+  const context = recovery && session.chainId === '0x1d'
+    ? await validateOperationRecoveryContext(session) : await validateRegistrationContext();
   return withTransactionLock(context, async () => {
     assertSession(session);
     return action(context, session);
@@ -352,7 +364,13 @@ export function discardPendingRegistration() {
     if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
       throw new Error('A registration may still be submitted. Check its status before discarding.');
     }
+    if (record.chainId === '0x1d' && !record.commitTxHash && ['requesting', 'uncertain'].includes(record.commitState)) {
+      throw new Error('The original Commit submission is unresolved. Keep the pending registration.');
+    }
     const progress = await checkCommitment(record, session, { settle: false });
+    if (context.chainId === '0x1d' && ['expired', 'cancelled'].includes(progress.state)) {
+      requireFreshGenesisCheckpoint(progress.blockTimestamp);
+    }
     if (!discardableStates.includes(progress.state)) {
       throw new Error('This attempt is still live or unresolved. Check its status before discarding.');
     }
@@ -361,7 +379,7 @@ export function discardPendingRegistration() {
     try { localStorage.removeItem(storageKey(context)); } catch {
       throw new Error('Browser storage unavailable. Pending registration could not be discarded.');
     }
-  });
+  }, true);
 }
 
 function save(record) {
@@ -371,12 +389,13 @@ function save(record) {
   }
 }
 
-async function metadata() {
-  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), {
+async function metadata(context) {
+  const response = await fetch(registryAbiUrl(recoveryAbiVersion(context)), {
     credentials: 'omit', signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error('Registration ABI unavailable.');
   const data = await response.json();
+  verifyRecoveryAbi(context, data);
   for (const method of ['commit(bytes32)', 'cancelCommitment(bytes32)']) {
     if (!/^0x[0-9a-f]{8}$/.test(data.methodIdentifiers?.[method])) throw new Error('Invalid registration ABI.');
   }
@@ -403,6 +422,44 @@ export async function validateWalletTransactionContext(expectedContext) {
   assertLocalWritesEnabled();
   if (!expectedContext) throw new Error('Missing local transaction context. Review the action again.');
   return validateContext(await metadata(), expectedContext);
+}
+
+export function recoveryAbiVersion(context) {
+  return context?.chainId === '0x1d' ? '5.1' : localRegistry.abiVersion;
+}
+
+export function verifyRecoveryAbi(context, abi) {
+  if (context?.chainId === '0x1d'
+    && abi.runtimeCodeSha256 !== assertGenesisRecoveryDeployment(context).runtimeCodeSha256) {
+    throw new Error('Genesis recovery ABI does not match the configured registry.');
+  }
+}
+
+export async function validateOperationRecoveryContext(session) {
+  if (session.chainId !== '0x1d') return validateLocalTransactionContext();
+  assertSession(session);
+  const context = { chainId: session.chainId, account: session.account?.toLowerCase(),
+    contract: genesisRegistry.deployment?.address?.toLowerCase(), deploymentTxHash: genesisRegistry.deployment?.deploymentTxHash };
+  assertGenesisRecoveryDeployment(context);
+  if (!session.provider || !ADDRESS.test(context.account)) throw new Error('Connect the original Genesis wallet to recover this operation.');
+  return context;
+}
+
+export async function genesisOperationSnapshot(record, block, request) {
+  const blockRef = { blockHash: block.hash, requireCanonical: true };
+  const code = await request('eth_getCode', [record.contract, blockRef]);
+  // These identity values were already corroborated in this recovery attempt.
+  const provider = { request({ method, params }) {
+    if (method === 'eth_chainId') return record.chainId;
+    if (method === 'eth_getBlockByNumber' && ['latest', block.number].includes(params[0])) return block;
+    if (method === 'eth_getCode' && params[1]?.blockHash === block.hash) return code;
+    if (method === 'eth_call' && params[1]?.blockHash === block.hash && params[1]?.requireCanonical === true) {
+      return request(method, params, true);
+    }
+    throw new Error('Unexpected Genesis registry snapshot request.');
+  } };
+  const registry = await createRegistry({ address: record.contract, provider, expectedChainId: 29n, abiVersion: '5.1' });
+  return registry.snapshot({ blockNumber: BigInt(block.number), blockHash: block.hash });
 }
 
 export { rpc as localRegistryRpc };
@@ -484,7 +541,7 @@ export async function submitCommitment(parameters, onStage) {
 }
 
 export function checkPendingCommitment() {
-  return withRegistrationLock(reconcileRegistrationUnderLock);
+  return withRegistrationLock(reconcileRegistrationUnderLock, true);
 }
 
 export async function verifyCommitmentTransaction(hash) {
@@ -495,7 +552,7 @@ export async function verifyCommitmentTransaction(hash) {
       throw new Error('Manual hash verification requires a pending Commit with no reveal attempt.');
     }
     return checkCommitment(record, session, { candidateHash });
-  });
+  }, true);
 }
 
 export async function verifyRevealTransaction(hash) {
@@ -504,8 +561,8 @@ export async function verifyRevealTransaction(hash) {
     const record = storedRecord(context);
     if (!record?.reveal || record.reveal.state === 'rejected') throw new Error('No pending Reveal for this wallet.');
     const budget = createRecoveryBudget(rpc);
-    return reconcileReveal(record, await budget.read(0, metadata), session, true, budget, candidateHash);
-  });
+    return reconcileReveal(record, await budget.read(0, () => metadata(record)), session, true, budget, candidateHash);
+  }, true);
 }
 
 export function reconcileRegistrationUnderLock(context, session, settle = true) {
@@ -517,6 +574,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
   const budget = createRecoveryBudget(rpc);
   const request = budget.request;
   assertSession(session);
+  if (record.chainId === '0x1d') return checkGenesisCommitment(record, session, budget, { settle, inspectOnly, candidateHash });
   if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
     return reconcileReveal(record, await budget.read(0, metadata), session, settle, budget);
   }
@@ -591,14 +649,7 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     }
     return finalized ? Object.freeze(summary) : { ...summary, state: 'finalityPending' };
   }
-  if (!Array.isArray(receipt.logs)) throw new Error('Invalid commitment receipt logs.');
-  const matches = receipt.logs.filter(log => log.address?.toLowerCase() === record.contract
-    && log.removed !== true && log.topics?.length === 3 && log.topics[0]?.toLowerCase() === topic
-    && log.topics[1]?.toLowerCase() === accountTopic && log.topics[2]?.toLowerCase() === commitment);
-  if (matches.length !== 1 || !/^0x[0-9a-f]{64}$/i.test(matches[0].data)) throw new Error('Matching commitment event missing.');
-  if (!QUANTITY.test(block.timestamp) || BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) {
-    throw new Error('Invalid commitment event deadline.');
-  }
+  verifyCommitEvent(receipt, block, record, topic, accountTopic);
   if (!await hasLocalFinality(request, record, block)) {
     await recheckRecovery(request, record, result);
     assertSession(session);
@@ -643,9 +694,129 @@ async function checkCommitment(record, session, { settle = true, inspectOnly = f
     blockNumber: latest.number });
 }
 
-async function discoverCommitment(request, record, intent, topics) {
-  await verifyRecoveryAnchor(request, record);
-  const head = await request('eth_getBlockByNumber', ['latest', false]);
+function verifyCommitEvent(receipt, block, record, topic, accountTopic) {
+  const { commitment } = record;
+  if (!Array.isArray(receipt.logs)) throw new Error('Invalid commitment receipt logs.');
+  const matches = receipt.logs.filter(log => log.address?.toLowerCase() === record.contract
+    && log.removed !== true && log.topics?.length === 3 && log.topics[0]?.toLowerCase() === topic
+    && log.topics[1]?.toLowerCase() === accountTopic && log.topics[2]?.toLowerCase() === commitment);
+  if (matches.length !== 1 || !/^0x[0-9a-f]{64}$/i.test(matches[0].data)) throw new Error('Matching commitment event missing.');
+  if (!QUANTITY.test(block.timestamp) || BigInt(matches[0].data) !== BigInt(block.timestamp) + 86400n) {
+    throw new Error('Invalid commitment event deadline.');
+  }
+}
+
+function requireFreshGenesisCheckpoint(timestamp) {
+  if (!QUANTITY.test(timestamp)) throw new Error('Genesis checkpoint timestamp is unavailable.');
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  const age = now - BigInt(timestamp);
+  if (age < 0n || age > GENESIS_CHECKPOINT_MAX_AGE_SECONDS) {
+    throw new Error('Genesis checkpoint is too old or ahead of the browser clock. Check status again.');
+  }
+}
+
+async function genesisCommitmentCheckpoint({ request, readBoth }, minimumHeight, record, included) {
+  const heads = await readBoth('eth_blockNumber', []);
+  if (!heads.every(({ result }) => QUANTITY.test(result))) throw new Error('Genesis head unavailable.');
+  const [left, right] = heads.map(({ result }) => BigInt(result));
+  const height = left < right ? left : right;
+  if (height <= BigInt(minimumHeight)) throw new Error('Genesis checkpoint has no linked descendant.');
+  const tag = '0x' + (height - 1n).toString(16);
+  const childTag = '0x' + height.toString(16);
+  if (record.commitHistory && BigInt(tag) < BigInt(record.commitHistory.anchorBlockNumber)) {
+    throw new Error('Genesis checkpoint is behind the saved history.');
+  }
+  const [block, child] = await Promise.all([request('eth_getBlockByNumber', [tag, false]),
+    request('eth_getBlockByNumber', [childTag, false])]);
+  if (block?.number !== tag || child?.number !== childTag || !HASH.test(block.hash) || !HASH.test(child.hash)
+    || (tag === included?.number && block.hash !== included.hash)
+    || child.parentHash !== block.hash || child.hash === block.hash) throw new Error('Genesis descendant does not match.');
+  requireFreshGenesisCheckpoint(block.timestamp);
+  return { block, child };
+}
+
+async function recheckGenesisCommitmentCheckpoint(request, block, child) {
+  await Promise.all([block, child].map(header => verifyRecoveryAnchor(request,
+    { anchorBlockNumber: header.number, anchorBlockHash: header.hash })));
+  requireFreshGenesisCheckpoint(block.timestamp);
+}
+
+async function genesisCommitmentState(record, abi, result, accountTopic, pair) {
+  const { request } = pair;
+  const { block, child } = await genesisCommitmentCheckpoint(pair, result.block.number, record, result.block);
+  const live = await checkLiveCommitment(record, abi, block, result.block.number, accountTopic, result.hash, request);
+  await recheckGenesisCommitmentCheckpoint(request, block, child);
+  return { ...live, block };
+}
+
+async function checkGenesisCommitment(record, session, budget, { settle, inspectOnly, candidateHash }) {
+  if (record.reveal && (record.reveal.state !== 'rejected' || record.revealTxHash)) {
+    return reconcileReveal(record, await budget.read(0, () => metadata(record)), session, settle, budget);
+  }
+  if (record.commitment !== null) verifyStoredCommitment(record);
+  const summary = { label: record.label, numYears: record.numYears, hash: record.commitTxHash };
+  if (record.commitState === 'prepared' || record.commitState === 'rejected') {
+    await verifyRecoveryAnchor(createGenesisRecoveryReader(budget).pair().request, record);
+    assertSession(session);
+    return { ...summary, state: record.commitState };
+  }
+  const abi = await budget.read(0, () => metadata(record));
+  const topic = abi.eventIdentifiers['NameCommitted(address,bytes32,uint256)'];
+  const accountTopic = '0x' + record.account.slice(2).padStart(64, '0');
+  const discoveredHash = !record.commitTxHash && !candidateHash ? record.commitDiscovery?.transactionHash : undefined;
+  if (!record.commitTxHash && !candidateHash && !discoveredHash) {
+    if (!settle || inspectOnly) return { ...summary, state: 'unknown' };
+    await discoverGenesisCommitment(record, session, budget, [topic, accountTopic, record.commitment]);
+    return { ...summary, state: 'historyPending' };
+  }
+  const result = await recoverOperation(budget, record, {
+    hash: record.commitTxHash, submittedNonce: record.commitSubmittedNonce, replacementCursor: record.replacementCursor,
+    input: abi.methodIdentifiers['commit(bytes32)'] + record.commitment.slice(2), value: 0n
+  }, candidateHash ?? discoveredHash, {
+    async check(result, pair) {
+      if (result.state !== 'success') return;
+      verifyCommitEvent(result.receipt, result.block, record, topic, accountTopic);
+      if (inspectOnly || (result.reviewState && !discoveredHash)) return;
+      try { return await genesisCommitmentState(record, abi, result, accountTopic, pair); }
+      catch { return undefined; }
+    }
+  });
+  assertSession(session);
+  assertPendingRecordUnchanged(storedRecord, record);
+  const progress = { ...summary, hash: discoveredHash ? null : result.hash,
+    detail: result.detail, state: result.reviewState ?? result.state };
+  if (result.reviewState && !discoveredHash) return progress;
+  const live = result.inspection;
+  if (live) requireFreshGenesisCheckpoint(live.block.timestamp);
+  if (discoveredHash) {
+    if (settle && live) save({ ...record, commitHistory: live.history });
+    if (settle && result.state !== 'success') await resetDisplacedDiscovery(record, session, budget);
+    if (inspectOnly || result.state !== 'success') return { ...progress, state: 'unknown' };
+  } else if (settle) {
+    const cursor = replacementProgress(record, result);
+    const recovered = { ...record, ...cursor };
+    if (result.submittedNonce !== undefined) recovered.commitSubmittedNonce = result.submittedNonce;
+    if (result.state === 'success') {
+      recovered.commitTxHash = result.hash;
+      recovered.commitState = 'submitted';
+      delete recovered.commitNonceVerified;
+      delete recovered.commitFailure;
+      delete recovered.commitDiscovery;
+      delete recovered.replacementCursor;
+      if (live) recovered.commitHistory = live.history;
+      else if (recovered.commitHistory?.commitTxHash !== result.hash) delete recovered.commitHistory;
+    }
+    if (JSON.stringify(recovered) !== JSON.stringify(record)) save(recovered);
+  }
+  if (result.state !== 'success') return progress;
+  if (inspectOnly) return { ...progress, state: 'waiting' };
+  if (!live) return { ...progress, state: 'historyPending' };
+  return { ...progress, state: live.state, blockNumber: live.block.number, blockTimestamp: live.block.timestamp,
+    revealRejected: record.reveal?.state === 'rejected',
+    ...(live.expires === null ? {} : { expires: live.expires.toString(), revealAfter: (live.expires - 86400n + 60n).toString() }) };
+}
+
+async function scanCommitmentLogs(request, record, topics, head) {
   if (!QUANTITY.test(head?.number) || !HASH.test(head?.hash)
     || BigInt(head.number) < BigInt(record.anchorBlockNumber)) throw new Error('Commit discovery head unavailable.');
 
@@ -663,7 +834,7 @@ async function discoverCommitment(request, record, intent, topics) {
   if (start > height) {
     await verifyRecoveryAnchor(request, previous);
     await verifyRecoveryAnchor(request, record);
-    return { checkpoint: previous, complete: true };
+    return { batch: previous, candidates: [], end: height, height };
   }
 
   const end = start + HISTORY_BATCH - 1n < height ? start + HISTORY_BATCH - 1n : height;
@@ -684,6 +855,49 @@ async function discoverCommitment(request, record, intent, topics) {
       || BigInt(log.logIndex) > BigInt(previous.logIndex);
   }).sort((a, b) => Number(BigInt(a.blockNumber) - BigInt(b.blockNumber)) || Number(BigInt(a.logIndex) - BigInt(b.logIndex)));
 
+  return { batch, candidates, previous, end, height };
+}
+
+async function discoverGenesisCommitment(record, session, budget, topics) {
+  const pair = createGenesisRecoveryReader(budget).pair();
+  const { request } = pair;
+  if (await request('eth_chainId', []) !== '0x1d') throw new Error('Unexpected Genesis chain ID.');
+  await verifyRecoveryAnchor(request, record);
+  const { block, child } = await genesisCommitmentCheckpoint(pair, record.anchorBlockNumber, record);
+  const { batch, candidates, previous } = await scanCommitmentLogs(request, record, topics, block);
+  const [log] = candidates;
+  const discovery = log ? { anchorBlockNumber: log.blockNumber, anchorBlockHash: log.blockHash.toLowerCase(),
+    transactionHash: log.transactionHash.toLowerCase() } : batch;
+  await Promise.all([
+    verifyRecoveryAnchor(request, record),
+    verifyRecoveryAnchor(request, discovery),
+    ...(previous ? [verifyRecoveryAnchor(request, previous)] : []),
+    recheckGenesisCommitmentCheckpoint(request, block, child)
+  ]);
+  assertSession(session);
+  assertPendingRecordUnchanged(storedRecord, record);
+  if (JSON.stringify(record.commitDiscovery) !== JSON.stringify(discovery)) save({ ...record, commitDiscovery: discovery });
+}
+
+async function resetDisplacedDiscovery(record, session, budget) {
+  const request = createGenesisRecoveryReader(budget).pair().request;
+  const discovery = record.commitDiscovery;
+  let current;
+  try {
+    current = await request('eth_getBlockByNumber', [discovery.anchorBlockNumber, false]);
+  } catch { return; }
+  if (current?.number !== discovery.anchorBlockNumber || !HASH.test(current.hash)
+    || current.hash.toLowerCase() === discovery.anchorBlockHash) return;
+  assertSession(session);
+  assertPendingRecordUnchanged(storedRecord, record);
+  const { commitDiscovery, commitHistory, ...pending } = record;
+  save(pending);
+}
+
+async function discoverCommitment(request, record, intent, topics) {
+  await verifyRecoveryAnchor(request, record);
+  const head = await request('eth_getBlockByNumber', ['latest', false]);
+  const { batch, candidates, previous, end, height } = await scanCommitmentLogs(request, record, topics, head);
   const checked = candidates.slice(0, DISCOVERY_CANDIDATES);
   let result;
   for (const log of checked) {
@@ -792,7 +1006,8 @@ async function checkLiveCommitment(record, abi, block, fromBlock, accountTopic, 
     if (typeof revert !== 'string' || revert.toLowerCase() !== abi.errorIdentifiers['InvalidCommitment()']) throw error;
     exists = false;
   }
-  await verifyRecoveryAnchor(request, history);
+  // The Genesis caller rechecks this same history tip with its linked descendant.
+  if (record.chainId !== '0x1d') await verifyRecoveryAnchor(request, history);
   if (wasCancelled && !exists) return { state: 'cancelled', expires, history };
   if (wasCancelled) throw new Error('Commitment state and history disagree.');
   const now = BigInt(block.timestamp);
@@ -901,8 +1116,9 @@ export async function completeRegistration(acceptedQuote) {
 async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
   verifyStoredCommitment(record);
   const request = budget.request;
+  const genesis = record.chainId === '0x1d';
   // Verify both histories for immediate and reload recovery.
-  await verifyRecoveryAnchor(request, record);
+  if (!genesis) await verifyRecoveryAnchor(request, record);
   if (!record.reveal.anchor) {
     if (candidateHash !== undefined) throw new Error('This saved Reveal has no signing anchor and remains unresolved.');
     assertSession(session);
@@ -910,47 +1126,12 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
       state: 'revealUnknown', detail: 'This saved reveal has no signing anchor. Check the original transaction in your wallet.' };
   }
   const { anchorBlockNumber, anchorBlockHash } = record.reveal.anchor;
-  const signingContext = { ...record, anchorBlockNumber, anchorBlockHash };
-  await verifyRuntimeCode(record, abi, request);
-  const result = await recoverOperation(budget, signingContext, {
-    hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
-    submittedNonce: record.reveal.submittedNonce, replacementCursor: record.reveal.replacementCursor,
-    input: registrationInput(record, abi), value: record.reveal.price
-  }, candidateHash);
-  const { state, hash, receipt, block } = result;
-  const summary = { label: record.label, numYears: record.numYears, hash, detail: result.detail };
-  const bindNonce = settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified;
-  function retainProvisionalReveal() {
-    if (bindNonce) save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
-    return { ...summary, state: 'revealFinalityPending' };
-  }
-  assertSession(session);
-  if (state === 'pending' || state === 'unknown') {
-    const progress = settle && replacementProgress(record.reveal, result);
-    if (candidateHash !== undefined || bindNonce || progress) {
-      await verifyRecoveryAnchor(request, record);
-      await recheckRecovery(request, signingContext, result);
-      assertSession(session);
-      assertPendingRecordUnchanged(storedRecord, record);
-    }
-    if (bindNonce || progress) save({ ...record, reveal: { ...record.reveal, ...progress,
-      ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) } });
-    return { ...summary, state: result.reviewState ?? (state === 'pending' ? 'revealPending' : 'revealUnknown') };
-  }
-  if (state !== 'success') {
-    const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, signingContext, block);
-    await verifyRecoveryAnchor(request, record);
-    await recheckRecovery(request, signingContext, result);
-    assertSession(session);
-    assertPendingRecordUnchanged(storedRecord, record);
-    if (awaitingFinality) return retainProvisionalReveal();
-    if (settle && !result.reviewState) save({ ...record, reveal: null, revealTxHash: null });
-    return { ...summary, state: result.reviewState ?? (state === 'reverted' ? 'revealReverted' : 'revealCancelled') };
-  }
-  if (!Array.isArray(receipt.logs)) throw new Error('Invalid registration receipt logs.');
-  const final = await budget.read(20, async () => {
-    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-    const snapshot = await reader.snapshot();
+  const signingContext = { ...record, anchorBlockNumber, anchorBlockHash, ...(genesis && {
+    commitAnchor: { anchorBlockNumber: record.anchorBlockNumber, anchorBlockHash: record.anchorBlockHash }
+  }) };
+  if (!genesis) await verifyRuntimeCode(record, abi, request);
+  async function readFinal(snapshot, { receipt, block }) {
+    if (!Array.isArray(receipt.logs)) throw new Error('Invalid registration receipt logs.');
     const id = await snapshot.idOf(record.label);
     const topic = abi.eventIdentifiers['NameRegistered(uint256,string,address,uint256)'];
     const ownerTopic = '0x' + record.account.slice(2).padStart(64, '0');
@@ -964,11 +1145,55 @@ async function reconcileReveal(record, abi, session, settle = true, budget = cre
     if (events.length !== 1) throw new Error('Matching registration event missing.');
     const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
     return { owner, resolved, expiry: expiry.toString() };
+  }
+  const result = await recoverOperation(budget, signingContext, {
+    hash: record.revealTxHash, nonce: record.reveal.nonce, nonceVerified: record.reveal.nonceVerified,
+    submittedNonce: record.reveal.submittedNonce, replacementCursor: record.reveal.replacementCursor,
+    input: registrationInput(record, abi), value: record.reveal.price
+  }, candidateHash, {
+    reads: 10,
+    async check(result, { request }) {
+      if (result.state === 'success') return readFinal(await genesisOperationSnapshot(record, result.block, request), result);
+    }
   });
-  await budget.read(8, validateRegistrationContext);
-  const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, signingContext, block);
-  await verifyRecoveryAnchor(request, record);
-  await recheckRecovery(request, signingContext, result);
+  const { state, hash, block } = result;
+  const summary = { label: record.label, numYears: record.numYears, hash, detail: result.detail };
+  const bindNonce = settle && result.submittedNonce !== undefined && record.reveal.submittedNonce === undefined && !record.reveal.nonceVerified;
+  function retainProvisionalReveal() {
+    if (bindNonce) save({ ...record, reveal: { ...record.reveal, submittedNonce: result.submittedNonce } });
+    return { ...summary, state: 'revealFinalityPending' };
+  }
+  assertSession(session);
+  if (state === 'pending' || state === 'unknown') {
+    const progress = settle && replacementProgress(record.reveal, result);
+    if (candidateHash !== undefined || bindNonce || progress) {
+      if (!genesis) await verifyRecoveryAnchor(request, record);
+      if (!genesis) await recheckRecovery(request, signingContext, result);
+      assertSession(session);
+      assertPendingRecordUnchanged(storedRecord, record);
+    }
+    if (bindNonce || progress) save({ ...record, reveal: { ...record.reveal, ...progress,
+      ...(bindNonce ? { submittedNonce: result.submittedNonce } : {}) } });
+    return { ...summary, state: result.reviewState ?? (state === 'pending' ? 'revealPending' : 'revealUnknown') };
+  }
+  if (state !== 'success') {
+    const awaitingFinality = !genesis && !result.reviewState && !await hasLocalFinality(request, signingContext, block);
+    if (!genesis) await verifyRecoveryAnchor(request, record);
+    if (!genesis) await recheckRecovery(request, signingContext, result);
+    assertSession(session);
+    assertPendingRecordUnchanged(storedRecord, record);
+    if (awaitingFinality) return retainProvisionalReveal();
+    if (settle && !result.reviewState) save({ ...record, reveal: null, revealTxHash: null });
+    return { ...summary, state: result.reviewState ?? (state === 'reverted' ? 'revealReverted' : 'revealCancelled') };
+  }
+  const final = genesis ? result.inspection : await budget.read(20, async () => {
+    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
+    return readFinal(await reader.snapshot(), result);
+  });
+  if (!genesis) await budget.read(8, validateRegistrationContext);
+  const awaitingFinality = !genesis && !result.reviewState && !await hasLocalFinality(request, signingContext, block);
+  if (!genesis) await verifyRecoveryAnchor(request, record);
+  if (!genesis) await recheckRecovery(request, signingContext, result);
   assertSession(session);
   assertPendingRecordUnchanged(storedRecord, record);
   if (awaitingFinality) return retainProvisionalReveal();

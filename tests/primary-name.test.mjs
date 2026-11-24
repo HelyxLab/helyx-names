@@ -16,7 +16,7 @@ const chainId = '0x7a69';
 const account = '0x' + 'a'.repeat(40);
 const owner = '0x' + 'b'.repeat(40);
 const originalHash = hash('1');
-const block = { number: '0x10', hash: hash('2'), timestamp: '0x100' };
+const block = { number: '0x10', hash: hash('2'), timestamp: '0x100', parentHash: hash('0') };
 const successor = { number: '0x11', hash: hash('3'), parentHash: block.hash, timestamp: '0x101', transactions: [] };
 const tokenId = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee'; // keccak256("lucas")
 const setData = '0xab66abd5' + word(32) + word(5) + Buffer.from('lucas').toString('hex').padEnd(64, '0');
@@ -30,12 +30,21 @@ test('primary name writes use the real local transaction and recovery modules', 
     rmSync(folder, { recursive: true, force: true });
     delete globalThis.primaryNameTestSessions;
   });
+  const mockRuntime = '0x6001';
+  const metadata = { ...abi, runtimeCodeSha256: '0x' + createHash('sha256').update(Buffer.from(mockRuntime.slice(2), 'hex')).digest('hex') };
+  const deploymentTxHash = hash('d');
   async function openTab(name, abiVersion = '5.1') {
     const dir = join(folder, name);
     cpSync(src, dir, { recursive: true });
     writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
     const config = join(dir, 'registry.local.js');
     writeFileSync(config, readFileSync(config, 'utf8').replace("abiVersion: '5.0'", "abiVersion: '" + abiVersion + "'"));
+    if (name === 'genesis') {
+      const config = join(dir, 'registry.production.js');
+      writeFileSync(config, readFileSync(config, 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify({
+        address: contract, deploymentTxHash, runtimeCodeSha256: metadata.runtimeCodeSha256
+      })));
+    }
     writeFileSync(join(dir, 'wallet.js'),
       'export const getWalletSession = () => globalThis.primaryNameTestSessions.get(' + JSON.stringify(name) + ');');
     const primary = await import(pathToFileURL(join(dir, 'primary-name.js')).href);
@@ -45,12 +54,11 @@ test('primary name writes use the real local transaction and recovery modules', 
   const first = await openTab('first');
   const second = await openTab('second');
   const old = await openTab('legacy', '5.0');
+  const genesis = await openTab('genesis');
   const storage = new Map();
   const prompts = [];
   const rpcCalls = [];
   const locks = new Set();
-  const mockRuntime = '0x6001';
-  const metadata = { ...abi, runtimeCodeSha256: '0x' + createHash('sha256').update(Buffer.from(mockRuntime.slice(2), 'hex')).digest('hex') };
   let receipt, tx, finalized, forward, runtimeCode, send, indexHash, walletRuntime;
 
   function mockGlobal(name, value) {
@@ -104,12 +112,14 @@ test('primary name writes use the real local transaction and recovery modules', 
   }
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (String(url).endsWith('/abi/GL1Names.v5.1.json')) return { ok: true, json: async () => metadata };
-    assert.equal(String(url), localRegistry.rpcUrl + '/');
+    const isGenesis = ['evm.genesisl1.firsttensor.com', 'evm.vicky.gl1infra.online'].includes(url.hostname);
+    if (!isGenesis) assert.equal(String(url), localRegistry.rpcUrl + '/');
     const { id, method, params } = JSON.parse(options.body);
     rpcCalls.push({ method, params });
     const ok = result => ({ ok: true, json: async () => ({ jsonrpc: '2.0', id, result }) });
     switch (method) {
-      case 'eth_chainId': return ok(chainId);
+      case 'eth_chainId': return ok(isGenesis ? '0x1d' : chainId);
+      case 'eth_blockNumber': return ok(successor.number);
       case 'eth_getBlockByNumber': return ok(blockAt(...params));
       case 'eth_getCode': return ok(runtimeCode);
       case 'eth_getTransactionCount': return ok(receipt ? '0x3' : '0x2');
@@ -316,4 +326,26 @@ test('primary name writes use the real local transaction and recovery modules', 
       assert.equal(storage.size, 0);
     });
   }
+  for (const [label, input] of [['lucas', setData], [null, clearData]]) {
+    await scenario('Genesis primary name ' + (label ? 'set' : 'clear') + ' needs the corroborated event', async () => {
+      sessionFor('genesis', account, '0x1d');
+      const storageKey = ['helyx.genesis', '0x1d', contract, deploymentTxHash, account, 'primaryName'].join(':');
+      storage.set(storageKey, JSON.stringify({ account, contract, chainId: '0x1d', deploymentTxHash, label, nonce: '0x2',
+        hash: originalHash, anchorBlockNumber: block.number, anchorBlockHash: block.hash }));
+      tx = { from: account, to: contract, chainId: '0x1d', nonce: '0x2', hash: originalHash, input, value: '0x0' };
+      mine();
+      Object.assign(receipt, { gasUsed: '0x8000', contractAddress: null });
+      Object.assign(receipt.logs[0], { removed: false, logIndex: '0x0' });
+      const logs = receipt.logs;
+      receipt.logs = [];
+      await assert.rejects(genesis.recoverPrimaryName(), /event missing/);
+      assert.ok(storage.has(storageKey));
+      receipt.logs = logs;
+      const result = await genesis.recoverPrimaryName();
+      assert.equal(result.state, 'success');
+      assert.equal(storage.size, 0);
+      assert.equal(prompts.length, 0);
+    });
+  }
+
 });

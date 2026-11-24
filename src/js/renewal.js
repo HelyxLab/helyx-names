@@ -17,10 +17,11 @@ const EVENT = 'NameRenewed(uint256,string,uint256)';
 const word = number => BigInt(number).toString(16).padStart(64, '0');
 const key = context => pendingOperationKey('renewal', context);
 
-async function metadata() {
-  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), { credentials: 'omit', signal: AbortSignal.timeout(10000) });
+async function metadata(context) {
+  const response = await fetch(registryAbiUrl(context?.chainId === '0x1d' ? '5.1' : localRegistry.abiVersion), { credentials: 'omit', signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error('Renewal ABI unavailable.');
   const abi = await response.json();
+  if (context?.chainId === '0x1d') (await import('./registration.js')).verifyRecoveryAbi(context, abi);
   const selector = abi.methodIdentifiers?.[METHOD];
   const topic = abi.eventIdentifiers?.[EVENT];
   if (!/^0x[0-9a-f]{8}$/.test(selector) || !HASH.test(topic)) throw new Error('Invalid renewal ABI.');
@@ -38,7 +39,7 @@ function read(context) {
   let record;
   try { record = JSON.parse(raw); } catch { throw new Error('Invalid saved renewal.'); }
   if (!record || record.account !== context.account || record.contract !== context.contract
-    || record.chainId !== CHAIN || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
+    || record.chainId !== (context.chainId ?? CHAIN) || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
     || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))
     || (Object.hasOwn(record, 'submittedNonce') && (record.hash === null
       || typeof record.submittedNonce !== 'string' || !QUANTITY.test(record.submittedNonce)))
@@ -159,7 +160,7 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   if (state === 'pending' || state === 'unknown') {
     const progress = settle && replacementProgress(record, result);
     if (candidateHash !== undefined || bindNonce || progress) {
-      await recheckRecovery(budget.request, record, result);
+      if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
       assertSession(session);
       assertPendingRecordUnchanged(read, record);
     }
@@ -178,9 +179,9 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
       throw new Error('Invalid expiration in NameRenewed event.');
     }
   }
-  await budget.read(8, validateLocalTransactionContext);
-  const awaitingFinality = !result.reviewState && !await hasLocalFinality(budget.request, record, block);
-  await recheckRecovery(budget.request, record, result);
+  if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(budget.request, record, block);
+  if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
   if (awaitingFinality) {
@@ -194,7 +195,8 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
 export async function recoverRenewal(hash) {
   const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = session.chainId === '0x1d'
+    ? await (await import('./registration.js')).validateOperationRecoveryContext(session) : await validateLocalTransactionContext();
   if (candidateHash === undefined && !read(context)) return { state: 'none' };
   return withTransactionLock(context, () => reconcileRenewalUnderLock(context, session, true, candidateHash));
 }
@@ -205,5 +207,5 @@ export async function reconcileRenewalUnderLock(context, session, settle = true,
   if (!record && candidateHash !== undefined) throw new Error('No pending renewal for this wallet.');
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
-  return reconcile(record, await budget.read(0, metadata), session, settle, budget, candidateHash);
+  return reconcile(record, await budget.read(0, () => metadata(record)), session, settle, budget, candidateHash);
 }

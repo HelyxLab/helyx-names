@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
 import { createRegistry, encodeString, normalizeName, registryAbiUrl, verifyRegistryRuntime } from './registry.js';
-import { localRegistryRpc as rpc, validateLocalTransactionContext, validateWalletTransactionContext, walletErrorCodes } from './registration.js';
+import { recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, localRegistryRpc as rpc, validateLocalTransactionContext, validateWalletTransactionContext, walletErrorCodes } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, PendingTransactionError, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 import { keccak_256 } from './vendor/keccak256.js';
@@ -17,12 +17,13 @@ function requirePrimaryNameWrites() {
   if (localRegistry.abiVersion !== '5.1') throw new Error('Primary name updates require a configured Local Anvil 5.1 registry.');
 }
 
-async function metadata() {
-  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), {
+async function metadata(context) {
+  const response = await fetch(registryAbiUrl(recoveryAbiVersion(context)), {
     credentials: 'omit', signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error('Primary name ABI unavailable.');
   const abi = await response.json();
+  verifyRecoveryAbi(context, abi);
   const set = abi.methodIdentifiers?.['setPrimaryName(string)'];
   const clear = abi.methodIdentifiers?.['clearPrimaryName()'];
   const setTopic = abi.eventIdentifiers?.['PrimaryNameSet(address,uint256)'];
@@ -130,10 +131,10 @@ async function submitPrimaryName(label, clear) {
 }
 
 export async function recoverPrimaryName(hash) {
-  requirePrimaryNameWrites();
-  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  if (session.chainId !== '0x1d') requirePrimaryNameWrites();
+  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
+  const context = await validateOperationRecoveryContext(session);
   return withTransactionLock(context, () => reconcilePrimaryNameUnderLock(context, session, true, candidateHash));
 }
 
@@ -142,12 +143,12 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
   const record = read(context);
   if (!record && candidateHash !== undefined) throw new Error('No pending primary name update for this wallet.');
   if (!record) return { state: 'none' };
-  requirePrimaryNameWrites();
+  if (record.chainId !== '0x1d') requirePrimaryNameWrites();
 
   const budget = createRecoveryBudget(rpc);
   const { request } = budget;
-  const abi = await budget.read(0, metadata);
-  await verifyRegistryRuntime(await request('eth_getCode', [record.contract, 'latest']), abi.runtimeCodeSha256, 'Local RPC');
+  const abi = await budget.read(0, () => metadata(record));
+  if (record.chainId !== '0x1d') await verifyRegistryRuntime(await request('eth_getCode', [record.contract, 'latest']), abi.runtimeCodeSha256, 'Local RPC');
   const result = await recoverOperation(budget, record, {
     hash: record.hash, submittedNonce: record.submittedNonce, replacementCursor: record.replacementCursor,
     input: calldata(record.label, abi), value: 0n
@@ -159,7 +160,7 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
   if (state === 'pending' || state === 'unknown') {
     const progress = settle && replacementProgress(record, result);
     if (candidateHash !== undefined || bindNonce || progress) {
-      await recheckRecovery(request, record, result);
+      if (record.chainId !== '0x1d') await recheckRecovery(request, record, result);
       assertSession(session);
       assertPendingRecordUnchanged(read, record);
     }
@@ -168,9 +169,9 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
   }
 
   if (state === 'success') verifyEvent(record, abi, receipt.logs);
-  await budget.read(8, validateLocalTransactionContext);
-  const awaitingFinality = !result.reviewState && !await hasLocalFinality(request, record, block);
-  await recheckRecovery(request, record, result);
+  if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(request, record, block);
+  if (record.chainId !== '0x1d') await recheckRecovery(request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
   if (awaitingFinality) {

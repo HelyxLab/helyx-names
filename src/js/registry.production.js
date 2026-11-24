@@ -13,7 +13,7 @@ const timedOut = 'Genesis L1 RPC check timed out.';
 
 class GenesisRpcUnavailableError extends Error {}
 
-async function readRpc(endpoint, method, params, id, signal) {
+async function readRpc(endpoint, method, params, id, signal, includeRevertData = false) {
   let response, payload;
   try {
     signal.throwIfAborted();
@@ -41,7 +41,13 @@ async function readRpc(endpoint, method, params, id, signal) {
   }
   if (payload?.jsonrpc !== '2.0' || payload.id !== id || payload.error
     || !Object.hasOwn(payload, 'result')) {
-    throw new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
+    const error = new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
+    if (includeRevertData && payload?.jsonrpc === '2.0' && payload.id === id
+      && Number.isSafeInteger(payload.error?.code) && !Object.hasOwn(payload, 'result')) {
+      error.code = payload.error.code;
+      error.data = payload.error.data;
+    }
+    throw error;
   }
   return payload.result;
 }
@@ -55,15 +61,15 @@ async function readQuantity(endpoint, method, id, signal) {
 }
 
 const settlementMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getTransactionByHash',
-  'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getCode']);
+  'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getCode', 'eth_getLogs', 'eth_call']);
 
 export function createGenesisSettlementClients() {
   return [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {
     const endpoint = new URL(url);
     let id = 0;
-    return async (method, params, { signal }) => {
+    return async (method, params, { signal, includeRevertData = false }) => {
       if (!settlementMethods.has(method)) throw new Error('Unsupported Genesis settlement RPC method.');
-      return readRpc(endpoint, method, params, ++id, signal);
+      return readRpc(endpoint, method, params, ++id, signal, method === 'eth_call' && includeRevertData);
     };
   });
 }

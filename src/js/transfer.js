@@ -28,12 +28,13 @@ function assertSession(session) {
   if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account to check transfer status.');
 }
 
-async function metadata() {
-  const response = await fetch(registryAbiUrl(localRegistry.abiVersion), {
+async function metadata(context) {
+  const response = await fetch(registryAbiUrl(context?.chainId === '0x1d' ? '5.1' : localRegistry.abiVersion), {
     credentials: 'omit', signal: AbortSignal.timeout(10000)
   });
   if (!response.ok) throw new Error('Transfer ABI unavailable.');
   const abi = await response.json();
+  if (context?.chainId === '0x1d') (await import('./registration.js')).verifyRecoveryAbi(context, abi);
   const selector = abi.methodIdentifiers?.['safeTransferFrom(address,address,uint256)'];
   const topic = abi.eventIdentifiers?.['Transfer(address,address,uint256)'];
   const invalidReceiver = abi.errorIdentifiers?.['ERC721InvalidReceiver(address)'];
@@ -51,7 +52,7 @@ function read(context) {
     if (raw.length > 4096) throw new Error();
     record = JSON.parse(raw);
     if (!record || record.account !== context.account || record.contract !== context.contract
-      || record.chainId !== CHAIN_ID || validateTransferRecipient(record.recipient, context.account) !== record.recipient
+      || record.chainId !== (context.chainId ?? CHAIN_ID) || validateTransferRecipient(record.recipient, context.account) !== record.recipient
       || validateRegistrationParameters({ label: record.label, numYears: 1 }).label !== record.label
       || !WORD.test(record.tokenId) || !QUANTITY.test(record.nonce) || !QUANTITY.test(record.anchorBlockNumber)
       || !HASH.test(record.anchorBlockHash) || (record.hash !== null && !HASH.test(record.hash))
@@ -173,7 +174,22 @@ export async function submitTransfer(accepted) {
 }
 
 async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
-  const result = await recoverOperation(budget, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash);
+  async function readFinal(snapshot) {
+    const tokenId = await verifiedTokenId(snapshot, record.label);
+    if (tokenId !== record.tokenId) throw new Error('Saved token ID does not match the name.');
+    const id = BigInt(tokenId);
+    const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
+    return { owner, resolved, expiry };
+  }
+  const result = await recoverOperation(budget, record, { ...record, input: calldata(record, abi), value: 0n }, candidateHash, {
+    reads: 10,
+    async check(result, { request }) {
+      if (result.state === 'success') {
+        const { genesisOperationSnapshot } = await import('./registration.js');
+        return readFinal(await genesisOperationSnapshot(record, result.block, request));
+      }
+    }
+  });
   const { state, hash, receipt } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
   const bindNonce = settle && result.submittedNonce !== undefined && record.submittedNonce === undefined && !record.nonceVerified;
@@ -181,7 +197,7 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
   if (state === 'pending' || state === 'unknown') {
     const progress = settle && replacementProgress(record, result);
     if (candidateHash !== undefined || bindNonce || progress) {
-      await recheckRecovery(budget.request, record, result);
+      if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
       assertSession(session);
       assertPendingRecordUnchanged(read, record);
     }
@@ -194,20 +210,11 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
     && topics.every((topic, index) => log.topics[index]?.toLowerCase() === topic)))) {
     throw new Error('Matching Transfer event missing.');
   }
-  let final;
-  if (state === 'success') {
-    final = await budget.read(20, async () => {
-      const snapshot = await (await registryFor(record)).snapshot();
-      const tokenId = await verifiedTokenId(snapshot, record.label);
-      if (tokenId !== record.tokenId) throw new Error('Saved token ID does not match the name.');
-      const id = BigInt(tokenId);
-      const [owner, resolved, expiry] = await Promise.all([snapshot.ownerOf(id), snapshot.resolve(record.label), snapshot.expiries(id)]);
-      return { owner, resolved, expiry };
-    });
-  }
-  await budget.read(8, validateLocalTransactionContext);
-  const awaitingFinality = !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
-  await recheckRecovery(budget.request, record, result);
+  const final = state === 'success' ? (record.chainId === '0x1d' ? result.inspection
+    : await budget.read(20, async () => readFinal(await (await registryFor(record)).snapshot()))) : undefined;
+  if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
+  const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
+  if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
   assertSession(session);
   assertPendingRecordUnchanged(read, record);
   if (awaitingFinality) {
@@ -221,7 +228,8 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
 export async function recoverTransfer(hash) {
   const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = session.chainId === '0x1d'
+    ? await (await import('./registration.js')).validateOperationRecoveryContext(session) : await validateLocalTransactionContext();
   if (candidateHash === undefined && !read(context)) return { state: 'none' };
   return withTransactionLock(context, () => reconcileTransferUnderLock(context, session, true, candidateHash));
 }
@@ -232,5 +240,5 @@ export async function reconcileTransferUnderLock(context, session, settle = true
   if (!record && candidateHash !== undefined) throw new Error('No pending transfer for this wallet.');
   if (!record) return { state: 'none' };
   const budget = createRecoveryBudget(rpc);
-  return reconcile(record, await budget.read(0, metadata), session, settle, budget, candidateHash);
+  return reconcile(record, await budget.read(0, () => metadata(record)), session, settle, budget, candidateHash);
 }

@@ -240,8 +240,8 @@ function verifiedNonce(intent, policy) {
   return intent.hash ? intent.submittedNonce ?? (intent.nonceVerified === true ? intent.nonce : undefined) : undefined;
 }
 
-export async function recoverOperation(budget, record, intent, candidateHash) {
-  if (record.chainId === GENESIS_CHAIN) return recoverGenesis(budget, record, intent, candidateHash);
+export async function recoverOperation(budget, record, intent, candidateHash, inspect) {
+  if (record.chainId === GENESIS_CHAIN) return recoverGenesis(budget, record, intent, candidateHash, inspect);
   if (record.chainId !== '0x7a69') throw new Error('Unsupported transaction recovery chain.');
   return recover(budget, record, intent, candidateHash);
 }
@@ -311,7 +311,7 @@ export function replacementProgress(record, result) {
 async function scanReplacements(budget, record, intent, anchor, pending, policy) {
   // The history scan still uses its original deadline. The reserve also covers
   // rechecking the discovery head and anchor if it finds a candidate.
-  const scan = budget.startHistoricalScan(policy ? GENESIS_SETTLEMENT_RESERVE + 2 : 0);
+  const scan = budget.startHistoricalScan(policy ? GENESIS_SETTLEMENT_RESERVE + 2 + policy.inspectionReads : 0);
   const request = policy ? (method, params) => scan.read(signal => policy.client(method, params, { signal })) : scan.request;
   const verify = policy?.request ?? budget.request;
   const { hash, submittedNonce } = pending;
@@ -425,7 +425,47 @@ export function assertGenesisRecoveryDeployment({ chainId, contract, deploymentT
   return deployment;
 }
 
-async function recoverGenesis(budget, record, intent, candidateHash) {
+export function createGenesisRecoveryReader(budget) {
+  const clients = createGenesisSettlementClients();
+  const requests = clients.map(client => (method, params, includeRevertData = false) =>
+    budget.read(1, signal => client(method, params, { signal, includeRevertData })));
+  const onBoth = check => Promise.all(requests.map(check));
+
+  function pair(reserve = 0) {
+    function readBoth(method, params, includeRevertData = false) {
+      if (!budget.canRead(2 + reserve)) throw new Error('Insufficient Genesis recovery budget for rechecks.');
+      return onBoth(async read => {
+        try {
+          return { result: await read(method, params, includeRevertData) };
+        } catch (error) {
+          const data = typeof error.data === 'string' ? error.data : error.data?.data;
+          if (method !== 'eth_call' || !includeRevertData || !Number.isSafeInteger(error.code)
+            || typeof data !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(data)) throw error;
+          return { revert: data.toLowerCase(), code: error.code };
+        }
+      });
+    }
+    async function request(method, params, includeRevertData) {
+      const [left, right] = await readBoth(method, params, includeRevertData);
+      const comparable = response => {
+        if (method === 'eth_getBlockByNumber' && response.result) {
+          const { number, hash, parentHash, timestamp } = response.result;
+          return { number, hash, parentHash, timestamp };
+        }
+        return typeof response.result === 'string' ? response.result.toLowerCase() : response;
+      };
+      if (JSON.stringify(comparable(left)) !== JSON.stringify(comparable(right))) {
+        throw new Error('Genesis RPCs disagree on the requested recovery evidence.');
+      }
+      if (left.revert) throw Object.assign(new Error('Corroborated Genesis call revert.'), { data: left.revert, code: left.code });
+      return typeof left.result === 'string' ? left.result.toLowerCase() : left.result;
+    }
+    return { request, readBoth };
+  }
+  return { clients, requests, onBoth, pair };
+}
+
+async function recoverGenesis(budget, record, intent, candidateHash, inspect) {
   const deployment = assertGenesisRecoveryDeployment(record);
   if (intent.hash != null && normalizeCandidateHash(intent.hash) !== intent.hash) throw new Error('Invalid saved wallet hash.');
   if (candidateHash !== undefined) candidateHash = normalizeCandidateHash(candidateHash);
@@ -440,21 +480,14 @@ async function recoverGenesis(budget, record, intent, candidateHash) {
   }
   assertSession();
 
-  const [primary, witness] = createGenesisSettlementClients();
-  const requests = [primary, witness].map(client =>
-    (method, params) => budget.read(1, signal => client(method, params, { signal })));
-  const [request, corroborate] = requests;
-  const onBoth = check => Promise.all(requests.map(check));
-  const anchors = [record, ...(record.reveal?.anchor ? [record.reveal.anchor] : [])];
-  const checkAnchors = () => onBoth(read => Promise.all(anchors.map(anchor => verifyRecoveryAnchor(read, anchor))));
-
-  async function agree(method, params) {
-    const [left, right] = await onBoth(read => read(method, params));
-    if (typeof left !== 'string' || typeof right !== 'string' || left.toLowerCase() !== right.toLowerCase()) {
-      throw new Error('Genesis RPCs did not corroborate the pinned account code.');
-    }
-    return left.toLowerCase();
+  const { clients: [primary, witness], requests: [request, corroborate], onBoth, pair } = createGenesisRecoveryReader(budget);
+  const anchors = [record];
+  for (const anchor of [record.reveal?.anchor, record.commitAnchor]) {
+    if (anchor && !anchors.some(saved => saved.anchorBlockNumber === anchor.anchorBlockNumber
+      && saved.anchorBlockHash === anchor.anchorBlockHash)) anchors.push(anchor);
   }
+  const checkAnchors = () => onBoth(read => Promise.all(anchors.map(anchor => verifyRecoveryAnchor(read, anchor))));
+  const { request: agree } = pair();
 
   async function checkRuntime(blockHash) {
     const { verifyRegistryRuntime } = await import('./registry.js');
@@ -465,6 +498,7 @@ async function recoverGenesis(budget, record, intent, candidateHash) {
   const policy = {
     client: primary,
     witness,
+    inspectionReads: inspect?.reads ?? 0,
     request,
     agree,
     async pendingNonce(savedIntent, nonce) {
@@ -481,7 +515,7 @@ async function recoverGenesis(budget, record, intent, candidateHash) {
         throw new Error('Genesis receipt block does not match the discovered transaction.');
       }
       const mandatoryReads = GENESIS_EVIDENCE_READS + 2 + 4 + 2 * anchors.length
-        + (isSelfSend(tx, record) ? 2 : 0) + (discoveredBlock ? 2 : 0);
+        + (isSelfSend(tx, record) ? 2 : 0) + (discoveredBlock ? 2 : 0) + policy.inspectionReads;
       if (!budget.canRead(mandatoryReads)) throw new Error('Insufficient Genesis recovery budget for settlement rechecks.');
       const evidence = await readGenesisSettlementEvidence({ height: tx.blockNumber, transactionHash: tx.hash, budget });
       if (evidence.status !== 'agreement') throw new Error('Genesis settlement evidence is incomplete or conflicting.');
@@ -504,6 +538,7 @@ async function recoverGenesis(budget, record, intent, candidateHash) {
     const [[anchor]] = await checkAnchors();
     policy.anchor = anchor;
     const result = await recover(budget, record, intent, candidateHash, policy);
+    if (result.block && inspect) result.inspection = await inspect.check(result, pair(4 + 2 * anchors.length));
     if (result.block) {
       await onBoth(read => Promise.all([result.block, result.descendant].map(block => verifyBlock(read, block.number, block.hash))));
     }
