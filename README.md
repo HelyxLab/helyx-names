@@ -4,7 +4,7 @@
 
 Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
 
-**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Production mode supports read-only lookup. Registration and name management remain disabled.
+**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. Public production remains read-only pending release approval.
 
 ## MVP
 
@@ -44,7 +44,7 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 | M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
 | M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
 | M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
-| M5 · Deployed registry validation | In progress | M5.1 verifies read-only lookup. M5.3 adds an opt-in [private mainnet test configuration](contracts/README.md#m53-private-mainnet-testing). Live write and recovery testing awaits approval. |
+| M5 · Deployed registry validation | In progress | M5.1 verifies read-only lookup. M5.3 adds an opt-in [private mainnet test configuration](contracts/README.md#m53-private-mainnet-testing). M5.4 and M5.5 completed live registration and management tests. M5.6 security validation and M5.7 SDK validation remain in progress. |
 | M6 · Release readiness | Pending | Review deployment evidence, publish verified integration details, and obtain explicit approval for production write activation. |
 | M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
 
