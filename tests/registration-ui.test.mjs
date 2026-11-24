@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { isShortNameReserved, normalizeName as normalizeInput } from '../src/js/registry.js';
+import { genesisRegistry } from '../src/js/registry.production.js';
 import { pendingOperationKey, TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
 class Element {
@@ -51,7 +52,8 @@ test('registration duration and pending status stay in sync', async t => {
   const shortPriceRequests = [];
   const storage = {};
   const storageKey = pendingOperationKey('registration', { account: session.account, contract: session.account });
-  async function openPage(name = 'lucas.gl1', privateGenesis = false) {
+  const genesisDeployment = { ...genesisRegistry.deployment, blockNumber: 1n };
+  async function openPage(name = 'lucas.gl1', genesisMode = null) {
     const results = new Element();
     const nav = new Element();
     const firstLink = new Element();
@@ -82,9 +84,9 @@ test('registration duration and pending status stay in sync', async t => {
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
-      walletNetworkMode: privateGenesis ? 'production' : 'local',
-      privateGenesisTestingEnabled: () => privateGenesis, isPrivateGenesisTestAccount: () => privateGenesis,
-      genesisRegistry: { chainId: 29n, deployment: { address: session.account, blockNumber: 1n } },
+      walletNetworkMode: genesisMode ? 'production' : 'local',
+      genesisTransactionMode: () => genesisMode, isGenesisTransactionSession: wallet => wallet.chainId === '0x1d' && Boolean(wallet.account),
+      genesisRegistry: { chainId: 29n, deployment: genesisDeployment },
       localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
       normalizeInput, isShortNameReserved,
@@ -279,7 +281,7 @@ test('registration duration and pending status stay in sync', async t => {
     session = { ...session, chainId: '0x1d' };
     try {
       saved = { state: 'commitScanning', label: 'lucas', numYears: 1 };
-      const page = await openPage('lucas.gl1', true);
+      const page = await openPage('lucas.gl1', 'private');
       const check = find(page.panel, node => node.textContent === 'Check pending commitment');
       const reveal = find(page.panel, node => node.textContent === 'Complete registration');
       const discard = find(page.panel, node => node.textContent.startsWith('Discard'));
@@ -490,6 +492,39 @@ test('registration duration and pending status stay in sync', async t => {
     assert.equal(find(page.panel, node => node.textContent === 'Discard invalid attempt').hidden, true);
     assert.equal(page.commit.disabled, true);
     saved = previous;
+  });
+
+  await t.test('paused Genesis reload and storage changes check pending registration without enabling Reveal', async () => {
+    const originalSession = session;
+    const previous = saved;
+    session = { ...session, chainId: '0x1d' };
+    try {
+      saved = { state: 'committed', label: 'lucas', numYears: 1 };
+      const page = await openPage('lucas.gl1', 'paused');
+      assert.equal(page.form, undefined);
+      const reveal = find(page.panel, node => node.textContent === 'Complete registration');
+      assert.equal(reveal.hidden, true);
+      assert.match(page.panel.children[0].textContent, /Completing registration is paused/);
+      assert(find(page.panel, node => /original browser profile, site origin, and wallet account/.test(node.textContent)));
+      await reveal.handlers.click();
+      assert.equal(saved.revealRejected, undefined);
+      const event = { storageArea: storage, key: storageKey };
+      const before = checks;
+      page.windowEvents.handlers.storage(event);
+      assert.equal(checks, before);
+      saved = { ...saved, state: 'revealFinalityPending' };
+      page.windowEvents.handlers.storage({ ...event, key: pendingOperationKey('registration', {
+        account: session.account, contract: genesisDeployment.address, deploymentTxHash: genesisDeployment.deploymentTxHash,
+        chainId: session.chainId
+      }) });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(checks, before + 1);
+      assert.match(page.panel.children[0].textContent, /Included in a block.*both RPC providers/);
+      assert.equal(reveal.hidden, true);
+    } finally {
+      session = originalSession;
+      saved = previous;
+    }
   });
 
   registeredOwner = '0x' + 'b'.repeat(40);

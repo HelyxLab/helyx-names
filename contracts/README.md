@@ -44,6 +44,8 @@ FirstTensor and Vicky agreed on the chain ID, creation transaction, successful r
 
 For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` files, then set `walletNetworkMode` to `'production'` in the staged copy of [`src/js/registry.local.js`](../src/js/registry.local.js). Serve the staged directory over HTTPS or localhost. The repository checkout defaults to Local Anvil. Production search uses Vicky and validates the chain ID and the registry's ABI 5.1 runtime fingerprint with block-hash-pinned reads. The resolver SDK accepts a compatible Genesis L1 RPC for forward and reverse lookups.
 
+Public signing is off by default. At the top-level secure origin `https://helyxnames.helyxlab.workers.dev`, the production build keeps status checks and verified reconciliation available while signing is paused. Recovery requires the original browser profile, origin, and wallet account. Keep the browser's site data, including the locally stored registration secret. After separate activation approval, public signing at that origin requires a valid Genesis L1 wallet session and the same preflight and settlement checks as private testing. The private account allowlist applies only to the isolated loopback build.
+
 Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Production writes remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
 ## M5.3 private mainnet testing

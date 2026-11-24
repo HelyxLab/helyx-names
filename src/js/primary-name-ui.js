@@ -1,4 +1,4 @@
-import { isPrivateGenesisTestAccount, localRegistry, privateGenesisTestingEnabled, walletNetworkMode } from './registry.local.js';
+import { genesisTransactionMode, isGenesisTransactionSession, localRegistry, walletNetworkMode } from './registry.local.js';
 import { genesisRegistry } from './registry.production.js';
 import { createRegistry, normalizeName } from './registry.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
@@ -19,8 +19,9 @@ const settled = ['none', 'success', 'rejected', 'reverted', 'transactionCancelle
 
 export function bindPrimaryName() {
   const local = walletNetworkMode === 'local';
-  const privateGenesis = !local && privateGenesisTestingEnabled();
-  if (local ? localRegistry.abiVersion !== '5.1' : !privateGenesis || !genesisRegistry.deployment) return () => {};
+  const genesisMode = local ? null : genesisTransactionMode();
+  if (local ? localRegistry.abiVersion !== '5.1' : !genesisMode || !genesisRegistry.deployment) return () => {};
+  const paused = genesisMode === 'paused';
   const deployment = local ? localRegistry : genesisRegistry.deployment;
   const chainId = local ? '0x7a69' : '0x1d';
   // Keep the same number of checks while giving Genesis blocks and RPCs longer to catch up.
@@ -44,7 +45,7 @@ export function bindPrimaryName() {
   function render() {
     if (verified && primaryName) value.setAttribute('data-has-name', '');
     else value.removeAttribute('data-has-name');
-    input.disabled = set.disabled = !session || busy || !verified || unresolved;
+    input.disabled = set.disabled = paused || !session || busy || !verified || unresolved;
     clear.disabled = set.disabled || !primaryName;
     check.disabled = !session || busy;
   }
@@ -108,7 +109,7 @@ export function bindPrimaryName() {
   async function run(action, mode = 'submit') {
     const view = session;
     const checking = mode !== 'submit';
-    if (!current(view) || busy || (!checking && (!verified || unresolved))) return;
+    if (!current(view) || busy || (!checking && (paused || !verified || unresolved))) return;
     cancelTimer(view);
     busy = true;
     status.textContent = checking
@@ -134,7 +135,8 @@ export function bindPrimaryName() {
       if (!current(view)) return;
       const monitoring = view.retry !== undefined;
       unresolved = !settled.includes(result.state);
-      status.textContent = Object.hasOwn(messages, result.state) ? messages[result.state] : messages.unknown;
+      status.textContent = paused && result.state === 'none' ? 'Primary name changes are paused.'
+        : Object.hasOwn(messages, result.state) ? messages[result.state] : messages.unknown;
       if (!local && result.state === 'pending') {
         status.textContent = 'Waiting for block inclusion or confirmation from both RPC providers. This can take several blocks. Do not submit again.';
       } else if (!local && result.state === 'finalityPending') {
@@ -198,10 +200,11 @@ export function bindPrimaryName() {
     if (!pageActive) return;
     reset();
     const wallet = getWalletSession();
-    if (wallet.account && wallet.chainId === chainId && (local || isPrivateGenesisTestAccount(wallet.account))) session = { wallet };
+    if (wallet.account && wallet.chainId === chainId && (local || isGenesisTransactionSession(wallet))) session = { wallet };
     if (session) return checkStatus();
     value.textContent = local ? 'Connect a Local Anvil wallet to manage its primary name.'
-      : 'Connect an allowlisted Genesis L1 wallet to manage its primary name.';
+      : genesisMode === 'private' ? 'Connect an allowlisted Genesis L1 wallet to manage its primary name.'
+        : 'Connect your Genesis L1 wallet to check its primary name.';
   }
   onWalletSessionChange(connect);
   window.addEventListener('pagehide', () => {
@@ -221,7 +224,7 @@ export function bindPrimaryName() {
     if (!current(session) || event.storageArea !== window.localStorage) return;
     const key = pendingOperationKey('primaryName', {
       account: session.wallet.account.toLowerCase(), contract: deployment.address.toLowerCase(),
-      ...(privateGenesis && { chainId, deploymentTxHash: deployment.deploymentTxHash })
+      ...(!local && { chainId, deploymentTxHash: deployment.deploymentTxHash })
     });
     if (event.key === key) checkAfterEvent();
   });

@@ -29,7 +29,7 @@ class Element {
 }
 
 function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending = 'none', connected = true,
-  privateGenesis = false } = {}) {
+  genesisMode = null } = {}) {
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, new Element());
@@ -40,7 +40,7 @@ function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending 
   });
   const window = Object.assign(new Element(), { localStorage: {} });
   const calls = [];
-  let session = { account: connected ? account : '', chainId: privateGenesis ? '0x1d' : '0x7a69' };
+  let session = { account: connected ? account : '', chainId: genesisMode ? '0x1d' : '0x7a69' };
   let onChange;
   const controls = {
     read: () => name,
@@ -52,15 +52,17 @@ function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending 
   const refresh = runInNewContext(source, {
     document, window, AbortController, normalizeName, pendingOperationKey, setTimeout, clearTimeout,
     localRegistry: { ...localRegistry, abiVersion }, walletNetworkMode: mode, genesisRegistry,
-    privateGenesisTestingEnabled: () => privateGenesis, isPrivateGenesisTestAccount: candidate => candidate === account,
+    genesisTransactionMode: () => genesisMode,
+    isGenesisTransactionSession: wallet => Boolean(wallet.account && wallet.chainId === '0x1d'
+      && (genesisMode !== 'private' || wallet.account === account)),
     getWalletSession: () => session, onWalletSessionChange: callback => { onChange = callback; },
     async createRegistry(options) {
       assert.equal(options.abiVersion, '5.1');
-      assert.equal(options.expectedChainId, privateGenesis ? 29n : 31337n);
-      assert.equal(options.address, privateGenesis ? genesisRegistry.deployment.address : localRegistry.address);
+      assert.equal(options.expectedChainId, genesisMode ? 29n : 31337n);
+      assert.equal(options.address, genesisMode ? genesisRegistry.deployment.address : localRegistry.address);
       return {
         async deploymentAnchor(hash) {
-          assert.equal(hash, privateGenesis ? genesisRegistry.deployment.deploymentTxHash : localRegistry.deploymentTxHash);
+          assert.equal(hash, genesisMode ? genesisRegistry.deployment.deploymentTxHash : localRegistry.deploymentTxHash);
           calls.push(['verify']);
           return controls.verify();
         },
@@ -96,7 +98,7 @@ test('Anvil 5.0 and Genesis mode leave the panel hidden without wiring any opera
 });
 
 test('private Genesis primary name controls follow the allowlisted account and chain', async () => {
-  const view = open({ mode: 'production', abiVersion: '5.0', privateGenesis: true });
+  const view = open({ mode: 'production', abiVersion: '5.0', genesisMode: 'private' });
   await loaded();
   assert.equal(view.node('').hidden, false);
   assert.equal(view.node('set').disabled, false);
@@ -108,6 +110,33 @@ test('private Genesis primary name controls follow the allowlisted account and c
     assert.equal(view.node('check').disabled, true);
     assert.equal(view.calls.length, 3);
   }
+});
+
+test('paused Genesis Primary Name restores status and refreshes on Genesis storage updates', async () => {
+  const view = open({ mode: 'production', genesisMode: 'paused', pending: 'finalityPending' });
+  await loaded();
+  assert.match(view.node('status').textContent, /both RPC providers/);
+  assert.equal(view.node('set').disabled, true);
+  assert.equal(view.node('clear').disabled, true);
+  assert.equal(view.node('check').disabled, false);
+  await view.submit('another.gl1');
+  await view.node('clear').handlers.click();
+  assert.equal(view.calls.some(([action]) => action === 'set' || action === 'clear'), false);
+  const deployment = genesisRegistry.deployment;
+  const key = pendingOperationKey('primaryName', { account, contract: deployment.address,
+    chainId: '0x1d', deploymentTxHash: deployment.deploymentTxHash });
+  const before = view.calls.length;
+  view.window.handlers.storage({ key: key.replace(account, other), storageArea: view.window.localStorage });
+  assert.equal(view.calls.length, before);
+  view.controls.recover = () => ({ state: 'success', hash });
+  view.controls.read = () => 'another.gl1';
+  await view.window.handlers.storage({ key, storageArea: view.window.localStorage });
+  await loaded();
+  assert.equal(view.node('value').textContent, 'another.gl1');
+  assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
+  assert.equal(view.node('set').disabled, true);
+  await view.switchWallet({ account, chainId: '0x7a69' });
+  assert.equal(view.node('check').disabled, true);
 });
 
 test('verified 5.1 displays the primary name and wires independent Set and Clear controls', async () => {
@@ -289,25 +318,27 @@ test('a verified change that arrives during a Primary Name status check still re
   assert.equal(view.node('clear').disabled, true);
 });
 
-test('Genesis Primary Name lets blocks advance before rechecking and refreshes after verified settlement', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const view = open({ mode: 'production', privateGenesis: true });
-  await loaded();
-  view.controls.setPrimary = () => ({ state: 'pending', hash });
-  await view.submit('another.gl1');
-  assert.match(view.node('status').textContent, /block inclusion.*both RPC providers.*Do not submit again/);
-  assert.doesNotMatch(view.node('status').textContent, /unknown|Anvil/i);
-  const before = view.calls.length;
-  view.controls.recover = () => ({ state: 'success', hash });
-  view.controls.read = () => 'another.gl1';
-  t.mock.timers.tick(14999);
-  assert.equal(view.calls.length, before);
-  t.mock.timers.tick(1);
-  await loaded();
-  assert.deepEqual(view.calls.slice(before), [['recover'], ['verify'], ['read', account]]);
-  assert.equal(view.node('value').textContent, 'another.gl1');
-  assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
-});
+for (const genesisMode of ['private', 'public']) {
+  test(genesisMode + ' Genesis Primary Name lets blocks advance before rechecking and refreshes after verified settlement', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const view = open({ mode: 'production', genesisMode });
+    await loaded();
+    view.controls.setPrimary = () => ({ state: 'pending', hash });
+    await view.submit('another.gl1');
+    assert.match(view.node('status').textContent, /block inclusion.*both RPC providers.*Do not submit again/);
+    assert.doesNotMatch(view.node('status').textContent, /unknown|Anvil/i);
+    const before = view.calls.length;
+    view.controls.recover = () => ({ state: 'success', hash });
+    view.controls.read = () => 'another.gl1';
+    t.mock.timers.tick(14999);
+    assert.equal(view.calls.length, before);
+    t.mock.timers.tick(1);
+    await loaded();
+    assert.deepEqual(view.calls.slice(before), [['recover'], ['verify'], ['read', account]]);
+    assert.equal(view.node('value').textContent, 'another.gl1');
+    assert.equal(view.node('status').textContent, 'Primary name update confirmed.');
+  });
+}
 
 for (const action of ['set', 'clear']) {
   test(`${action} confirms automatically after recovery verifies finality`, async t => {

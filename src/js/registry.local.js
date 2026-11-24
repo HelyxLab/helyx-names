@@ -1,28 +1,40 @@
 import { genesisRegistry } from './registry.production.js';
 
-// 'local' selects Local Anvil. 'production' selects read-only Genesis L1.
+// 'local' selects Local Anvil. 'production' selects Genesis L1.
 export const walletNetworkMode = 'local';
 
 // Populate only in the isolated private mainnet test copy.
 const privateGenesisTestAccounts = Object.freeze([]);
 
-export function privateGenesisTestingEnabled() {
-  return walletNetworkMode === 'production' && genesisRegistry.writesEnabled === false
-    && globalThis.location?.origin === 'http://127.0.0.1:8766' && globalThis.top === globalThis
+function privateGenesisTestingEnabled() {
+  return genesisRegistry.writesEnabled === false && globalThis.location?.origin === 'http://127.0.0.1:8766'
     && privateGenesisTestAccounts.length > 0 && privateGenesisTestAccounts.every(account =>
       typeof account === 'string' && /^0x[0-9a-f]{40}$/i.test(account) && !/^0x0{40}$/i.test(account));
 }
 
-export function isPrivateGenesisTestAccount(account) {
-  return privateGenesisTestingEnabled() && typeof account === 'string'
-    && privateGenesisTestAccounts.some(allowed => allowed.toLowerCase() === account.toLowerCase());
+export function genesisTransactionMode() {
+  if (walletNetworkMode !== 'production' || globalThis.top !== globalThis) return null;
+  if (globalThis.isSecureContext === true && globalThis.location?.origin === 'https://helyxnames.helyxlab.workers.dev') {
+    return genesisRegistry.writesEnabled === true ? 'public' : 'paused';
+  }
+  return privateGenesisTestingEnabled() ? 'private' : null;
 }
 
-export function assertPrivateGenesisTestSession(session) {
-  if (!privateGenesisTestingEnabled()) throw new Error('Genesis L1 writes are disabled.');
+export function isGenesisTransactionSession(session, mode = genesisTransactionMode()) {
+  const { account, chainId, provider } = session;
+  return Boolean(mode && chainId === '0x1d' && typeof account === 'string'
+    && /^0x[0-9a-f]{40}$/i.test(account) && !/^0x0{40}$/i.test(account)
+    && typeof provider?.request === 'function'
+    && (mode !== 'private' || privateGenesisTestAccounts.some(allowed => allowed.toLowerCase() === account.toLowerCase())));
+}
+
+export function assertGenesisTransactionSession(session, { recovery = false } = {}) {
+  const mode = genesisTransactionMode();
+  if (!mode) throw new Error('Genesis L1 writes are disabled.');
+  if (mode === 'paused' && !recovery) throw new Error('Genesis L1 transactions are paused. You can still check pending operations.');
   if (session.chainId !== '0x1d') throw new Error('Select Genesis L1 chain 29 before continuing.');
-  if (!isPrivateGenesisTestAccount(session.account) || typeof session.provider?.request !== 'function') {
-    throw new Error('Connect an allowlisted Genesis L1 test wallet.');
+  if (!isGenesisTransactionSession(session, mode)) {
+    throw new Error(mode === 'private' ? 'Connect an allowlisted Genesis L1 test wallet.' : 'Connect an authorized Genesis L1 wallet.');
   }
 }
 

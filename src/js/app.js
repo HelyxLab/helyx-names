@@ -1,6 +1,6 @@
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { readMyNames } from './my-names.js';
-import { isPrivateGenesisTestAccount, localRegistry, privateGenesisTestingEnabled, walletNetworkMode } from './registry.local.js';
+import { genesisTransactionMode, isGenesisTransactionSession, localRegistry, walletNetworkMode } from './registry.local.js';
 import { checkGenesisConnection, genesisRegistry } from './registry.production.js';
 import { getWalletSession, onWalletSessionChange, recheckWalletAuthorization } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
@@ -18,11 +18,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
   const local = walletNetworkMode === 'local';
-  const privateGenesis = !local && privateGenesisTestingEnabled();
-  const readOnly = !local && !privateGenesis;
+  const genesisMode = local ? null : genesisTransactionMode();
+  const privateGenesis = genesisMode === 'private';
+  const paused = genesisMode === 'paused';
+  const readOnly = !local && !genesisMode;
+  const canSign = local || privateGenesis || genesisMode === 'public';
   const networkName = local ? 'Local Anvil' : 'Genesis L1';
   const chainId = local ? '0x7a69' : '0x1d';
-  const settlementDelay = privateGenesis ? 15000 : 3000;
+  const settlementDelay = local ? 3000 : 15000;
   const genesisPending = 'Waiting for block inclusion or confirmation from both RPC providers. This can take several blocks. Do not submit again.';
   const genesisFinality = 'Included in a block. Waiting for confirmation from both RPC providers. Do not submit again.';
   const unknownOutcome = 'Transaction outcome unknown. Check your wallet and status before submitting again.';
@@ -31,7 +34,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const deployment = local ? localRegistry : genesisRegistry.deployment;
   const searchPrompt = local ? 'Submit a name to read the local registry.'
     : privateGenesis ? 'Genesis L1 private test. Transactions spend real L1.'
-      : 'Search .gl1 names on Genesis L1. Registration and name management are disabled.';
+      : paused ? 'Genesis L1 transactions are paused. You can still check pending operations.'
+        : canSign ? 'Search .gl1 names on Genesis L1. Transactions spend real L1.'
+          : 'Search .gl1 names on Genesis L1. Registration and name management are disabled.';
   const zeroAddress = '0x' + '0'.repeat(40);
   const managementForms = new Map();
   let updateRegistrationControls = () => {};
@@ -132,7 +137,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const recoveryRetryDelay = 3000;
   function isCurrentTransactionSession(session) {
     return Boolean(session.account) && session.chainId === chainId && session === getWalletSession()
-      && (local || isPrivateGenesisTestAccount(session.account));
+      && (local || isGenesisTransactionSession(session));
   }
   function createHashVerification(id, verify, onSettled, getVersion) {
     const button = element('button', 'btn registration-secondary name-action', 'Verify transaction hash');
@@ -252,8 +257,8 @@ document.addEventListener('DOMContentLoaded', () => {
     clearTimeout(transferTimer);
     transferPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
     const messages = {
-      none: '', pending: privateGenesis ? genesisPending : 'Transfer pending confirmation.', unknown: privateGenesis ? unknownOutcome : 'Transfer outcome unknown. Check your wallet before retrying.',
-      finalityPending: privateGenesis ? genesisFinality : 'Transfer receipt found. Waiting for Local Anvil finality.',
+      none: '', pending: !local ? genesisPending : 'Transfer pending confirmation.', unknown: !local ? unknownOutcome : 'Transfer outcome unknown. Check your wallet before retrying.',
+      finalityPending: !local ? genesisFinality : 'Transfer receipt found. Waiting for Local Anvil finality.',
       reverted: 'Transfer reverted.', transactionCancelled: 'Transfer cancelled in the wallet.', success: 'Transfer confirmed.'
     };
     setManagementStatus(transferStatus, progress.state === 'none' ? '' : messages[progress.state]
@@ -317,8 +322,8 @@ document.addEventListener('DOMContentLoaded', () => {
     checkRenewal.hidden = !renewalPending;
     renewalVerification.show(renewalPending ? 'Renewal' : null);
     const messages = {
-      none: '', pending: privateGenesis ? genesisPending : 'Renewal pending confirmation.', unknown: privateGenesis ? unknownOutcome : 'Renewal outcome unknown. Check your wallet before retrying.',
-      finalityPending: privateGenesis ? genesisFinality : 'Renewal receipt found. Waiting for Local Anvil finality.',
+      none: '', pending: !local ? genesisPending : 'Renewal pending confirmation.', unknown: !local ? unknownOutcome : 'Renewal outcome unknown. Check your wallet before retrying.',
+      finalityPending: !local ? genesisFinality : 'Renewal receipt found. Waiting for Local Anvil finality.',
       reverted: 'Renewal reverted. Review a fresh quote before retrying.',
       transactionCancelled: 'Renewal cancelled in the wallet. Review a fresh quote before retrying.', success: 'Renewal confirmed.'
     };
@@ -367,8 +372,8 @@ document.addEventListener('DOMContentLoaded', () => {
   function showAddressProgress(progress) {
     if (progress.state === 'success') refreshPrimaryName();
     addressPending = ['pending', 'unknown', 'finalityPending'].includes(progress.state);
-    const messages = { none: '', pending: privateGenesis ? genesisPending : 'Address update pending.', unknown: privateGenesis ? unknownOutcome : 'Submission outcome unknown. Check your wallet before retrying.',
-      finalityPending: privateGenesis ? genesisFinality : 'Address update receipt found. Waiting for Local Anvil finality.',
+    const messages = { none: '', pending: !local ? genesisPending : 'Address update pending.', unknown: !local ? unknownOutcome : 'Submission outcome unknown. Check your wallet before retrying.',
+      finalityPending: !local ? genesisFinality : 'Address update receipt found. Waiting for Local Anvil finality.',
       success: progress.clearing ? 'Address cleared and verified.' : 'Address updated and verified.',
       reverted: 'Address update reverted. Review before retrying.',
       transactionCancelled: 'Address update cancelled in the wallet.' };
@@ -420,7 +425,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const commitPanel = element('div', 'search-result-card', '');
   const commitMessage = element('p', 'wallet-status', local
     ? 'Local Anvil commitments require a connected disposable wallet on chain 31337.'
-    : 'Private mainnet testing requires an allowlisted wallet on Genesis L1 chain 29.');
+    : privateGenesis ? 'Private mainnet testing requires an allowlisted wallet on Genesis L1 chain 29.'
+      : 'Connect your Genesis L1 wallet on chain 29 to check pending registration.');
   commitMessage.setAttribute('role', 'status');
   const countdown = element('div', 'registration-countdown', '');
   countdown.hidden = true;
@@ -442,6 +448,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const actions = element('div', 'registration-actions', '');
   actions.append(checkCommit, registrationVerification.button, discardCommit, complete);
   commitPanel.append(commitMessage, countdown, countdownExplanation, countdownNote, commitDetails, actions, registrationVerification.controls);
+  if (!local) {
+    commitPanel.append(element('p', 'result-meta-note', 'To recover a pending operation, use the original browser profile, site origin, and wallet account. Keep your site data.'));
+  }
   searchResultArea.after(commitPanel);
 
   function setCommitMessage(message) {
@@ -457,23 +466,23 @@ document.addEventListener('DOMContentLoaded', () => {
       none: 'No pending commitment for this account.',
       prepared: 'Preparation saved; no wallet submission was started.',
       rejected: 'Wallet request declined. Discard this attempt to start again.',
-      unknown: privateGenesis ? unknownOutcome : 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
-      pending: privateGenesis ? genesisPending : 'Waiting for blockchain confirmation of the commitment.',
-      finalityPending: privateGenesis ? genesisFinality : 'Waiting for Local Anvil to finalize the commitment status.',
+      unknown: !local ? unknownOutcome : 'Submission outcome unknown. Check your wallet and pending status before proceeding.',
+      pending: !local ? genesisPending : 'Waiting for blockchain confirmation of the commitment.',
+      finalityPending: !local ? genesisFinality : 'Waiting for Local Anvil to finalize the commitment status.',
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
       transactionCancelled: 'Commit transaction cancelled in the wallet. Discard this attempt to start again.',
       waiting: 'Commit transaction confirmed. The minimum wait is 60 seconds from its block timestamp.',
       commitScanning: 'Searching on-chain history for a matching Commit. No receipt has been verified.',
       commitCandidatePending: 'Found a possible Commit. Checking its receipt and settlement.',
       historyPending: 'Checking the commitment history and reveal eligibility.',
-      committed: 'Ready to register',
+      committed: paused ? 'Commitment verified. Completing registration is paused.' : 'Ready to register',
       expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
       expiredCommitUnbound: 'Commitment expired at the checked block. The original wallet submission is still unresolved. Use Check pending commitment to check again.',
       cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
       inactive: 'Commitment is no longer active. Check your wallet for a completed registration.',
-      revealPending: privateGenesis ? genesisPending : 'Registration transaction pending. Check again after mining.',
-      revealFinalityPending: privateGenesis ? genesisFinality : 'Registration receipt found. Waiting for Local Anvil finality.',
-      revealUnknown: privateGenesis ? unknownOutcome : 'Registration outcome unknown. Check the wallet; another submission is blocked.',
+      revealPending: !local ? genesisPending : 'Registration transaction pending. Check again after mining.',
+      revealFinalityPending: !local ? genesisFinality : 'Registration receipt found. Waiting for Local Anvil finality.',
+      revealUnknown: !local ? unknownOutcome : 'Registration outcome unknown. Check the wallet; another submission is blocked.',
       revealRejected: 'Wallet request declined. Rechecking the commitment…',
       revealReverted: 'Registration reverted. Rechecking the commitment…',
       revealCancelled: 'Registration cancelled in the wallet. Rechecking the commitment…',
@@ -524,7 +533,7 @@ document.addEventListener('DOMContentLoaded', () => {
     registrationVerification.show(pendingCommit ? 'Commit' : pendingReveal ? 'Reveal' : null);
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
-    complete.hidden = progress.state !== 'committed';
+    complete.hidden = !canSign || progress.state !== 'committed';
     if (pendingCommit || pendingReveal || ['finalityPending', 'waiting', 'historyPending', 'committed'].includes(progress.state)) {
       statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : settlementDelay);
     } else if (['revealRejected', 'revealReverted', 'revealCancelled'].includes(progress.state)) {
@@ -579,7 +588,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!isCurrentTransactionSession(session) || !deployment.address) return;
     const key = pendingOperationKey('registration', {
       contract: deployment.address.toLowerCase(), account: session.account.toLowerCase(),
-      ...(privateGenesis && { chainId, deploymentTxHash: deployment.deploymentTxHash })
+      ...(!local && { chainId, deploymentTxHash: deployment.deploymentTxHash })
     });
     if (event.key !== key || event.storageArea !== window.localStorage) return;
     // Storage only signals a change. Recovery verifies the current record under the shared lock.
@@ -592,6 +601,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   complete.addEventListener('click', async () => {
+    if (!canSign) return;
     if (submissionInProgress()) {
       setCommitMessage(busyMessage);
       return;
@@ -703,7 +713,8 @@ document.addEventListener('DOMContentLoaded', () => {
       ? networkName + ' · Connect or reconnect your wallet to check pending registration.'
       : isCurrentTransactionSession(session) ? networkName + ' · Checking registration for the active account…'
         : local ? 'Local Anvil · Select chain 31337 to check pending registration.'
-          : 'Use an allowlisted test wallet on Genesis L1 chain 29.');
+          : privateGenesis ? 'Use an allowlisted test wallet on Genesis L1 chain 29.'
+            : 'Select Genesis L1 chain 29 and authorize your wallet to check pending registration.');
     if (isCurrentTransactionSession(session)) {
       // Defer until any previous account's in-flight check finishes.
       statusTimer = setTimeout(refreshCommitment, 100);
@@ -756,7 +767,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
     header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
-    header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only' : privateGenesis ? networkName + ' · Private test' : networkName));
+    header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only'
+      : paused ? networkName + ' · Transactions paused' : privateGenesis ? networkName + ' · Private test' : networkName));
     card.append(header);
     card.append(element('p', 'demo-disclaimer-banner', message));
     const footer = element('div', 'result-card-footer', '');
@@ -847,9 +859,9 @@ document.addEventListener('DOMContentLoaded', () => {
       rows.append(row);
     }
     card.insertBefore(rows, card.lastElementChild);
-    if (readOnly) return;
+    if (!canSign) return;
     const wallet = getWalletSession();
-    if (privateGenesis && !isCurrentTransactionSession(wallet)) return;
+    if (!local && !isCurrentTransactionSession(wallet)) return;
     if (!expired && state.owner && isCurrentTransactionSession(wallet)
       && wallet.account?.toLowerCase() === state.owner.toLowerCase()) {
       addressControls = element('div', 'set-address-controls', '');
@@ -1079,7 +1091,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (version !== commitStatusVersion) return;
           setCommitMessage(stage === 'wallet'
             ? networkName + ' · Waiting for wallet confirmation. Confirm chain ' + chainNumber + ' and gas only.'
-            : networkName + ' · ' + (privateGenesis ? genesisPending : 'Waiting for blockchain confirmation of the commitment.'));
+            : networkName + ' · ' + (!local ? genesisPending : 'Waiting for blockchain confirmation of the commitment.'));
         });
         if (version === commitStatusVersion && session === getWalletSession()) {
           showCommitment(progress);
@@ -1377,7 +1389,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const more = document.getElementById('my-names-continue');
     let state;
     let inFlight;
-    if (privateGenesis) document.getElementById('my-names-network').textContent = networkName;
+    if (!local) document.getElementById('my-names-network').textContent = networkName;
 
     function clearList() {
       list.replaceChildren();
@@ -1392,7 +1404,7 @@ document.addEventListener('DOMContentLoaded', () => {
       clearList();
       load.disabled = !isCurrentTransactionSession(getWalletSession());
       load.textContent = 'Load my names';
-      status.textContent = load.disabled ? 'Connect ' + (local ? 'a Local Anvil wallet' : 'an allowlisted Genesis L1 wallet') + ' to see your names.' : '';
+      status.textContent = load.disabled ? 'Connect ' + (local ? 'a Local Anvil wallet' : privateGenesis ? 'an allowlisted Genesis L1 wallet' : 'your Genesis L1 wallet') + ' to see your names.' : '';
     }
 
     function nameRow(id, details) {
@@ -1457,7 +1469,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    if (privateGenesis || localRegistry.abiVersion === '5.1') refreshPrimaryName = bindPrimaryName();
+    if (!local || localRegistry.abiVersion === '5.1') refreshPrimaryName = bindPrimaryName();
     load.addEventListener('click', () => {
       refreshPrimaryName();
       return showNames();

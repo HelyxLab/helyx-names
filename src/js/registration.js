@@ -1,7 +1,7 @@
 // Commitments are hashed locally. Only the selected wallet receives the Reveal submission calldata.
 import { getWalletSession } from './wallet.js';
 import { genesisRegistry } from './registry.production.js';
-import { assertLocalWritesEnabled, assertPrivateGenesisTestSession, localRegistry, walletNetworkMode } from './registry.local.js';
+import { assertLocalWritesEnabled, assertGenesisTransactionSession, localRegistry, walletNetworkMode } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, saveBeforeSigning, withTransactionLock } from './transaction-coordination.js';
@@ -448,7 +448,7 @@ export async function validateWalletTransactionContext(expectedContext, savedAnc
     return Object.freeze({ ...context, assertSigningDeadline() {
       budget.requireReads(0);
       assertSession(session);
-      assertPrivateGenesisTestSession(session);
+      assertGenesisTransactionSession(session);
     } });
   }
   assertLocalWritesEnabled();
@@ -469,7 +469,7 @@ export function verifyRecoveryAbi(context, abi) {
 
 export async function validateOperationRecoveryContext(session) {
   if (walletNetworkMode === 'local' && session.chainId !== '0x1d') return validateLocalTransactionContext();
-  assertPrivateGenesisTestSession(session);
+  assertGenesisTransactionSession(session, { recovery: true });
   assertSession(session);
   return genesisContext(session);
 }
@@ -483,7 +483,7 @@ function genesisContext(session) {
 
 async function validateGenesisTransactionContext(expected, signing = false, savedAnchor, budget) {
   const session = getWalletSession();
-  assertPrivateGenesisTestSession(session);
+  assertGenesisTransactionSession(session);
   const context = genesisContext(session);
   if (signing && (!validAnchor(expected) || Object.keys(context).some(key => context[key] !== expected[key]))) {
     throw new Error('Genesis transaction context changed. Review the action again.');
@@ -496,7 +496,7 @@ async function validateGenesisTransactionContext(expected, signing = false, save
   async function checkWallet() {
     const [accounts, chain] = await Promise.all([walletRead('eth_accounts'), walletRead('eth_chainId')]);
     assertSession(session);
-    assertPrivateGenesisTestSession(session);
+    assertGenesisTransactionSession(session);
     if (chain !== context.chainId || !Array.isArray(accounts) || typeof accounts[0] !== 'string'
       || accounts[0].toLowerCase() !== context.account) {
       throw new Error('Wallet account or network changed. Review the action again.');
