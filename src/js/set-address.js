@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { normalizeName, registryAbiUrl } from './registry.js';
 import { genesisOperationSnapshot, recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
-import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, saveBeforeSigning, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
 const addressPattern = /^0x[0-9a-f]{40}$/i;
@@ -108,10 +108,10 @@ export async function submitAddressChange(accepted) {
     const intent = { label: quote.label, address: quote.address, nonce, hash: null };
     const tx = { from: context.account, to: context.contract, chainId: context.chainId, nonce, value: '0x0', data: input(intent, abi) };
     await transactionPreflightRpc(context, 'eth_call', [tx, 'latest']);
-    const fresh = await validateWalletTransactionContext(context);
+    const { assertSigningDeadline, ...fresh } = await validateWalletTransactionContext(context);
     sameSession(session);
     const record = { ...(context.chainId === '0x1d' ? fresh : context), ...intent };
-    save(record);
+    saveBeforeSigning(key(record), record, save, assertSigningDeadline);
     let hash;
     try { hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] }); } catch (error) {
       sameSession(session);

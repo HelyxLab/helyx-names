@@ -34,10 +34,10 @@ export function normalizeCandidateHash(hash) {
   return hash.toLowerCase();
 }
 
-export function createRecoveryBudget(rpc, chainId) {
+export function createRecoveryBudget(rpc, chainId, { timeoutMs } = {}) {
   const genesis = chainId === GENESIS_CHAIN;
   const startedAt = performance.now();
-  let deadline = startedAt + (genesis ? GENESIS_RECOVERY_LIMIT : TIME_LIMIT);
+  let deadline = startedAt + (timeoutMs ?? (genesis ? GENESIS_RECOVERY_LIMIT : TIME_LIMIT));
   let remaining = REQUEST_LIMIT;
 
   function requireReads(count, limit = deadline) {

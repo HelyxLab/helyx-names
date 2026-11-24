@@ -2,7 +2,7 @@ import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
 import { registryAbiUrl } from './registry.js';
 import { validateOperationRecoveryContext, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
-import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, saveBeforeSigning, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
 const YEAR = 365n * 86400n;
@@ -119,14 +119,14 @@ export async function submitRenewal(accepted) {
       throw new Error('Renewal simulation failed. Check the network, funds, and current quote.');
     }
     if (context.chainId !== '0x1d') requireSameQuote(accepted, await quoteAt(context, label, numYears));
-    const freshContext = await validateWalletTransactionContext(context);
+    const { assertSigningDeadline, ...freshContext } = await validateWalletTransactionContext(context);
     assertSession(session);
     if (freshContext.account !== context.account || freshContext.contract !== context.contract) {
       throw new Error('Renewal context changed. Review a fresh quote.');
     }
     const record = { ...freshContext, label, numYears, owner: quote.owner, id: quote.id,
       version: quote.version, expiry: quote.expiry, price: quote.price, nonce, hash: null };
-    save(record);
+    saveBeforeSigning(key(record), record, save, assertSigningDeadline);
     let hash;
     try {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] });

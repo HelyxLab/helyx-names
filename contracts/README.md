@@ -65,6 +65,10 @@ Open `http://127.0.0.1:8766` as a top-level page. Use a browser with Web Locks a
 
 Before signing, the frontend checks both fixed providers against the verified deployment block and runtime, pins operation state to a recent block with a linked descendant, and checks the wallet RPC against the signing block and runtime. The five-minute checkpoint freshness ceiling also applies to this preflight. The wallet can change transaction fields before signing. Verify the displayed chain, account, registry, action, value, and fees in the wallet. A provider disagreement or unavailable required RPC blocks preflight or leaves an already submitted intent pending. Use the original allowlisted wallet and the recovery controls before retrying an interrupted operation.
 
+Genesis signing preflight has its own **15-second deadline** from the initial wallet authorization check through the paired rechecks and final authorization check. Each wallet read gets at most ten seconds or the time remaining, whichever is shorter. The wallet transaction request must start before the deadline, and the existing 56-read cap still applies to the paired RPC work. Discovery, quotes, and post-submission settlement and recovery use their own checks and deadlines. The signing deadline does not time out the wallet's approval or broadcast once the request has started.
+
+If the final signing guard fails after the frontend saves a pending record, the frontend can restore the prior record or remove a newly created record while holding the account lock. It does so only when the stored record still matches exactly and the wallet request has yet to begin. A storage error or intervening change leaves the record for recovery.
+
 This browser gate controls the staged frontend. The on-chain registry remains callable independently, and the gate assumes a trusted local server, browser profile, and wallet. The approved multi-RPC trust model still applies.
 
 ## Mainnet validation — 2026-11-24

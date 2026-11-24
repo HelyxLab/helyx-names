@@ -98,3 +98,32 @@ export function assertPendingRecordUnchanged(read, record) {
     throw new Error('The saved operation changed. Check pending status again.');
   }
 }
+
+// Call under the account lock, synchronously, before invoking the wallet.
+export function saveBeforeSigning(key, record, save, checkDeadline, { previous = null, afterSave } = {}) {
+  if (!checkDeadline) {
+    save(record);
+    afterSave?.();
+    return;
+  }
+  if (localStorage.getItem(key) !== previous) {
+    throw new Error('The saved operation changed. Check pending status again.');
+  }
+  const pending = JSON.stringify(record);
+  checkDeadline();
+  save(record);
+  afterSave?.();
+  try {
+    checkDeadline();
+  } catch (error) {
+    // Only this guard can trigger rollback. The wallet request cannot have
+    // started, and the raw comparison preserves intervening changes.
+    try {
+      if (localStorage.getItem(key) === pending) {
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    } catch { /* Storage is unavailable. Leave the record for recovery. */ }
+    throw error;
+  }
+}

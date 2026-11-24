@@ -4,7 +4,7 @@ import { genesisRegistry } from './registry.production.js';
 import { assertLocalWritesEnabled, assertPrivateGenesisTestSession, localRegistry, walletNetworkMode } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
-import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, saveBeforeSigning, withTransactionLock } from './transaction-coordination.js';
 import { assertGenesisRecoveryDeployment, createGenesisRecoveryReader, createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, RecoveryBudgetError, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
@@ -15,6 +15,8 @@ const HISTORY_BATCH = 2048n;
 const DISCOVERY_CANDIDATES = 6;
 // Veto stale provider views without using browser time to establish expiry.
 const GENESIS_CHECKPOINT_MAX_AGE_SECONDS = 300n;
+const GENESIS_SIGNING_PREFLIGHT_LIMIT = 15000;
+const WALLET_READ_LIMIT = 10000;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const FIELDS = ['schema', 'account', 'chainId', 'contract', 'label', 'numYears', 'secret',
   'anchorBlockNumber', 'anchorBlockHash', 'commitTxHash', 'revealTxHash'];
@@ -81,22 +83,31 @@ export function validateRegistrationContext() {
   return validateContext();
 }
 
-function walletReader(session, networkName) {
+function walletReader(session, networkName, budget) {
   return async (method, params = []) => {
+    const timeout = Math.min(WALLET_READ_LIMIT, budget?.requireReads(0) ?? WALLET_READ_LIMIT);
+    const deadline = budget && performance.now() + timeout;
     let timer;
     let timedOut = false;
     try {
       // Only wallet reads can time out. Signing must keep its lock until the wallet responds.
-      return await Promise.race([
+      const result = await Promise.race([
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
             reject(new Error());
-          }, 10000);
+          }, Math.ceil(timeout));
         }),
         session.provider.request({ method, params })
       ]);
+      budget?.requireReads(0);
+      if (budget && performance.now() >= deadline) {
+        timedOut = true;
+        throw new Error();
+      }
+      return result;
     } catch (error) {
+      if (budget && error instanceof RecoveryBudgetError) throw error;
       if (timedOut) throw new Error('Wallet verification timed out (' + method + '). Check the wallet RPC and retry.');
       if (walletErrorCodes(error).includes(4100)) {
         throw Object.assign(new Error('Wallet authorization check failed (4100) during ' + method + '. No transaction was requested.'), { code: 4100 });
@@ -428,7 +439,18 @@ export function validateTransactionContext() {
 
 // Only signing needs the wallet's block and bytecode queries.
 export async function validateWalletTransactionContext(expectedContext, savedAnchor) {
-  if (walletNetworkMode !== 'local') return validateGenesisTransactionContext(expectedContext, true, savedAnchor);
+  if (walletNetworkMode !== 'local') {
+    const session = getWalletSession();
+    const budget = createRecoveryBudget(rpc, '0x1d', { timeoutMs: GENESIS_SIGNING_PREFLIGHT_LIMIT });
+    const context = await budget.read(0, () => validateGenesisTransactionContext(expectedContext, true, savedAnchor, budget));
+    // Call again at the signing boundary. This function belongs to this
+    // preflight only and must stay out of pending records.
+    return Object.freeze({ ...context, assertSigningDeadline() {
+      budget.requireReads(0);
+      assertSession(session);
+      assertPrivateGenesisTestSession(session);
+    } });
+  }
   assertLocalWritesEnabled();
   if (!expectedContext) throw new Error('Missing local transaction context. Review the action again.');
   return validateContext(await metadata(), expectedContext);
@@ -459,7 +481,7 @@ function genesisContext(session) {
   return context;
 }
 
-async function validateGenesisTransactionContext(expected, signing = false, savedAnchor) {
+async function validateGenesisTransactionContext(expected, signing = false, savedAnchor, budget) {
   const session = getWalletSession();
   assertPrivateGenesisTestSession(session);
   const context = genesisContext(session);
@@ -470,7 +492,7 @@ async function validateGenesisTransactionContext(expected, signing = false, save
   if (typeof deployment.blockNumber !== 'bigint' || !HASH.test(deployment.blockHash)) {
     throw new Error('Missing verified Genesis deployment block.');
   }
-  const walletRead = walletReader(session, 'Genesis L1');
+  const walletRead = walletReader(session, 'Genesis L1', budget);
   async function checkWallet() {
     const [accounts, chain] = await Promise.all([walletRead('eth_accounts'), walletRead('eth_chainId')]);
     assertSession(session);
@@ -481,7 +503,7 @@ async function validateGenesisTransactionContext(expected, signing = false, save
     }
   }
   await checkWallet();
-  const pair = createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair();
+  const pair = createGenesisRecoveryReader(budget ?? createRecoveryBudget(rpc)).pair();
   const { request } = pair;
   const creation = { anchorBlockNumber: '0x' + deployment.blockNumber.toString(16), anchorBlockHash: deployment.blockHash };
   if (await request('eth_chainId', []) !== context.chainId) throw new Error('Unexpected Genesis RPC chain ID.');
@@ -593,13 +615,19 @@ export async function submitCommitment(parameters, onStage) {
     const commitment = calculateCommitment(record);
     const nonce = await transactionPreflightRpc(record, 'eth_getTransactionCount', [record.account, 'pending']);
     if (typeof nonce !== 'string' || !QUANTITY.test(nonce)) throw new Error('Invalid account nonce.');
-    await validateWalletTransactionContext(record);
+    const { assertSigningDeadline } = await validateWalletTransactionContext(record);
     const requesting = { ...record, commitment, commitNonce: nonce, commitState: 'requesting' };
     assertSession(session);
+    const key = storageKey(record);
+    const previous = assertSigningDeadline ? localStorage.getItem(key) : null;
     assertPendingRecordUnchanged(storedRecord, record);
-    save(requesting);
-    reportStage('wallet');
-    assertSession(session);
+    saveBeforeSigning(key, requesting, save, assertSigningDeadline, {
+      previous,
+      afterSave() {
+        reportStage('wallet');
+        if (!assertSigningDeadline) assertSession(session);
+      }
+    });
     let hash;
     try {
       // The commitment request is chain-bound and carries no payment.
@@ -1185,16 +1213,18 @@ export async function completeRegistration(acceptedQuote) {
     if (genesis && !QUANTITY.test(balance)) throw new Error('Invalid Genesis account balance.');
     if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient balance for the registration price.');
     if (!genesis) requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, context, reader));
-    const { anchorBlockNumber, anchorBlockHash } = await (genesis
+    const { anchorBlockNumber, anchorBlockHash, assertSigningDeadline } = await (genesis
       ? validateWalletTransactionContext(context, record) : validateWalletTransactionContext(record));
     assertSession(session);
+    const key = storageKey(record);
+    const previous = assertSigningDeadline ? localStorage.getItem(key) : null;
     assertPendingRecordUnchanged(storedRecord, record);
     // Leave transaction simulation and gas estimation to the selected wallet.
     const transaction = { from: record.account, to: record.contract, chainId: record.chainId, nonce,
       value: '0x' + BigInt(quote.price).toString(16), data: registrationInput(record, abi) };
     const anchor = { anchorBlockNumber, anchorBlockHash };
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price, anchor } };
-    save(pending);
+    saveBeforeSigning(key, pending, save, assertSigningDeadline, { previous });
     let hash;
     try {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [transaction] });

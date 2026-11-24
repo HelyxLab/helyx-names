@@ -3,7 +3,7 @@ import { localRegistry } from './registry.local.js';
 import { registryAbiUrl } from './registry.js';
 import { keccak_256 } from './vendor/keccak256.js';
 import { validateOperationRecoveryContext, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
-import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
+import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, saveBeforeSigning, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
@@ -136,13 +136,13 @@ export async function submitTransfer(accepted) {
       throw new Error('Safe transfer simulation failed. Check the name’s ownership and expiry. A recipient contract must accept ERC-721 tokens.');
     }
     if (context.chainId !== '0x1d') requireSameQuote(accepted, await quoteAt(context, label, recipient));
-    const fresh = await validateWalletTransactionContext(context);
+    const { assertSigningDeadline, ...fresh } = await validateWalletTransactionContext(context);
     if (fresh.account !== context.account || fresh.contract !== context.contract) {
       throw new Error('Transfer context changed. Review and confirm the recipient again.');
     }
     assertSession(session);
     const record = { ...fresh, label, recipient, tokenId: quote.tokenId, nonce, hash: null };
-    save(record);
+    saveBeforeSigning(key(record), record, save, assertSigningDeadline);
     let hash;
     try {
       hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] });

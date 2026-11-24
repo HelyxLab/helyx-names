@@ -1676,6 +1676,16 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   for (const file of [...modules, 'registry.local', 'genesis-verification', 'commitment']) {
     copyFileSync(new URL(file + '.js', source), join(folder, file + '.js'));
   }
+  // Inject spent reads into the real signing budget for the exhaustion case.
+  const registration = join(folder, 'registration.js');
+  writeFileSync(registration, readFileSync(registration, 'utf8')
+    .replace('createRecoveryBudget,', 'createRecoveryBudget as makeBudget,') + `
+      function createRecoveryBudget(rpc, chain, options) {
+        const budget = makeBudget(rpc, chain, options);
+        if (options) globalThis.genesisSigningBudgetSetup?.(budget);
+        return budget;
+      }
+    `);
   mkdirSync(join(folder, 'vendor'));
   copyFileSync(new URL('vendor/keccak256.js', source), join(folder, 'vendor', 'keccak256.js'));
   copyFileSync(new URL('primary-name.js', source), join(folder, 'primary-name.js'));
@@ -1816,7 +1826,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   const check = (saved = intent, candidateHash, context = record, attempt = budget()) =>
     recoverOperation(attempt, context, saved, candidateHash);
   async function scenario(name, run) {
-    await t.test(name, async () => {
+    await t.test(name, async sub => {
       globalThis.genesisRecoverySession = session;
       snapshot = setMined();
       calls = [];
@@ -1825,7 +1835,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       storage.clear();
       hook = undefined;
       delayRpc = undefined;
-      await run(t);
+      await run(sub);
     });
   }
 
@@ -2108,6 +2118,239 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.equal(storage.size, 0);
   });
 
+  function signingClock(t) {
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    return {
+      now: () => elapsed,
+      advance(ms) {
+        elapsed += ms;
+        t.mock.timers.tick(ms);
+      }
+    };
+  }
+
+  function observeAuthorization(t, onRead) {
+    const provider = globalThis.genesisRecoverySession.provider;
+    const request = provider.request;
+    let accountChecks = 0;
+    t.mock.method(provider, 'request', function (call) {
+      if (call.method === 'eth_accounts') accountChecks++;
+      return onRead(call.method, accountChecks) ?? request.call(this, call);
+    });
+    return () => accountChecks;
+  }
+
+  async function waitForRead(started, operation) {
+    await Promise.race([started.promise, operation.then(() => assert.fail('Expected preflight read did not start'))]);
+  }
+
+  await scenario('a slow initial signing authorization can succeed within the Genesis deadline', async t => {
+    const clock = signingClock(t);
+    const started = Promise.withResolvers();
+    const accounts = Promise.withResolvers();
+    let prompts = 0;
+    privateWallet(() => { prompts++; return null; });
+    // The operation checks authorization twice when building the initial context.
+    observeAuthorization(t, (method, count) => {
+      if (method !== 'eth_accounts' || count !== 3) return;
+      started.resolve();
+      return accounts.promise;
+    });
+    const submission = api.clearPrimaryName();
+    await waitForRead(started, submission);
+    clock.advance(7000);
+    assert.equal(prompts, 0);
+    accounts.resolve([account]);
+    assert.equal((await submission).state, 'unknown'); // Mock wallet returns no hash.
+    assert.equal(prompts, 1);
+  });
+
+  await scenario('slow paired signing reads succeed and still recheck both checkpoint blocks', async t => {
+    const clock = signingClock(t);
+    const started = Promise.withResolvers();
+    const codeReady = Promise.withResolvers();
+    let codeReads = 0;
+    let prompts = 0;
+    privateWallet(() => { prompts++; return null; });
+    const accountChecks = observeAuthorization(t, () => {});
+    delayRpc = method => {
+      if (accountChecks() !== 3 || method !== 'eth_getCode') return;
+      if (++codeReads === 2) started.resolve();
+      return codeReady.promise;
+    };
+    const submission = api.clearPrimaryName();
+    await waitForRead(started, submission);
+    const firstRecheck = calls.length;
+    clock.advance(7000);
+    codeReady.resolve();
+    assert.equal((await submission).state, 'unknown');
+    assert.equal(prompts, 1);
+    for (const { number } of [included, descendant]) {
+      assert.deepEqual(calls.slice(firstRecheck)
+        .filter(call => call.method === 'eth_getBlockByNumber' && call.params[0] === number)
+        .map(call => call.witness), [false, true]);
+    }
+    assert.equal(accountChecks(), 4);
+  });
+
+  await scenario('combined paired delays and late final wallet authorization cannot prompt after 15 seconds', async t => {
+    const clock = signingClock(t);
+    const started = Promise.withResolvers();
+    const accounts = Promise.withResolvers();
+    let prompts = 0;
+    privateWallet(() => { prompts++; });
+    const accountChecks = observeAuthorization(t, (method, count) => {
+      if (method !== 'eth_accounts' || count !== 4) return;
+      started.resolve();
+      return accounts.promise;
+    });
+    delayRpc = method => {
+      if (accountChecks() === 3 && method === 'eth_getCode') clock.advance(4000);
+    };
+    const submission = api.clearPrimaryName();
+    await waitForRead(started, submission);
+    assert.equal(clock.now(), 8000);
+    const blocked = assert.rejects(submission, /time budget reached|Wallet verification timed out/);
+    clock.advance(6999);
+    assert.equal(prompts, 0);
+    clock.advance(1);
+    await blocked;
+    accounts.resolve([account]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(prompts, 0);
+    assert.equal(storage.size, 0);
+    assert.equal(locks.size, 0);
+  });
+
+  await scenario('a standalone wallet read retains its ten-second limit during Genesis signing', async t => {
+    const clock = signingClock(t);
+    const started = Promise.withResolvers();
+    const accounts = Promise.withResolvers();
+    let prompts = 0;
+    privateWallet(() => { prompts++; });
+    observeAuthorization(t, (method, count) => {
+      if (method !== 'eth_accounts' || count !== 3) return;
+      started.resolve();
+      return accounts.promise;
+    });
+    const submission = api.clearPrimaryName();
+    await waitForRead(started, submission);
+    const blocked = assert.rejects(submission, /Wallet verification timed out \(eth_accounts\)/);
+    clock.advance(10000);
+    await blocked;
+    accounts.resolve([account]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(prompts, 0);
+    assert.equal(storage.size, 0);
+  });
+
+  for (const [method, changed] of [['eth_accounts', [recipient]], ['eth_chainId', '0x7a69']]) {
+    await scenario('a changed ' + method + ' response during delayed final authorization prevents signing', async t => {
+      const clock = signingClock(t);
+      const started = Promise.withResolvers();
+      const response = Promise.withResolvers();
+      let prompts = 0;
+      privateWallet(() => { prompts++; });
+      observeAuthorization(t, (reading, count) => {
+        if (reading !== method || count !== 4) return;
+        started.resolve();
+        return response.promise;
+      });
+      const submission = api.clearPrimaryName();
+      await waitForRead(started, submission);
+      clock.advance(3000);
+      response.resolve(changed);
+      await assert.rejects(submission, /Wallet account or network changed/);
+      assert.equal(prompts, 0);
+      assert.equal(storage.size, 0);
+    });
+  }
+
+  await scenario('the signing attempt stops if the remaining read budget cannot cover the paired rechecks', async t => {
+    let prompts = 0;
+    privateWallet(() => { prompts++; });
+    const accountChecks = observeAuthorization(t, () => {});
+    t.after(() => { delete globalThis.genesisSigningBudgetSetup; });
+    let firstSigningRead;
+    globalThis.genesisSigningBudgetSetup = budget => {
+      firstSigningRead = calls.length;
+      void budget.read(45, () => undefined);
+    };
+    await assert.rejects(api.clearPrimaryName(), /request budget reached/);
+    assert.equal(calls.slice(firstSigningRead).length, 10);
+    assert.equal(accountChecks(), 3, 'the final authorization cannot bypass missing paired rechecks');
+    assert.equal(prompts, 0);
+    assert.equal(storage.size, 0);
+  });
+
+  await scenario('disagreement on a paired signing recheck prevents a prompt after valid earlier reads', async t => {
+    const clock = signingClock(t);
+    let prompts = 0;
+    let descendantReads = 0;
+    privateWallet(() => { prompts++; });
+    const accountChecks = observeAuthorization(t, () => {});
+    hook = (method, [tag], witness, block) => {
+      if (accountChecks() !== 3 || method !== 'eth_getBlockByNumber' || tag !== descendant.number || !witness) return;
+      if (++descendantReads !== 2) return;
+      clock.advance(7000);
+      return { ...block, hash: hashOf('9') };
+    };
+    await assert.rejects(api.clearPrimaryName(), /Genesis RPCs disagree/);
+    assert.equal(prompts, 0);
+    assert.equal(storage.size, 0);
+  });
+
+  await scenario('deadline expiry during persistence removes only the newly saved operation under the lock', async t => {
+    const clock = signingClock(t);
+    let prompts = 0;
+    privateWallet(() => { prompts++; });
+    const key = api.pendingOperationKey('primaryName', record);
+    const otherKey = api.pendingOperationKey('primaryName', { ...record, account: recipient });
+    storage.set(otherKey, 'another account’s record');
+    const save = localStorage.setItem;
+    t.mock.method(localStorage, 'setItem', (savedKey, value) => {
+      save(savedKey, value);
+      clock.advance(15000);
+    });
+    const remove = localStorage.removeItem;
+    t.mock.method(localStorage, 'removeItem', removedKey => {
+      assert.equal(removedKey, key);
+      assert.equal(locks.size, 1);
+      remove(removedKey);
+    });
+    await assert.rejects(api.clearPrimaryName(), /time budget reached/);
+    assert.equal(prompts, 0);
+    assert.equal(storage.has(key), false);
+    assert.equal(storage.get(otherKey), 'another account’s record');
+  });
+
+  await scenario('pre-submission rollback retains a record changed during persistence', async t => {
+    const clock = signingClock(t);
+    privateWallet(() => assert.fail('Expired preflight reached the wallet'));
+    let changed;
+    t.mock.method(localStorage, 'setItem', (key, value) => {
+      changed = JSON.stringify({ ...JSON.parse(value), hash: originalHash });
+      storage.set(key, changed);
+      clock.advance(15000);
+    });
+    await assert.rejects(api.clearPrimaryName(), /time budget reached/);
+    assert.equal(storage.get(api.pendingOperationKey('primaryName', record)), changed);
+  });
+
+  await scenario('storage failure during rollback leaves the pending record in place', async t => {
+    const clock = signingClock(t);
+    privateWallet(() => assert.fail('Expired preflight reached the wallet'));
+    t.mock.method(localStorage, 'setItem', (key, value) => {
+      storage.set(key, value);
+      clock.advance(15000);
+    });
+    t.mock.method(localStorage, 'removeItem', () => { throw new Error('Storage unavailable'); });
+    await assert.rejects(api.clearPrimaryName(), /time budget reached/);
+    assert.equal(JSON.parse(storage.get(api.pendingOperationKey('primaryName', record))).hash, null);
+  });
+
   for (const [name, operation, prepare, submit, selector] of [
     ['Commit', 'registration', null, () => api.submitCommitment(params), 'commit(bytes32)'],
     ['Renewal', 'renewal', () => api.quoteRenewal(params), api.submitRenewal, 'renew(string,uint256,uint256)'],
@@ -2117,11 +2360,13 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     ['Set Primary Name', 'primaryName', null, () => api.setPrimaryName(params.label), 'setPrimaryName(string)'],
     ['Clear Primary Name', 'primaryName', null, () => api.clearPrimaryName(), 'clearPrimaryName()']
   ]) {
-    await scenario('private Genesis signing persists the ' + name + ' intent', async () => {
+    await scenario('private Genesis signing preserves the ' + name + ' intent after an ambiguous wallet response', async t => {
+      const clock = signingClock(t);
       const prompts = [];
       const key = api.pendingOperationKey(operation, record);
       privateWallet(tx => {
         prompts.push({ tx, saved: JSON.parse(storage.get(key)), locked: locks.size });
+        clock.advance(15000);
         throw new Error('Wallet transport interrupted');
       });
       const quote = await prepare?.();
@@ -2151,6 +2396,26 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       }
     });
   }
+
+  await scenario('Commit restores its prepared record and secret when the deadline expires before submission', async t => {
+    const clock = signingClock(t);
+    privateWallet(() => assert.fail('Expired preflight reached the wallet'));
+    const key = api.pendingOperationKey('registration', record);
+    let prepared;
+    t.mock.method(localStorage, 'setItem', (savedKey, value) => {
+      const state = JSON.parse(value).commitState;
+      if (!prepared && state === 'prepared') {
+        prepared = '\n' + value + '\n';
+        storage.set(savedKey, prepared);
+        return;
+      }
+      storage.set(savedKey, value);
+      if (state === 'requesting') clock.advance(15000);
+    });
+    await assert.rejects(api.submitCommitment(params), /time budget reached/);
+    assert.ok(JSON.parse(prepared).secret);
+    assert.equal(storage.get(key), prepared);
+  });
 
   await scenario('a Genesis hash returned after a wallet change stays with the original account and waits for paired recovery', async () => {
     privateWallet(() => {
@@ -2313,11 +2578,31 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.ok(!calls.some(call => call.method === 'eth_getTransactionReceipt'));
   });
 
-  await scenario('private Genesis Reveal uses the verified commitment and never sends secret calldata to either RPC', async () => {
+  await scenario('Reveal restores the exact verified commitment record when signing expires after persistence', async t => {
     const commitment = commitRecord({ age: -600n });
+    privateWallet(() => assert.fail('Expired preflight reached the wallet'), { keepHistory: true });
+    const quote = await api.quoteRegistration();
+    const previous = '\n' + storage.get(registrationKey) + '\n';
+    assert.ok(JSON.parse(previous).commitHistory);
+    storage.set(registrationKey, previous);
+    const clock = signingClock(t);
+    t.mock.method(localStorage, 'setItem', (key, value) => {
+      storage.set(key, value);
+      if (JSON.parse(value).reveal?.state === 'requesting') clock.advance(15000);
+    });
+    await assert.rejects(api.completeRegistration(quote), /time budget reached/);
+    assert.equal(storage.get(registrationKey), previous);
+    assert.equal(JSON.parse(previous).secret, commitment.secret);
+    assert.equal((await api.checkPendingCommitment()).state, 'committed');
+  });
+
+  await scenario('private Genesis Reveal uses the verified commitment and never sends secret calldata to either RPC', async t => {
+    const commitment = commitRecord({ age: -600n });
+    const clock = signingClock(t);
     const prompts = [];
     privateWallet(tx => {
       prompts.push({ tx, saved: JSON.parse(storage.get(registrationKey)) });
+      clock.advance(15000);
       throw new Error('Wallet transport interrupted');
     }, { keepHistory: true });
     const quote = await api.quoteRegistration();
