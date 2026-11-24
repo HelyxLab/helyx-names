@@ -62,6 +62,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 - [Developer guide](developers.html)
 - [About Helyx Names](about.html)
 - [Legal & Transparency](legal.html)
+- [Security policy](SECURITY.md)
 
 ## License
 

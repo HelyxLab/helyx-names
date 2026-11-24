@@ -15,7 +15,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchInput = document.getElementById('search-input');
   const searchStatus = document.getElementById('search-status');
   const searchResultArea = document.getElementById('search-result-area');
-  const suggestionPills = document.querySelectorAll('.pill-suggestion');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
   const local = walletNetworkMode === 'local';
@@ -55,7 +54,6 @@ document.addEventListener('DOMContentLoaded', () => {
     searchInput.disabled = true;
     searchForm.querySelector('[type="submit"]').disabled = true;
     searchForm.addEventListener('submit', event => event.preventDefault());
-    suggestionPills.forEach(pill => { pill.disabled = true; });
 
     const card = element('div', 'search-result-card', '');
     const title = element('h2', 'result-name', 'Genesis L1 · Read-only');
@@ -1344,12 +1342,6 @@ document.addEventListener('DOMContentLoaded', () => {
       searchResultArea.removeAttribute('aria-busy');
       searchInput.removeAttribute('aria-invalid');
       resultCard('', searchPrompt);
-    });
-    suggestionPills.forEach(pill => {
-      pill.addEventListener('click', () => {
-        searchInput.value = pill.getAttribute('data-name');
-        search();
-      });
     });
     window.addEventListener('popstate', restoreSearch);
     restoreSearch();

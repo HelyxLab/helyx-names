@@ -1,4 +1,4 @@
-// Read-only local registry access. Serve as an ES module over HTTP.
+// Read-only GL1Names registry access.
 const UINT256_MAX = (1n << 256n) - 1n;
 const ZERO_ADDRESS = '0x' + '0'.repeat(40);
 const NONEXISTENT_TOKEN = '0x7e273289';
@@ -87,7 +87,7 @@ export function registryAbiUrl(abiVersion = '5.0') {
 }
 
 /**
- * Required configuration: address of a locally deployed GL1Names.
+ * Required configuration: address of a deployed GL1Names registry.
  * Methods accept bare labels, matching Solidity. ownerOf returns null only for
  * ERC721NonexistentToken; resolve preserves the zero address returned on-chain.
  * Select abiVersion '5.1' for a matching deployment with reverseResolve(address).
