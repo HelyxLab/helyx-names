@@ -38,6 +38,12 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local Anvil chain and a registry matching [the local configuration](src/js/registry.local.js). Use a disposable development wallet. Keep the local chain and configuration separate from Genesis L1.
 
+## Validation
+
+The latest recorded validation includes 391 passing JavaScript tests and 83 passing Solidity tests. Private mainnet operations and browser-based read-only lookups have also been tested.
+
+Automated tests and private mainnet validation do not constitute an independent security audit. See the [validation record and remaining release requirements](contracts/README.md#mainnet-validation--2026-11-24).
+
 ## Roadmap
 
 | Milestone | Status | Scope |
@@ -46,8 +52,8 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 | M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
 | M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
 | M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
-| M5 · Deployed registry validation | In progress | M5.1 verifies read-only lookup. M5.3 adds an opt-in [private mainnet test configuration](contracts/README.md#m53-private-mainnet-testing). M5.4 and M5.5 completed live registration and management tests. M5.6 security validation and M5.7 SDK validation remain in progress. |
-| M6 · Release readiness | Pending | Review deployment evidence, publish verified integration details, and obtain explicit approval for production write activation. |
+| M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
+| M6 · Release readiness | In progress | Transaction feedback, RPC optimization, social links, documentation, public hosting validation, and explicit production write approval. |
 | M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
 
 ## Documentation

@@ -42,7 +42,7 @@ The suite includes unit, fuzz, and invariant tests. The [root README](../README.
 
 FirstTensor and Vicky agreed on the chain ID, creation transaction, successful receipt, ordered logs, canonical block, and linked descendant. Both providers confirmed the approved runtime fingerprint, administrator, namespace, annual prices of 100,000 / 20,000 / 750 / 150 / 15 L1 for one / two / three / four / five or more characters, and a zero `shortNamesReleaseAt()` at both deployment and a later shared block. One- and two-character names remain reserved.
 
-For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` files, then set `walletNetworkMode` to `'production'` in the staged copy of [`src/js/registry.local.js`](../src/js/registry.local.js). Serve the staged directory over HTTPS or localhost. The repository checkout defaults to Local Anvil. Production search uses FirstTensor and validates the chain ID and the registry's ABI 5.1 runtime fingerprint with block-hash-pinned reads. The resolver SDK accepts a compatible Genesis L1 RPC for forward and reverse lookups.
+For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` files, then set `walletNetworkMode` to `'production'` in the staged copy of [`src/js/registry.local.js`](../src/js/registry.local.js). Serve the staged directory over HTTPS or localhost. The repository checkout defaults to Local Anvil. Production search uses Vicky and validates the chain ID and the registry's ABI 5.1 runtime fingerprint with block-hash-pinned reads. The resolver SDK accepts a compatible Genesis L1 RPC for forward and reverse lookups.
 
 Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Production writes remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
@@ -103,13 +103,15 @@ The first Commit exposed a recovery timeout under real RPC latency. Commit `7990
 
 FirstTensor and Vicky agreed on final name ownership, forward resolution, expiry, and primary-name state. The administrator withdrawal recovered 45 L1 in registration and renewal payments. Subsequent checks confirmed a zero registry balance, preserved resolution, unchanged runtime fingerprint, the expected administrator, and no pending ownership transfer.
 
-The latest reported automated validation includes 369 passing JavaScript tests and 83 passing Solidity tests.
+Subsequent security and SDK validation introduced additional regression tests and corrective changes. The resolver SDK was tested against FirstTensor and Vicky using Node.js and a local browser origin.
+
+The latest recorded automated validation includes 391 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Integrated read-only browser validation was completed, and transaction feedback and automatic primary-name refresh were refined during M6. The latest transaction-related changes have not been fully retested with real wallet submissions.
 
 ### Remaining release requirements
 
-- Complete the remaining security and SDK validation.
-- Improve intermediate confirmation messages and automatic status updates.
-- Validate CORS and RPC behavior from the intended public frontend origin.
+- Validate CORS and RPC behavior from the intended public HTTPS frontend origin.
+- Validate the latest transaction and recovery changes with real wallets under separate authorization.
+- Review and explicitly accept the known unresolved hashless commitment limitation before enabling public writes.
 - Retain fail-closed recovery behavior and explicit production write approval.
 
 Successful private mainnet tests do not constitute an independent security audit or cryptographically authenticated consensus finality. Live rejection, replacement, cancellation, and deliberately induced provider conflicts have not been established by this validation record.
