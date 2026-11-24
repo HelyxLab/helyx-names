@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareGenesisRpc } from '../src/js/genesis-verification.js';
+import { compareGenesisRpc, compareGenesisSettlement } from '../src/js/genesis-verification.js';
 
 const hash = digit => '0x' + digit.repeat(64);
 const address = digit => '0x' + digit.repeat(40);
@@ -36,7 +36,7 @@ function mock(results) {
       assert.ok(signal instanceof AbortSignal);
       calls.push([method, params, signal]);
       const result = results[method];
-      return typeof result === 'function' ? result() : result;
+      return typeof result === 'function' ? result(params) : result;
     }
   };
 }
@@ -224,4 +224,146 @@ test('requires a pinned height, valid hash and bounded timeout before issuing re
     await assert.rejects(compareGenesisRpc({ ...options, ...invalid }));
   }
   assert.deepEqual(endpoint.calls, []);
+});
+
+const childHeight = '0x31';
+function settlementFixture() {
+  const results = fixture();
+  const included = results.eth_getBlockByNumber;
+  const descendant = { number: childHeight, hash: hash('c'), parentHash: blockHash, timestamp: '0xff', transactions: [] };
+  Object.assign(results.eth_getTransactionByHash, { chainId: '0x1d', nonce: '0x3', input: '0x1234', value: '0x10' });
+  results.eth_getTransactionReceipt.gasUsed = '0x5208';
+  results.eth_getBlockByNumber = ([number]) => {
+    assert.ok([height, childHeight].includes(number));
+    return number === height ? included : descendant;
+  };
+  return { results, included, descendant };
+}
+
+function recoveryBudget(limit = 16) {
+  return {
+    charged: 0,
+    async read(count, action) {
+      assert.equal(count, 1);
+      if (this.charged + count > limit) throw new Error('Recovery budget reached.');
+      this.charged += count;
+      return action();
+    }
+  };
+}
+
+function settle(left, right, options = {}) {
+  return compareGenesisSettlement({ clients: [mock(left.results).read, mock(right.results).read],
+    height, transactionHash: txHash, budget: recoveryBudget(), ...options });
+}
+
+test('settlement compares both numbered blocks again within one supplied budget', async () => {
+  const left = mock(settlementFixture().results);
+  const right = mock(settlementFixture().results);
+  const budget = recoveryBudget();
+  const result = await settle(settlementFixture(), settlementFixture(), { clients: [left.read, right.read], budget });
+  assert.equal(result.status, 'agreement');
+  assert.deepEqual(result.providers[0], result.providers[1]);
+  assert.equal(result.providers[0].descendant.parentHash, blockHash);
+  assert.equal(result.providers[0].transaction.input, '0x1234');
+  for (const provider of [left, right]) {
+    assert.deepEqual(provider.calls.filter(([method]) => method === 'eth_getBlockByNumber').map(([, params]) => params),
+      [[height, false], [childHeight, false], [height, false], [childHeight, false]]);
+    assert.ok(provider.calls.every(([, , signal]) => signal === left.calls[0][2]));
+  }
+  assert.equal(budget.charged, 16);
+  await assert.rejects(settle(settlementFixture(), settlementFixture(), { clients: [left.read, left.read] }), /distinct/);
+  await assert.rejects(settle(settlementFixture(), settlementFixture(), { budget: undefined }), /shared recovery budget/);
+});
+
+test('agreement on a revert preserves the reverted receipt status', async () => {
+  const left = settlementFixture();
+  const right = settlementFixture();
+  for (const { results } of [left, right]) {
+    Object.assign(results.eth_getTransactionReceipt, { status: '0x0', logs: [] });
+  }
+  const result = await settle(left, right);
+  assert.equal(result.status, 'agreement');
+  assert.equal(result.providers[0].receipt.status, '0x0');
+});
+
+test('settlement preserves conflicting, lagging, and incomplete outcomes', async t => {
+  for (const [label, change, status, reason] of [
+    ['wrong RPC chain', r => { r.results.eth_chainId = '0x1'; }, 'disagreement', 'wrong-chain'],
+    ['wrong transaction chain', r => { r.results.eth_getTransactionByHash.chainId = '0x1'; }, 'disagreement', 'wrong-transaction-chain'],
+    ['sender', r => {
+      r.results.eth_getTransactionByHash.from = r.results.eth_getTransactionReceipt.from = address('c');
+    }, 'disagreement', 'transaction-mismatch'],
+    ['destination', r => {
+      r.results.eth_getTransactionByHash.to = r.results.eth_getTransactionReceipt.to = address('c');
+    }, 'disagreement', 'transaction-mismatch'],
+    ...Object.entries({ nonce: '0x4', input: '0xab', value: '0x11' }).map(([field, value]) =>
+      [field, r => { r.results.eth_getTransactionByHash[field] = value; }, 'disagreement', 'transaction-mismatch']),
+    ['missing input', r => { delete r.results.eth_getTransactionByHash.input; }, 'inconclusive', 'malformed-data'],
+    ['reverted receipt', r => {
+      Object.assign(r.results.eth_getTransactionReceipt, { status: '0x0', logs: [] });
+    }, 'disagreement', 'receipt-mismatch'],
+    ['log payload', r => { r.results.eth_getTransactionReceipt.logs[0].data = '0xbeef'; }, 'disagreement', 'receipt-mismatch'],
+    ['missing descendant', r => {
+      r.results.eth_getBlockByNumber = ([number]) => number === height ? r.included : null;
+    }, 'inconclusive', 'missing-data'],
+    ['unlinked descendant', r => { r.descendant.parentHash = hash('4'); }, 'disagreement', 'unlinked-descendant'],
+    ['different descendant', r => { r.descendant.hash = hash('4'); }, 'disagreement', 'descendant-mismatch'],
+    ['head at receipt block', r => { r.results.eth_blockNumber = height; }, 'lag', 'head-below-descendant'],
+    ['pruned receipt', r => {
+      r.results.eth_getTransactionReceipt = () => { throw new Error('State has been pruned'); };
+    }, 'unavailable', 'rpc-error'],
+    ['unavailable endpoint', r => {
+      r.results.eth_chainId = () => { throw new Error('Endpoint unreachable'); };
+    }, 'unavailable', 'rpc-error']
+  ]) {
+    await t.test(label, async () => {
+      const right = settlementFixture();
+      change(right);
+      const result = await settle(settlementFixture(), right);
+      assert.equal(result.status, status);
+      assert.equal(result.reason, reason);
+    });
+  }
+});
+
+test('settlement rejects either numbered block changing on recheck', async t => {
+  for (const changedHeight of [height, childHeight]) {
+    await t.test(changedHeight, async () => {
+      const right = settlementFixture();
+      const read = right.results.eth_getBlockByNumber;
+      let reads = 0;
+      right.results.eth_getBlockByNumber = params => {
+        const block = read(params);
+        return params[0] === changedHeight && ++reads === 2 ? { ...block, hash: hash('4') } : block;
+      };
+      const result = await settle(settlementFixture(), right);
+      assert.equal(result.status, 'disagreement');
+      assert.equal(result.reason, 'changed-block');
+    });
+  }
+});
+
+test('shared budget exhaustion during the last recheck prevents settlement', async () => {
+  const budget = recoveryBudget(15);
+  const result = await settle(settlementFixture(), settlementFixture(), { budget });
+  assert.equal(result.status, 'unavailable');
+  assert.equal(budget.charged, 15);
+});
+
+test('the settlement deadline includes descendant and recheck reads', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const right = settlementFixture();
+  const read = right.results.eth_getBlockByNumber;
+  let childReads = 0;
+  right.results.eth_getBlockByNumber = params =>
+    params[0] === childHeight && ++childReads === 2 ? new Promise(() => {}) : read(params);
+  const budget = recoveryBudget();
+  const pending = settle(settlementFixture(), right, { budget, timeoutMs: 20 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(budget.charged, 16);
+  t.mock.timers.tick(20);
+  const result = await pending;
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'timeout');
 });

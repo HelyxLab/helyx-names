@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { checkGenesisConnection, genesisRegistry } from '../src/js/registry.production.js';
+import { checkGenesisConnection, genesisRegistry, readGenesisSettlementEvidence } from '../src/js/registry.production.js';
 
 const src = new URL('../src/js/', import.meta.url);
 const [primary, firstFallback, secondFallback] = [
@@ -263,5 +263,54 @@ test('production mode rejects every write entry point before contacting even an 
   ]) {
     const api = await import(pathToFileURL(join(folder, file + '.js')).href);
     await assert.rejects(api[method]({}), /Genesis L1 writes are disabled/);
+  }
+});
+
+test('settlement uses only the fixed FirstTensor and Vicky pair', async t => {
+  const height = '0x20';
+  const transactionHash = '0x' + '1'.repeat(64);
+  const blockHash = '0x' + '2'.repeat(64);
+  const block = { number: height, hash: blockHash, parentHash: '0x' + '3'.repeat(64),
+    timestamp: '0x1', transactions: [transactionHash] };
+  const descendant = { number: '0x21', hash: '0x' + '4'.repeat(64), parentHash: blockHash,
+    timestamp: '0x2', transactions: [] };
+  const location = { blockHash, blockNumber: height, transactionIndex: '0x0',
+    from: '0x' + '1'.repeat(40), to: '0x' + '2'.repeat(40) };
+  const results = {
+    eth_chainId: '0x1d',
+    eth_blockNumber: descendant.number,
+    eth_getTransactionByHash: { ...location, hash: transactionHash, chainId: '0x1d', nonce: '0x0', input: '0x', value: '0x0' },
+    eth_getTransactionReceipt: { ...location, transactionHash, status: '0x1', gasUsed: '0x5208', contractAddress: null, logs: [] }
+  };
+
+  for (const [scenario, expected] of [['healthy', 'agreement'], ['conflict', 'disagreement'], ['outage', 'unavailable']]) {
+    await t.test(scenario, async t => {
+      const calls = [];
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const { id, method, params } = JSON.parse(options.body);
+        calls.push(url.href);
+        assert.equal(options.method, 'POST');
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'error');
+        assert.ok(options.signal instanceof AbortSignal);
+        assert.ok([primary, firstFallback].includes(url.href));
+        if (url.href === firstFallback && method === 'eth_chainId' && scenario === 'outage') {
+          return { ok: false, status: 503 };
+        }
+        if (method === 'eth_getBlockByNumber') {
+          if (params[0] === height && url.href === firstFallback && scenario === 'conflict') {
+            return rpcReply(id, { ...block, hash: descendant.hash });
+          }
+          return rpcReply(id, params[0] === height ? block : descendant);
+        }
+        return rpcReply(id, results[method]);
+      });
+      let charged = 0;
+      const budget = { read(count, action) { charged += count; return action(); } };
+      const result = await readGenesisSettlementEvidence({ height, transactionHash, budget });
+      assert.equal(result.status, expected);
+      assert.deepEqual(new Set(calls), new Set([primary, firstFallback]));
+      assert.equal(charged, calls.length);
+    });
   }
 });

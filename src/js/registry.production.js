@@ -6,20 +6,21 @@ export const genesisRegistry = Object.freeze({
   deployment: null
 });
 
-const fallbackRpcUrls = ['https://evm.vicky.gl1infra.online', 'https://rpc.genesisl1.org'];
+const vickyRpcUrl = 'https://evm.vicky.gl1infra.online';
+const fallbackRpcUrls = [vickyRpcUrl, 'https://rpc.genesisl1.org'];
 const unavailable = 'Genesis L1 RPC is unavailable.';
 const timedOut = 'Genesis L1 RPC check timed out.';
 
 class GenesisRpcUnavailableError extends Error {}
 
-async function readQuantity(endpoint, method, id, signal) {
+async function readRpc(endpoint, method, params, id, signal) {
   let response, payload;
   try {
     signal.throwIfAborted();
     response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [] }),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       credentials: 'omit',
       redirect: 'error',
       signal
@@ -39,10 +40,28 @@ async function readQuantity(endpoint, method, id, signal) {
     throw new GenesisRpcUnavailableError(unavailable);
   }
   if (payload?.jsonrpc !== '2.0' || payload.id !== id || payload.error
-    || typeof payload.result !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(payload.result)) {
+    || !Object.hasOwn(payload, 'result')) {
     throw new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
   }
-  return BigInt(payload.result);
+  return payload.result;
+}
+
+async function readQuantity(endpoint, method, id, signal) {
+  const result = await readRpc(endpoint, method, [], id, signal);
+  if (typeof result !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(result)) {
+    throw new Error('Genesis L1 RPC returned an invalid ' + method + ' response.');
+  }
+  return BigInt(result);
+}
+
+export async function readGenesisSettlementEvidence({ height, transactionHash, budget, timeoutMs }) {
+  const { compareGenesisSettlement } = await import('./genesis-verification.js');
+  const clients = [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {
+    const endpoint = new URL(url);
+    let id = 0;
+    return (method, params, { signal }) => readRpc(endpoint, method, params, ++id, signal);
+  });
+  return compareGenesisSettlement({ clients, height, transactionHash, budget, timeoutMs });
 }
 
 export async function checkGenesisConnection({ rpcUrl, signal } = {}) {
