@@ -4,7 +4,7 @@
 
 Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
 
-**Status:** Pre-launch. Genesis L1 writes are disabled, and the production registry is unconfigured. The mainnet deployment address and release information will be published after verification.
+**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Production mode supports read-only lookup. Registration and name management remain disabled.
 
 ## MVP
 
@@ -21,7 +21,7 @@ For Genesis, the settlement policy requires agreement between FirstTensor and Vi
 
 ## Developer integration
 
-Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply a verified GL1Names 5.1 deployment and a Genesis L1 RPC that supports block-hash-pinned reads. See the [developer guide](developers.html) for the module layout, usage examples, and browser CORS requirements.
+Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply the registry address and a Genesis L1 RPC that supports block-hash-pinned reads. See the [developer guide](developers.html) for the module layout, usage examples, and browser CORS requirements.
 
 ## Local development
 
@@ -42,9 +42,9 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 | --- | --- | --- |
 | M1 · MVP and compatibility | Complete | Local registry and wallet validation, SDK, and read-only Genesis L1 compatibility review. |
 | M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
-| M3 · Deployment preparation | Next | Rehearse the approved build, signer, constructor settings, fees, and wallet flow. Validate live RPC reads and browser CORS from the intended origin. |
-| M4 · Deployment and verification | Pending | Obtain authorization, then verify and record the creation receipt, address, runtime fingerprint, administrator, and registry settings. |
-| M5 · Deployed registry validation | Pending | Validate live reads, the paired settlement path, recovery, and browser workflows against the verified deployment. |
+| M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
+| M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
+| M5 · Deployed registry validation | In progress | M5.1 configures and verifies read-only lookup. Browser validation from the intended origin and live operation settlement and recovery remain pending. |
 | M6 · Release readiness | Pending | Review deployment evidence, publish verified integration details, and obtain explicit approval for production write activation. |
 | M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
 

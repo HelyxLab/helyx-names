@@ -32,7 +32,7 @@
 
   <main class="container about-content">
     <h1 class="hero-title">Developers</h1>
-    <p>Use the Helyx Names SDK to look up a .gl1 name’s EVM address or an address’s primary .gl1 name. The SDK is ready for integration. Mainnet resolution is unavailable until a GL1Names deployment is published.</p>
+    <p>Use the Helyx Names SDK to look up a .gl1 name’s EVM address or an address’s primary .gl1 name on Genesis L1. The frontend currently supports read-only lookup on mainnet.</p>
 
     <section class="about-section" aria-labelledby="configuration">
       <h2 id="configuration" class="section-title">Network and configuration</h2>
@@ -40,6 +40,7 @@
         <dt>Network</dt><dd>Genesis L1 EVM</dd>
         <dt>Chain ID</dt><dd>29</dd>
         <dt>Namespace</dt><dd><code>.gl1</code></dd>
+        <dt>GL1Names 5.1</dt><dd class="registry-address"><code>0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF</code></dd>
       </dl>
       <p class="registry-address">Keep <code>src/js/resolver-sdk.js</code>, <code>src/js/registry.js</code>, and <code>src/js/abi/GL1Names.v5.1.json</code> in their repository layout. Import the SDK from a browser ES module served over HTTPS or localhost, or from an ES module on Node.js 22 or later. Supply the address of the verified GL1Names 5.1 deployment and a Genesis L1 RPC URL that supports block-hash-pinned reads. Browser requests also need CORS access from your site. A compatible <code>provider</code> with <code>request({ method, params })</code> can be supplied in place of <code>rpcUrl</code>.</p>
     </section>

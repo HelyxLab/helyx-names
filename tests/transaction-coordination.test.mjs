@@ -469,7 +469,7 @@ test('Genesis recovery isolates deployment records while locking the entire chai
     }
     const deployment = deploymentTxHash && { address: contract, deploymentTxHash, runtimeCodeSha256: abi.runtimeCodeSha256 };
     writeFileSync(join(path, 'registry.production.js'),
-      readFileSync(new URL('registry.production.js', src), 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify(deployment)));
+      readFileSync(new URL('registry.production.js', src), 'utf8').replace(/^  deployment$/m, '  deployment: ' + JSON.stringify(deployment)));
     return import(pathToFileURL(join(path, 'transaction-coordination.js')).href);
   }
   const first = await load('first', genesis.deploymentTxHash);

@@ -1646,7 +1646,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   mkdirSync(join(folder, 'vendor'));
   copyFileSync(new URL('vendor/keccak256.js', source), join(folder, 'vendor', 'keccak256.js'));
   writeFileSync(join(folder, 'registry.production.js'),
-    readFileSync(new URL('registry.production.js', source), 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify(deployment)));
+    readFileSync(new URL('registry.production.js', source), 'utf8').replace(/^  deployment$/m, '  deployment: ' + JSON.stringify(deployment)));
   writeFileSync(join(folder, 'wallet.js'), 'export const getWalletSession = () => globalThis.genesisRecoverySession;');
   t.after(() => { delete globalThis.genesisRecoverySession; });
   const { recoverOperation, recoverTransaction, recheckRecovery } = await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);

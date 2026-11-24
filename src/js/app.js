@@ -18,20 +18,35 @@ document.addEventListener('DOMContentLoaded', () => {
   const suggestionPills = document.querySelectorAll('.pill-suggestion');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
+  const readOnly = walletNetworkMode !== 'local';
+  const networkName = readOnly ? 'Genesis L1' : 'Local Anvil';
+  const deployment = readOnly ? genesisRegistry.deployment : localRegistry;
+  const searchPrompt = readOnly
+    ? 'Search .gl1 names on Genesis L1. Registration and name management are disabled.'
+    : 'Submit a name to read the local registry.';
+  const zeroAddress = '0x' + '0'.repeat(40);
+  const managementForms = new Map();
+  let updateRegistrationControls = () => {};
+  let searchVersion = 0;
+  let renderedLabel = '';
   bindMobileNavigation();
 
-  if (walletNetworkMode !== 'local') {
+  if (readOnly) {
+    document.getElementById('my-names-network').textContent = networkName;
+    document.getElementById('my-names-status').textContent = deployment
+      ? 'Wallet name management is disabled on Genesis L1.' : 'Registry not deployed.';
+    document.getElementById('my-names-load').disabled = true;
+    document.getElementById('my-names-continue').hidden = true;
+    if (deployment) {
+      searchInput.placeholder = 'Search for a .gl1 name';
+      bindSearch();
+      return;
+    }
+
     searchInput.disabled = true;
     searchForm.querySelector('[type="submit"]').disabled = true;
     searchForm.addEventListener('submit', event => event.preventDefault());
     suggestionPills.forEach(pill => { pill.disabled = true; });
-
-    const registryStatus = genesisRegistry.deployment === null
-      ? 'Registry not deployed.' : 'Registry reads require a verified Genesis L1 deployment.';
-    document.getElementById('my-names-network').textContent = 'Genesis L1';
-    document.getElementById('my-names-status').textContent = registryStatus;
-    document.getElementById('my-names-load').disabled = true;
-    document.getElementById('my-names-continue').hidden = true;
 
     const card = element('div', 'search-result-card', '');
     const title = element('h2', 'result-name', 'Genesis L1 · Read-only');
@@ -53,15 +68,13 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     check.addEventListener('click', checkConnection);
-    card.append(title, element('p', 'demo-disclaimer-banner', registryStatus), status, check);
+    card.append(title, element('p', 'demo-disclaimer-banner', 'Registry not deployed.'), status, check);
     searchResultArea.replaceChildren(card);
     checkConnection();
     return;
   }
 
-  const zeroAddress = '0x' + '0'.repeat(40);
   let refreshPrimaryName = () => {};
-  let searchVersion = 0;
   let commitBusy = false;
   let hashVerificationBusy = false;
   let commitStatusVersion = 0;
@@ -71,18 +84,15 @@ document.addEventListener('DOMContentLoaded', () => {
   let countdownTimer = null;
   let countdownAnchor = null;
   let lastProgress = null;
-  let updateRegistrationControls = () => {};
   let addressBusy = false;
   let addressPending = false;
   let addressTimer = null;
   let addressVersion = 0;
   let addressControls = null;
-  let renderedLabel = '';
   let transferTimer;
   let transferVersion = 0;
   let transferBusy = false;
   let transferPending = false;
-  const managementForms = new Map();
 
   function bindManagementForm(action, form, focusTarget, cancel, onOpen = () => {}, onClose = () => {}) {
     const entry = { action, form, onClose };
@@ -728,13 +738,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
     header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
-    header.append(element('span', 'status-badge', 'Local Anvil'));
+    header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only' : networkName));
     card.append(header);
     card.append(element('p', 'demo-disclaimer-banner', message));
     const footer = element('div', 'result-card-footer', '');
-    footer.append(element('span', 'result-meta-note', 'Local Anvil · Chain ID 31337'));
+    footer.append(element('span', 'result-meta-note',
+      networkName + ' · Chain ID ' + (readOnly ? genesisRegistry.chainId : '31337')));
     footer.append(element('span', 'result-meta-note registry-address',
-      'Contract: ' + (localRegistry.address || 'not configured')));
+      'Contract: ' + (deployment?.address || 'not configured')));
     card.append(footer);
     searchResultArea.replaceChildren(card);
     searchResultArea.style.display = 'block';
@@ -782,10 +793,10 @@ document.addEventListener('DOMContentLoaded', () => {
     searchStatus.textContent = label + '.gl1. ' + availability + '.';
     // Match GL1Names.GRACE_PERIOD. The exact final grace timestamp is still renewable.
     const graceEnd = state.expiry + 30n * 86400n;
-    const card = resultCard(label, availability + ' · Read from the local registry');
+    const card = resultCard(label, availability + (readOnly ? ' · Read from Genesis L1' : ' · Read from the local registry'));
     const rows = element('div', 'address-mappings', '');
     const fields = [
-      ...(state.available ? [] : [['Annual price', formatL1(state.price)]]),
+      ...(state.available && !readOnly ? [] : [['Annual price', formatL1(state.price)]]),
       [state.available && state.owner ? 'Previous owner' : 'Owner', state.owner || 'No token exists'],
       ['EVM resolution', state.resolved === zeroAddress ? 'No active EVM resolution (zero address)' : state.resolved],
       ['Expiry', state.owner === null ? 'No registration' : formatDate(state.expiry)],
@@ -818,6 +829,7 @@ document.addEventListener('DOMContentLoaded', () => {
       rows.append(row);
     }
     card.insertBefore(rows, card.lastElementChild);
+    if (readOnly) return;
     const wallet = getWalletSession();
     if (!expired && state.owner && wallet.chainId === '0x7a69'
       && wallet.account?.toLowerCase() === state.owner.toLowerCase()) {
@@ -1253,18 +1265,26 @@ document.addEventListener('DOMContentLoaded', () => {
         window.history[historyMode === 'replace' ? 'replaceState' : 'pushState'](null, '', url.href);
       }
     }
-    resultCard(label, 'Reading the local registry…');
+    resultCard(label, readOnly ? 'Reading the Genesis L1 registry…' : 'Reading the local registry…');
     searchStatus.textContent = 'Searching for ' + label + '.gl1.';
     searchResultArea.setAttribute('aria-busy', 'true');
     try {
-      validateLocalConfig();
-      const registry = await createRegistry({
+      if (!readOnly) validateLocalConfig();
+      const registry = await createRegistry(readOnly ? {
+        address: deployment.address,
+        rpcUrl: genesisRegistry.rpcUrl,
+        expectedChainId: genesisRegistry.chainId,
+        abiVersion: '5.1'
+      } : {
         address: localRegistry.address,
         rpcUrl: localRegistry.rpcUrl,
         expectedChainId: 31337n,
         abiVersion: localRegistry.abiVersion
       });
       const snapshot = await registry.snapshot();
+      if (readOnly && snapshot.blockNumber < deployment.blockNumber) {
+        throw new Error('The current RPC block precedes the registry deployment.');
+      }
       if (await isShortNameReserved(snapshot, label)) {
         if (version !== searchVersion) return;
         renderedLabel = label;
@@ -1283,34 +1303,36 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version !== searchVersion) return;
       // Adapter errors contain controlled messages, never raw RPC/provider messages.
-      resultCard(label, 'Local registry unavailable. ' + error.message
-        + ' Check Anvil and the configured deployment address, then retry.');
-      searchStatus.textContent = 'Search failed. The local registry is unavailable.';
+      resultCard(label, (readOnly ? 'Genesis L1 registry unavailable. ' : 'Local registry unavailable. ') + error.message
+        + (readOnly ? ' Try again later.' : ' Check Anvil and the configured deployment address, then retry.'));
+      searchStatus.textContent = readOnly ? 'Search failed. The Genesis L1 registry is unavailable.'
+        : 'Search failed. The local registry is unavailable.';
     } finally {
       if (version === searchVersion) searchResultArea.removeAttribute('aria-busy');
     }
   }
 
-  searchForm.addEventListener('submit', event => {
-    event.preventDefault();
-    search();
-  });
-  searchInput.addEventListener('input', () => {
-    ++searchVersion;
-    searchStatus.textContent = '';
-    searchResultArea.removeAttribute('aria-busy');
-    searchInput.removeAttribute('aria-invalid');
-    resultCard('', 'Submit a name to read the local registry.');
-  });
-  suggestionPills.forEach(pill => {
-    pill.addEventListener('click', () => {
-      searchInput.value = pill.getAttribute('data-name');
-      search();
+  function bindSearch() {
+    searchForm.addEventListener('submit', event => {
+      event.preventDefault();
+      return search();
     });
-  });
-  resultCard('', localRegistry.address
-    ? 'Search .gl1 names on your local Anvil registry.'
-    : 'Configure the local contract address in src/js/registry.local.js to enable registry reads.');
+    searchInput.addEventListener('input', () => {
+      ++searchVersion;
+      searchStatus.textContent = '';
+      searchResultArea.removeAttribute('aria-busy');
+      searchInput.removeAttribute('aria-invalid');
+      resultCard('', searchPrompt);
+    });
+    suggestionPills.forEach(pill => {
+      pill.addEventListener('click', () => {
+        searchInput.value = pill.getAttribute('data-name');
+        search();
+      });
+    });
+    window.addEventListener('popstate', restoreSearch);
+    restoreSearch();
+  }
 
   function restoreSearch() {
     ++searchVersion;
@@ -1320,7 +1342,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const names = new URL(window.location.href).searchParams.getAll('name');
     searchInput.value = '';
     if (!names.length) {
-      resultCard('', 'Submit a name to read the local registry.');
+      resultCard('', searchPrompt);
       return;
     }
     if (names.length !== 1 || names[0].length > 67 || !normalizeInput(names[0])) {
@@ -1332,8 +1354,7 @@ document.addEventListener('DOMContentLoaded', () => {
     searchInput.value = normalizeInput(names[0]) + '.gl1';
     search('replace');
   }
-  window.addEventListener('popstate', restoreSearch);
-  restoreSearch();
+  bindSearch();
 
   const myNames = document.querySelector('#my-names');
   if (myNames) {

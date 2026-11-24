@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { createHash } from 'node:crypto';
 import { checkGenesisConnection, genesisRegistry, readGenesisSettlementEvidence } from '../src/js/registry.production.js';
+import { createRegistry, isShortNameReserved, normalizeName } from '../src/js/registry.js';
 
 const src = new URL('../src/js/', import.meta.url);
 const [primary, firstFallback, secondFallback] = [
@@ -179,16 +181,19 @@ test('a provider timeout can fall back but the total deadline cancels the remain
   ]);
 });
 
-test('Genesis UI checks connectivity without entering local registry or wallet flows', async () => {
-  assert.equal(genesisRegistry.deployment, null);
+function mountGenesisUi(registryConfig, options) {
   const forbidden = () => assert.fail('Production UI entered a local registry or wallet flow');
   class Element {
     handlers = {};
     children = [];
+    style = {};
     addEventListener(name, fn) { this.handlers[name] = fn; }
     setAttribute() {}
+    removeAttribute() {}
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
+    get lastElementChild() { return this.children.at(-1); }
+    insertBefore(node, sibling) { this.children.splice(this.children.indexOf(sibling), 0, node); }
   }
   const nodes = new Map();
   const getElementById = id => {
@@ -198,7 +203,6 @@ test('Genesis UI checks connectivity without entering local registry or wallet f
   };
   const submit = new Element();
   getElementById('search-form').querySelector = () => submit;
-  let checkCount = 0;
   runInNewContext(readFileSync(new URL('app.js', src), 'utf8').replace(/^import .*;$/gm, ''), {
     document: {
       getElementById,
@@ -207,9 +211,20 @@ test('Genesis UI checks connectivity without entering local registry or wallet f
       querySelector: () => null,
       querySelectorAll: () => []
     },
-    walletNetworkMode: 'production', genesisRegistry, createRegistry: forbidden, readMyNames: forbidden,
+    window: { location: new URL('http://localhost:8000/'), history: { pushState() {} }, addEventListener() {} },
+    URL, normalizeInput: normalizeName, isShortNameReserved,
+    walletNetworkMode: 'production', genesisRegistry: registryConfig,
+    createRegistry: forbidden, readMyNames: forbidden, bindPrimaryName: forbidden,
     getWalletSession: forbidden, onWalletSessionChange: forbidden,
     get localRegistry() { return forbidden(); },
+    ...options
+  });
+  return { nodes, submit };
+}
+
+test('Genesis UI checks connectivity without entering local registry or wallet flows when unconfigured', async () => {
+  let checkCount = 0;
+  const { nodes, submit } = mountGenesisUi({ ...genesisRegistry, deployment: null }, {
     async checkGenesisConnection() {
       checkCount++;
       if (checkCount === 2) throw new Error('Genesis L1 RPC is unavailable.');
@@ -235,6 +250,79 @@ test('Genesis UI checks connectivity without entering local registry or wallet f
   assert.match(status.textContent, /unavailable/);
   assert.equal(check.disabled, false);
   assert.equal(checkCount, 2);
+});
+
+test('Genesis lookup uses the deployed 5.1 registry and exposes only read results', async t => {
+  const abi = JSON.parse(readFileSync(new URL('abi/GL1Names.v5.1.json', src), 'utf8'));
+  const { address, deploymentTxHash, blockNumber, runtimeCodeSha256 } = genesisRegistry.deployment;
+  assert.equal(address, '0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF');
+  assert.equal(deploymentTxHash, '0xe60f9292dd357b416214f3f5f298c27941782fbbfa3b519c5946f46717fc2d8c');
+  assert.equal(blockNumber, 14091743n);
+  assert.equal(runtimeCodeSha256, abi.runtimeCodeSha256);
+
+  const code = '0x6001600055';
+  const fixtureAbi = { ...abi,
+    runtimeCodeSha256: '0x' + createHash('sha256').update(Buffer.from(code.slice(2), 'hex')).digest('hex') };
+  const hash = '0x' + '1'.repeat(64);
+  const owner = '0x' + 'b'.repeat(40);
+  const pin = { blockHash: hash, requireCanonical: true };
+  const word = value => '0x' + value.toString(16).padStart(64, '0');
+  const results = { 'available(string)': word(0n), 'rentPrice(string,uint256)': word(15n * 10n ** 18n),
+    'idOf(string)': word(1n), 'ownerOf(uint256)': word(owner.slice(2)), 'resolve(string)': word(owner.slice(2)),
+    'expiries(uint256)': word(1600n), 'shortNamesReleaseAt()': word(0n) };
+
+  for (const scenario of ['active', 'available', 'reserved', 'wrong chain', 'wrong code', 'stale tip', 'unavailable']) {
+    await t.test(scenario, async t => {
+      const calls = [];
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (String(url).endsWith('/abi/GL1Names.v5.1.json')) return { ok: true, json: async () => fixtureAbi };
+        assert.equal(String(url), primary);
+        const { id, method, params } = JSON.parse(options.body);
+        calls.push(method);
+        if (scenario === 'unavailable') return { ok: false, status: 503 };
+        if (method === 'eth_chainId') return rpcReply(id, scenario === 'wrong chain' ? '0x7a69' : '0x1d');
+        if (method === 'eth_getBlockByNumber') {
+          return rpcReply(id, { number: '0x' + (blockNumber + (scenario === 'stale tip' ? -1n : 1n)).toString(16),
+            hash, timestamp: '0x300' });
+        }
+        if (method === 'eth_getCode') {
+          assert.deepEqual(params, [address, pin]);
+          return rpcReply(id, scenario === 'wrong code' ? '0x' : code);
+        }
+        assert.equal(method, 'eth_call');
+        assert.equal(params[0].to, address);
+        assert.deepEqual(params[1], pin);
+        const signature = Object.keys(results).find(name => params[0].data.startsWith(abi.methodIdentifiers[name]));
+        assert.ok(signature);
+        if (scenario === 'available' && signature === 'available(string)') return rpcReply(id, word(1n));
+        return rpcReply(id, results[signature]);
+      });
+      const { nodes, submit } = mountGenesisUi(genesisRegistry, { createRegistry });
+      const input = nodes.get('search-input');
+      assert.ok(!input.disabled && !submit.disabled);
+      assert.equal(nodes.get('my-names-load').disabled, true);
+      input.value = scenario === 'reserved' ? 'a.gl1' : 'helyx.gl1';
+      await nodes.get('search-form').handlers.submit({ preventDefault() {} });
+      const flatten = node => [node.textContent, ...node.children.flatMap(flatten)];
+      const [card] = nodes.get('search-result-area').children;
+      const copy = flatten(card).join(' ');
+      assert.match(copy, /Genesis L1 · Read-only/);
+      assert.ok(copy.includes(address));
+      assert.doesNotMatch(copy, /Commit name|Set address|Clear Address|Renew name|Transfer name/);
+      if (scenario === 'active' || scenario === 'available') {
+        assert.match(copy, scenario === 'active' ? /Active · Read from Genesis L1/ : /Available · Read from Genesis L1/);
+        assert.match(copy, /Annual price\s+15 L1/);
+        assert.ok(copy.includes(owner));
+        assert.ok(calls.includes('eth_call'));
+      } else if (scenario === 'reserved') {
+        assert.match(copy, /Reserved · Registration opens/);
+        assert.equal(calls.filter(method => method === 'eth_call').length, 1);
+      } else {
+        assert.match(copy, /registry unavailable/i);
+        assert.ok(!calls.includes('eth_call'));
+      }
+    });
+  }
 });
 
 test('production mode rejects every write entry point before contacting even an Anvil wallet', async t => {

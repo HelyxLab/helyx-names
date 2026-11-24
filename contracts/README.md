@@ -24,13 +24,26 @@ The suite includes unit, fuzz, and invariant tests. The [root README](../README.
 - **Hashless Commit and manual review.** When the wallet hash was lost, paired event discovery may locate a candidate in one attempt. A later attempt verifies the receipt and lifecycle state. This can establish that a commitment exists without binding the candidate hash or nonce to the original wallet request. Manual transaction hashes stay review-only unless independently bound to the saved wallet request through the original hash or a corroborated replacement nonce. Discovery alone cannot authorize discard, and unavailable receipts or conflicting evidence leave the attempt unresolved.
 - **Local safeguards.** Pending records are scoped by deployment and account. Recovery rechecks the wallet session and saved record before updating storage. Account-level Web Locks coordinate tabs. An unresolved Reveal blocks discard, including after expiry. A verified Reveal revert or cancellation preserves the commitment secret. Reveal calldata goes to the selected wallet for submission. Wallet-controlled simulation remains subject to the wallet’s RPC configuration.
 
-## Mainnet preparation
+## Genesis L1 deployment
 
-Production writes are disabled and the production deployment is unconfigured. Follow the [roadmap](../README.md#roadmap) for the order of review and approvals.
+| Field | Verified value |
+| --- | --- |
+| Chain and namespace | Genesis L1 EVM, chain ID 29, `.gl1` |
+| Registry | `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF` |
+| Administrator | `0xB6466d6aEdE44f18cbCb6BAdd777C62e35B49b92` |
+| Creation transaction | `0xe60f9292dd357b416214f3f5f298c27941782fbbfa3b519c5946f46717fc2d8c` |
+| Deployment block | 14,091,743 |
+| Block hash | `0x8a8b64fc95407b3d42ffdfc48313c06e76677737038f7088062ae8858e6a0eed` |
+| Deployment time | 2026-11-24 18:18:56 UTC |
+| Reference commit | `f71b5b2` |
+| Runtime | 13,586 bytes |
+| Runtime SHA-256 | `627881a492bcfc5fbdaa06451ddd4850d1a0901dc39d19222ca9e3527c628f4d` |
 
-1. **Approve and rehearse the deployment inputs.** Use Remix and Rabby for the planned signing flow. Compare the unsigned creation payload with the approved Foundry build and constructor arguments. The constructor takes `gl1` without the dot. Prices are positive integers denominated in native L1 base units, with 18 decimals. The proposed annual prices are 750 L1 for three characters, 150 L1 for four, and 15 L1 for five or more. Verify the final amounts, signer, chain identity, admission, transaction type, and fees in rehearsal before requesting mainnet authorization. The [Foundry deployment script](script/Deploy.s.sol) enforces chain ID 29, the external `.gl1` namespace, valid prices, and signer consistency.
-2. **Verify live RPC and browser behavior.** From the intended frontend origin, verify both settlement endpoints’ CORS, timeouts, numbered and block-hash-pinned reads, historical logs, and commitment probe responses. Rehearse with the intended wallet, including rejection, replacement, cancellation, slow or conflicting responses, reload, and recovery in a second tab. Existing public RPC probes and local wallet tests cover parts of this work. Genesis browser and deployed-registry validation remain pending.
-3. **Verify the deployed registry after separately authorized creation.** Record the address, creation transaction hash and receipt, canonical block, and approved runtime fingerprint. Read back `owner()`, `tld()`, all five prices, and `shortNamesReleaseAt()`. The release timestamp starts at zero. Validate registry reads, settlement, and recovery against the deployed contract before separately authorizing production writes. Resolve an ambiguous creation outcome by checking the receipt and signer nonce before any further submission.
+FirstTensor and Vicky agreed on the chain ID, creation transaction, successful receipt, ordered logs, canonical block, and linked descendant. Both providers confirmed the approved runtime fingerprint, administrator, namespace, annual prices of 100,000 / 20,000 / 750 / 150 / 15 L1 for one / two / three / four / five or more characters, and a zero `shortNamesReleaseAt()` at both deployment and a later shared block. One- and two-character names remain reserved.
+
+For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` files, then set `walletNetworkMode` to `'production'` in the staged copy of [`src/js/registry.local.js`](../src/js/registry.local.js). Serve the staged directory over HTTPS or localhost. The repository checkout defaults to Local Anvil. Production search uses FirstTensor and validates the chain ID and the registry's ABI 5.1 runtime fingerprint with block-hash-pinned reads. The resolver SDK accepts a compatible Genesis L1 RPC for forward and reverse lookups.
+
+Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Production writes remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
 ## Registry and administrator behavior
 

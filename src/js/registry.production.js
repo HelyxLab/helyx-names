@@ -1,9 +1,15 @@
+const deployment = Object.freeze({
+  address: '0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF',
+  deploymentTxHash: '0xe60f9292dd357b416214f3f5f298c27941782fbbfa3b519c5946f46717fc2d8c',
+  blockNumber: 14091743n,
+  runtimeCodeSha256: '0x627881a492bcfc5fbdaa06451ddd4850d1a0901dc39d19222ca9e3527c628f4d'
+});
+
 export const genesisRegistry = Object.freeze({
   chainId: 29n,
   rpcUrl: 'https://evm.genesisl1.firsttensor.com',
   writesEnabled: false,
-  // Reserved for a verified deployment: { address, deploymentTxHash, runtimeCodeSha256 }.
-  deployment: null
+  deployment
 });
 
 const vickyRpcUrl = 'https://evm.vicky.gl1infra.online';

@@ -41,7 +41,7 @@ test('primary name writes use the real local transaction and recovery modules', 
     writeFileSync(config, readFileSync(config, 'utf8').replace("abiVersion: '5.0'", "abiVersion: '" + abiVersion + "'"));
     if (name === 'genesis') {
       const config = join(dir, 'registry.production.js');
-      writeFileSync(config, readFileSync(config, 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify({
+      writeFileSync(config, readFileSync(config, 'utf8').replace(/^  deployment$/m, '  deployment: ' + JSON.stringify({
         address: contract, deploymentTxHash, runtimeCodeSha256: metadata.runtimeCodeSha256
       })));
     }
