@@ -2752,6 +2752,49 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
   });
 
+  await scenario('verified hashless expiry stays blocked and a later check detects a recommit', async () => {
+    const saved = { ...commitRecord(), commitState: 'uncertain', commitTxHash: null };
+    storage.set(registrationKey, JSON.stringify(saved));
+    assert.equal((await api.checkPendingCommitment()).state, 'commitCandidatePending');
+    const atDeadline = await api.checkPendingCommitment();
+    assert.equal(atDeadline.state, 'committed');
+    assert.equal(BigInt(atDeadline.blockTimestamp), BigInt(atDeadline.expires));
+
+    const nextBlock = () => {
+      const head = snapshot.blocks.at(-1);
+      const number = BigInt(head.number) + 1n;
+      snapshot.blocks.push({ number: hex(number), hash: '0x' + word(number), parentHash: head.hash,
+        timestamp: hex(BigInt(head.timestamp) + 1n), transactions: [] });
+      return head;
+    };
+    nextBlock();
+    const expired = await api.checkPendingCommitment();
+    assert.equal(expired.state, 'expiredCommitUnbound');
+    assert.equal(expired.hash, null);
+    assert.equal(BigInt(expired.blockTimestamp), BigInt(atDeadline.expires) + 1n);
+    const preserved = storage.get(registrationKey);
+    const { secret, commitState, commitTxHash, commitSubmittedNonce, commitHistory } = JSON.parse(preserved);
+    assert.equal(secret, saved.secret);
+    assert.equal(commitState, 'uncertain');
+    assert.equal(commitTxHash, null);
+    assert.equal(commitSubmittedNonce, undefined);
+    assert.equal(commitHistory.commitTxHash, originalHash);
+    await assert.rejects(api.discardPendingRegistration(), /unresolved/);
+    await assert.rejects(api.withTransactionLock(record,
+      () => api.assertNoOtherPendingTransactions(record, session, 'renewal')), /requires Genesis recovery/);
+    assert.equal(storage.get(registrationKey), preserved);
+
+    const recommit = nextBlock();
+    const newDeadline = BigInt(recommit.timestamp) + 86400n;
+    historyLogs = [...historyLogs, { ...historyLogs[0], blockNumber: recommit.number, blockHash: recommit.hash,
+      data: '0x' + word(newDeadline), transactionHash: replacementHash }];
+    const recovered = await api.checkPendingCommitment();
+    assert.equal(recovered.state, 'waiting');
+    assert.equal(BigInt(recovered.expires), newDeadline);
+    assert.equal(recovered.hash, null);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, secret);
+  });
+
   await scenario('Genesis commitment cancellation requires the agreed pinned probe revert', async () => {
     commitRecord({ age: 1n });
     historyLogs = [...historyLogs, { ...historyLogs[0], blockNumber: descendant.number, blockHash: descendant.hash,

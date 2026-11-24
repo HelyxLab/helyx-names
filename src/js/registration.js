@@ -943,7 +943,8 @@ async function checkGenesisCommitment(record, session, budget, { settle, inspect
   if (result.state !== 'success') return progress;
   if (inspectOnly) return { ...progress, state: 'waiting' };
   if (!live) return { ...progress, state: 'historyPending' };
-  return { ...progress, state: live.state, blockNumber: live.block.number, blockTimestamp: live.block.timestamp,
+  const state = discoveredHash && live.state === 'expired' ? 'expiredCommitUnbound' : live.state;
+  return { ...progress, state, blockNumber: live.block.number, blockTimestamp: live.block.timestamp,
     revealRejected: record.reveal?.state === 'rejected',
     ...(live.expires === null ? {} : { expires: live.expires.toString(), revealAfter: (live.expires - 86400n + 60n).toString() }) };
 }

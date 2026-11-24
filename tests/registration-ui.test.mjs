@@ -314,10 +314,27 @@ test('registration duration and pending status stay in sync', async t => {
       await check.handlers.click();
       assertPending(/Checking the commitment history and reveal eligibility/);
 
+      saved.state = 'expiredCommitUnbound';
+      await check.handlers.click();
+      assert.match(page.panel.children[0].textContent, /expired at the checked block.*wallet submission is still unresolved/);
+      assert.doesNotMatch(page.panel.children[0].textContent, /Discard/);
+      assert.equal(page.commit.disabled, true);
+      assert.equal(reveal.hidden, true);
+      assert.equal(discard.hidden, true);
+
       saved.state = 'committed';
       await check.handlers.click();
       assert.equal(reveal.hidden, false);
       assert.equal(discard.hidden, true);
+
+      saved.state = 'expired';
+      await check.handlers.click();
+      assert.equal(reveal.hidden, true);
+      assert.equal(discard.hidden, false);
+
+      saved.state = 'revealUnknown';
+      await check.handlers.click();
+      assertPending(/Registration outcome unknown/);
     } finally {
       session = originalSession;
     }

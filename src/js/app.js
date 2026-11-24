@@ -466,6 +466,7 @@ document.addEventListener('DOMContentLoaded', () => {
       historyPending: 'Checking the commitment history and reveal eligibility.',
       committed: 'Ready to register',
       expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
+      expiredCommitUnbound: 'Commitment expired at the checked block. The original wallet submission is still unresolved. Use Check pending commitment to check again.',
       cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
       inactive: 'Commitment is no longer active. Check your wallet for a completed registration.',
       revealPending: 'Registration transaction pending. Check again after mining.',
