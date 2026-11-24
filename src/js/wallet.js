@@ -33,7 +33,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chainName: 'Genesis L1',
     nativeCurrency: { name: 'L1 coin', symbol: 'L1', decimals: 18 },
     rpcUrls: [genesisRegistry.rpcUrl],
-    blockExplorerUrls: ['https://explorer.genesisl1.org']
+    blockExplorerUrls: ['https://gl1x.com']
   };
   if (!['local', 'production'].includes(walletNetworkMode)) {
     throw new Error('Select an explicit local or production wallet network mode.');
