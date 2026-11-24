@@ -6,15 +6,18 @@ const deployment = Object.freeze({
   runtimeCodeSha256: '0x627881a492bcfc5fbdaa06451ddd4850d1a0901dc39d19222ca9e3527c628f4d'
 });
 
+const firstTensorRpcUrl = 'https://evm.genesisl1.firsttensor.com';
+const vickyRpcUrl = 'https://evm.vicky.gl1infra.online';
+
 export const genesisRegistry = Object.freeze({
   chainId: 29n,
-  rpcUrl: 'https://evm.genesisl1.firsttensor.com',
+  rpcUrl: vickyRpcUrl,
+  walletRpcUrl: firstTensorRpcUrl,
   writesEnabled: false,
   deployment
 });
 
-const vickyRpcUrl = 'https://evm.vicky.gl1infra.online';
-const fallbackRpcUrls = [vickyRpcUrl, 'https://rpc.genesisl1.org'];
+const fallbackRpcUrls = [firstTensorRpcUrl, 'https://rpc.genesisl1.org'];
 const unavailable = 'Genesis L1 RPC is unavailable.';
 const timedOut = 'Genesis L1 RPC check timed out.';
 
@@ -71,7 +74,7 @@ const settlementMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlo
   'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getBalance', 'eth_getCode', 'eth_getLogs', 'eth_call']);
 
 export function createGenesisSettlementClients() {
-  return [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {
+  return [firstTensorRpcUrl, vickyRpcUrl].map(url => {
     const endpoint = new URL(url);
     let id = 0;
     return async (method, params, { signal, includeRevertData = false }) => {

@@ -6,12 +6,12 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
-import { checkGenesisConnection, genesisRegistry, readGenesisSettlementEvidence } from '../src/js/registry.production.js';
+import { checkGenesisConnection, genesisRegistry, readGenesisSettlementEvidence, createGenesisSettlementClients } from '../src/js/registry.production.js';
 import { createRegistry, isShortNameReserved, normalizeName } from '../src/js/registry.js';
 
 const src = new URL('../src/js/', import.meta.url);
 const [primary, firstFallback, secondFallback] = [
-  'https://evm.genesisl1.firsttensor.com/', 'https://evm.vicky.gl1infra.online/', 'https://rpc.genesisl1.org/'
+  'https://evm.vicky.gl1infra.online/', 'https://evm.genesisl1.firsttensor.com/', 'https://rpc.genesisl1.org/'
 ];
 
 function rpcReply(id, result) {
@@ -352,6 +352,20 @@ test('production mode rejects every write entry point before contacting even an 
     const api = await import(pathToFileURL(join(folder, file + '.js')).href);
     await assert.rejects(api[method]({}), /Genesis L1 writes are disabled/);
   }
+});
+
+test('read RPC priority does not change settlement or wallet RPC order', async t => {
+  assert.equal(genesisRegistry.rpcUrl + '/', primary);
+  assert.equal(genesisRegistry.walletRpcUrl + '/', firstFallback);
+  const calls = mockConnectivity(t, (_, method, id) => rpcReply(id, '0x1d'));
+  const clients = createGenesisSettlementClients();
+  assert.equal(clients.length, 2);
+  for (const client of clients) {
+    await client('eth_chainId', [], { signal: AbortSignal.timeout(1000) });
+  }
+  assert.deepEqual(calls, [
+    [firstFallback, 'eth_chainId'], [primary, 'eth_chainId']
+  ]);
 });
 
 test('settlement uses only the fixed FirstTensor and Vicky pair', async t => {

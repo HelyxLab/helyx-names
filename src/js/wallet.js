@@ -32,7 +32,7 @@ document.addEventListener('DOMContentLoaded', () => {
     chainId: '0x' + genesisRegistry.chainId.toString(16),
     chainName: 'Genesis L1',
     nativeCurrency: { name: 'L1 coin', symbol: 'L1', decimals: 18 },
-    rpcUrls: [genesisRegistry.rpcUrl],
+    rpcUrls: [genesisRegistry.walletRpcUrl],
     blockExplorerUrls: ['https://gl1x.com']
   };
   if (!['local', 'production'].includes(walletNetworkMode)) {
