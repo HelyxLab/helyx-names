@@ -149,7 +149,7 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
   const record = read(context);
   if (!record && candidateHash !== undefined) throw new Error('No pending address update for this wallet.');
   if (!record) return { state: 'none' };
-  const budget = createRecoveryBudget(rpc);
+  const budget = createRecoveryBudget(rpc, record.chainId);
   const abi = await budget.read(0, () => metadata(record));
   async function readFinal(snapshot, receipt) {
     const id = await snapshot.idOf(record.label);

@@ -1626,13 +1626,46 @@ test('recovery enforces a shared request cap and cuts off a stalled read', async
   let calls = 0;
   const counted = createRecoveryBudget(async () => ++calls);
   for (let index = 0; index < 56; index++) await counted.request('read', []);
-  await assert.rejects(counted.request('read', []), /budget reached/);
+  await assert.rejects(counted.request('read', []), /request budget reached/);
   assert.equal(calls, 56);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const stalled = createRecoveryBudget(() => new Promise(() => {}));
-  const failure = assert.rejects(stalled.request('read', []), /budget reached/);
+  const failure = assert.rejects(stalled.request('read', []), /time budget reached/);
   t.mock.timers.tick(5000);
   await failure;
+});
+
+test('Genesis keeps the same deadline and read reserve when historical scanning starts', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const budget = createRecoveryBudget(async () => 'ok', '0x1d');
+  now = 9000;
+  const scan = budget.startHistoricalScan(28);
+  await budget.read(28, () => undefined);
+  await assert.rejects(scan.request('read', []), /request budget reached/);
+  now = 10000;
+  await assert.rejects(scan.request('read', []), /time budget reached/);
+  now = 14999;
+  assert.equal(await budget.request('read', []), 'ok');
+  now = 15000;
+  await assert.rejects(budget.request('read', []), /time budget reached/);
+});
+
+test('a stalled Genesis RPC is aborted at 15 seconds', async t => {
+  t.mock.method(performance, 'now', () => 0);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const budget = createRecoveryBudget(() => undefined, '0x1d');
+  let signal;
+  const pending = budget.read(1, requestSignal => {
+    signal = requestSignal;
+    return new Promise(() => {});
+  });
+  const failure = assert.rejects(pending, /time budget reached/);
+  t.mock.timers.tick(14999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await failure;
+  assert.equal(signal.aborted, true);
 });
 
 test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC fixtures', async t => {
@@ -1654,7 +1687,8 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     .replace('privateGenesisTestAccounts = Object.freeze([])', 'privateGenesisTestAccounts = Object.freeze([' + JSON.stringify(account) + '])'));
   writeFileSync(join(folder, 'wallet.js'), 'export const getWalletSession = () => globalThis.genesisRecoverySession;');
   t.after(() => { delete globalThis.genesisRecoverySession; });
-  const { recoverOperation, recoverTransaction, recheckRecovery } = await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);
+  const { recoverOperation, recoverTransaction, recheckRecovery, createRecoveryBudget: createGenesisBudget } =
+    await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);
   const api = Object.assign({}, ...await Promise.all(modules.map(name => import(pathToFileURL(join(folder, name + '.js')).href))));
   Object.assign(api, await import(pathToFileURL(join(folder, 'primary-name.js')).href));
   const { calculateCommitment } = await import(pathToFileURL(join(folder, 'commitment.js')).href);
@@ -1706,7 +1740,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
     t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
   }
-  let snapshot, hook, calls, historyLogs, commitProbe;
+  let snapshot, hook, calls, historyLogs, commitProbe, delayRpc;
 
   const pair = ['evm.genesisl1.firsttensor.com', 'evm.vicky.gl1infra.online'];
   t.mock.method(globalThis, 'fetch', async (endpoint, options) => {
@@ -1719,6 +1753,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.ok(options.signal instanceof AbortSignal);
     const witness = endpoint.hostname === pair[1];
     calls.push({ method, params, witness });
+    if (delayRpc) await delayRpc(method);
     let result;
     switch (method) {
       case 'eth_chainId': result = genesisChain; break;
@@ -1777,7 +1812,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result: result ?? null }) };
   });
 
-  const budget = () => createRecoveryBudget(() => assert.fail('Genesis recovery must use the fixed pair.'));
+  const budget = () => createGenesisBudget(() => assert.fail('Genesis recovery must use the fixed pair.'), genesisChain);
   const check = (saved = intent, candidateHash, context = record, attempt = budget()) =>
     recoverOperation(attempt, context, saved, candidateHash);
   async function scenario(name, run) {
@@ -1789,7 +1824,8 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       commitProbe = '0x';
       storage.clear();
       hook = undefined;
-      await run();
+      delayRpc = undefined;
+      await run(t);
     });
   }
 
@@ -2224,6 +2260,58 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     historyLogs = snapshot.receipts.get(originalHash).logs;
     return saved;
   }
+
+  await scenario('slow paired Commit evidence settles beyond five seconds without exceeding 56 reads', async t => {
+    const saved = commitRecord({ age: -600n });
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    // Each RPC advances the monotonic clock without waiting in real time.
+    hook = () => { elapsed += 250; };
+    const result = await api.checkPendingCommitment();
+    assert.equal(result.state, 'committed');
+    assert.ok(elapsed > 5000 && elapsed < 15000);
+    assert.ok(calls.length <= 56);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, saved.secret);
+
+    storage.set(registrationKey, JSON.stringify(saved));
+    elapsed = 0;
+    calls = [];
+    hook = () => { elapsed += 450; };
+    const unresolved = await api.checkPendingCommitment();
+    assert.equal(unresolved.state, 'unknown');
+    assert.match(unresolved.detail, /time budget reached/);
+    assert.ok(calls.length < 56);
+    assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
+  });
+
+  await scenario('the paired receipt verifier can wait seven seconds within the shared Genesis deadline', async t => {
+    commitRecord({ age: -600n });
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => elapsed);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const receiptsStarted = Promise.withResolvers();
+    let receipts = 0;
+    delayRpc = async method => {
+      if (method !== 'eth_getTransactionReceipt') return;
+      if (++receipts === 2) receiptsStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 7000));
+    };
+    const checking = api.checkPendingCommitment();
+    await Promise.race([receiptsStarted.promise, checking.then(() => assert.fail('Receipt requests did not start'))]);
+    elapsed = 7000;
+    t.mock.timers.tick(elapsed);
+    assert.equal((await checking).state, 'committed');
+    assert.ok(calls.length <= 56);
+  });
+
+  await scenario('Genesis settlement preserves the verification reserve and reports request exhaustion', async () => {
+    const attempt = budget();
+    await attempt.read(40, () => undefined);
+    const result = await check(intent, undefined, record, attempt);
+    assert.equal(result.state, 'unknown');
+    assert.match(result.detail, /request budget reached/);
+    assert.ok(!calls.some(call => call.method === 'eth_getTransactionReceipt'));
+  });
 
   await scenario('private Genesis Reveal uses the verified commitment and never sends secret calldata to either RPC', async () => {
     const commitment = commitRecord({ age: -600n });

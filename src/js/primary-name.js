@@ -146,7 +146,7 @@ export async function reconcilePrimaryNameUnderLock(context, session, settle = t
   if (!record) return { state: 'none' };
   if (record.chainId !== '0x1d') requirePrimaryNameWrites();
 
-  const budget = createRecoveryBudget(rpc);
+  const budget = createRecoveryBudget(rpc, record.chainId);
   const { request } = budget;
   const abi = await budget.read(0, () => metadata(record));
   if (record.chainId !== '0x1d') await verifyRegistryRuntime(await request('eth_getCode', [record.contract, 'latest']), abi.runtimeCodeSha256, 'Local RPC');

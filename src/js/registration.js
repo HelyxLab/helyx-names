@@ -5,7 +5,7 @@ import { assertLocalWritesEnabled, assertPrivateGenesisTestSession, localRegistr
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
-import { assertGenesisRecoveryDeployment, createGenesisRecoveryReader, createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, TransactionIntentMismatchError } from './transaction-recovery.js';
+import { assertGenesisRecoveryDeployment, createGenesisRecoveryReader, createRecoveryBudget, hasLocalFinality, hasLocalFinalizedTimestamp, normalizeCandidateHash, recoverOperation, recoverTransaction, recheckRecovery, replacementProgress, verifyRecoveryAnchor, verifyTransactionCandidate, RecoveryBudgetError, TransactionIntentMismatchError } from './transaction-recovery.js';
 
 const CHAIN_ID = '0x7a69';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -343,7 +343,7 @@ export async function recoverPendingRegistration() {
   const context = genesis ? await validateOperationRecoveryContext(initialSession) : await validateRegistrationContext();
   const session = genesis ? initialSession : getWalletSession();
   const record = storedRecord(context);
-  if (record && genesis) await verifyRecoveryAnchor(createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair().request, record);
+  if (record && genesis) await verifyRecoveryAnchor(createGenesisRecoveryReader(createRecoveryBudget(rpc, record.chainId)).pair().request, record);
   else if (record) await verifyAnchor(record);
   if (getWalletSession() !== session) throw new Error('Wallet changed during registration recovery.');
   return record;
@@ -654,7 +654,7 @@ export async function verifyRevealTransaction(hash) {
   return withRegistrationLock(async (context, session) => {
     const record = storedRecord(context);
     if (!record?.reveal || record.reveal.state === 'rejected') throw new Error('No pending Reveal for this wallet.');
-    const budget = createRecoveryBudget(rpc);
+    const budget = createRecoveryBudget(rpc, record.chainId);
     return reconcileReveal(record, await budget.read(0, () => metadata(record)), session, true, budget, candidateHash);
   }, true);
 }
@@ -665,7 +665,7 @@ export function reconcileRegistrationUnderLock(context, session, settle = true) 
 
 async function checkCommitment(record, session, { settle = true, inspectOnly = false, candidateHash } = {}) {
   if (!record) return Object.freeze({ state: 'none' });
-  const budget = createRecoveryBudget(rpc);
+  const budget = createRecoveryBudget(rpc, record.chainId);
   const request = budget.request;
   assertSession(session);
   if (record.chainId === '0x1d') return checkGenesisCommitment(record, session, budget, { settle, inspectOnly, candidateHash });
@@ -876,7 +876,10 @@ async function checkGenesisCommitment(record, session, budget, { settle, inspect
       verifyCommitEvent(result.receipt, result.block, record, topic, accountTopic);
       if (inspectOnly || (result.reviewState && !discoveredHash)) return;
       try { return await genesisCommitmentState(record, abi, result, accountTopic, pair); }
-      catch { return undefined; }
+      catch (error) {
+        if (error instanceof RecoveryBudgetError) throw error;
+        return undefined;
+      }
     }
   });
   assertSession(session);
@@ -1214,7 +1217,7 @@ export async function completeRegistration(acceptedQuote) {
   });
 }
 
-async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
+async function reconcileReveal(record, abi, session, settle = true, budget = createRecoveryBudget(rpc, record.chainId), candidateHash) {
   verifyStoredCommitment(record);
   const request = budget.request;
   const genesis = record.chainId === '0x1d';

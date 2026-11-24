@@ -152,7 +152,7 @@ export async function submitRenewal(accepted) {
   });
 }
 
-async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
+async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc, record.chainId), candidateHash) {
   const result = await recoverOperation(budget, record, { ...record, input: calldata(record, abi), value: record.price }, candidateHash);
   const { state, hash, receipt, block } = result;
   const summary = { label: record.label, hash, state: result.reviewState ?? state, detail: result.detail };
@@ -206,6 +206,6 @@ export async function reconcileRenewalUnderLock(context, session, settle = true,
   const record = read(context);
   if (!record && candidateHash !== undefined) throw new Error('No pending renewal for this wallet.');
   if (!record) return { state: 'none' };
-  const budget = createRecoveryBudget(rpc);
+  const budget = createRecoveryBudget(rpc, record.chainId);
   return reconcile(record, await budget.read(0, () => metadata(record)), session, settle, budget, candidateHash);
 }

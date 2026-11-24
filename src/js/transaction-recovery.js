@@ -12,12 +12,20 @@ const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const SEARCH_BLOCKS = 12n;
 const REQUEST_LIMIT = 56;
 const TIME_LIMIT = 5000;
-// Public RPCs can take over eight seconds for 12 block reads alone. Limit
-// historical reads separately and leave time for canonical checks before saving.
+const GENESIS_RECOVERY_LIMIT = 15000;
+// Leave five seconds of the same attempt for settlement and canonical rechecks.
+const GENESIS_HISTORICAL_SCAN_LIMIT = 10000;
+// Retain the existing Anvil historical discovery and recheck deadlines.
 const HISTORICAL_SCAN_LIMIT = 8500;
 const HISTORICAL_RECOVERY_LIMIT = 12000;
 
 export class TransactionIntentMismatchError extends Error {}
+
+export class RecoveryBudgetError extends Error {
+  constructor(resource) {
+    super('Recovery ' + resource + ' budget reached. Check pending status again.');
+  }
+}
 
 export function normalizeCandidateHash(hash) {
   if (typeof hash !== 'string' || hash.length !== 66 || !HASH.test(hash)) {
@@ -26,16 +34,22 @@ export function normalizeCandidateHash(hash) {
   return hash.toLowerCase();
 }
 
-export function createRecoveryBudget(rpc) {
+export function createRecoveryBudget(rpc, chainId) {
+  const genesis = chainId === GENESIS_CHAIN;
   const startedAt = performance.now();
-  let deadline = startedAt + TIME_LIMIT;
+  let deadline = startedAt + (genesis ? GENESIS_RECOVERY_LIMIT : TIME_LIMIT);
   let remaining = REQUEST_LIMIT;
+
+  function requireReads(count, limit = deadline) {
+    const time = limit - performance.now();
+    if (time <= 0) throw new RecoveryBudgetError('time');
+    if (count > remaining) throw new RecoveryBudgetError('request');
+    return time;
+  }
   // Fixed-size snapshot and context reads reserve their RPC count as a group.
   // Only read operations may run through this budget.
   async function read(count, action, limit = deadline, reserve = 0) {
-    const error = new Error('Recovery search budget reached. Check pending status again.');
-    const time = limit - performance.now();
-    if (time <= 0 || count + reserve > remaining) throw error;
+    const time = requireReads(count + reserve, limit);
     remaining -= count;
     const controller = new AbortController();
     let timer;
@@ -43,21 +57,21 @@ export function createRecoveryBudget(rpc) {
       const result = await Promise.race([
         new Promise((_, reject) => {
           timer = setTimeout(() => {
-            reject(error);
+            reject(new RecoveryBudgetError('time'));
             controller.abort();
-          }, time);
+          }, Math.ceil(time));
         }),
         action(controller.signal)
       ]);
-      if (performance.now() >= limit) throw error;
+      requireReads(0, limit);
       return result;
     } finally {
       clearTimeout(timer);
     }
   }
   function startHistoricalScan(reserve = 0) {
-    deadline = startedAt + HISTORICAL_RECOVERY_LIMIT;
-    const scanDeadline = startedAt + HISTORICAL_SCAN_LIMIT;
+    if (!genesis) deadline = startedAt + HISTORICAL_RECOVERY_LIMIT;
+    const scanDeadline = startedAt + (genesis ? GENESIS_HISTORICAL_SCAN_LIMIT : HISTORICAL_SCAN_LIMIT);
     let slowestRead = 0;
     async function scanRead(action) {
       const started = performance.now();
@@ -71,8 +85,7 @@ export function createRecoveryBudget(rpc) {
       canContinue: () => (reserve === 0 || remaining > reserve) && scanDeadline - performance.now() > slowestRead
     };
   }
-  return { read, request: (...args) => read(1, () => rpc(...args)), startHistoricalScan,
-    canRead: count => remaining >= count && performance.now() < deadline };
+  return { read, request: (...args) => read(1, () => rpc(...args)), startHistoricalScan, requireReads };
 }
 
 function sameQuantity(value, expected) {
@@ -290,9 +303,10 @@ async function findTransaction(budget, record, intent, policy) {
 
   try {
     return await scanReplacements(budget, record, intent, anchor, pending, policy);
-  } catch {
+  } catch (error) {
     if (policy) return { ...pending, submittedNonce: verifiedNonce(intent, policy),
-      detail: 'Genesis replacement search could not be corroborated. Check pending status again.' };
+      detail: error instanceof RecoveryBudgetError ? error.message
+        : 'Genesis replacement search could not be corroborated. Check pending status again.' };
     return { ...pending, detail: 'Historical replacement search paused. Canonical history could not be verified; check pending status again.' };
   }
 }
@@ -309,7 +323,7 @@ export function replacementProgress(record, result) {
 }
 
 async function scanReplacements(budget, record, intent, anchor, pending, policy) {
-  // The history scan still uses its original deadline. The reserve also covers
+  // Discovery uses a shorter deadline. The request reserve also covers
   // rechecking the discovery head and anchor if it finds a candidate.
   const scan = budget.startHistoricalScan(policy ? GENESIS_SETTLEMENT_RESERVE + 2 + policy.inspectionReads : 0);
   const request = policy ? (method, params) => scan.read(signal => policy.client(method, params, { signal })) : scan.request;
@@ -341,6 +355,7 @@ async function scanReplacements(budget, record, intent, anchor, pending, policy)
   const limit = number + SEARCH_BLOCKS;
   let scanned;
   let paused = false;
+  let budgetDetail = '';
   try {
     for (; number <= height && number < limit; number++) {
       const tag = '0x' + number.toString(16);
@@ -389,8 +404,12 @@ async function scanReplacements(budget, record, intent, anchor, pending, policy)
       previous = scanned = block;
       if (!scan.canContinue()) break;
     }
-  } catch {
-    if (!scanned) throw new Error('No historical block could be verified.');
+  } catch (error) {
+    if (!scanned) {
+      if (error instanceof RecoveryBudgetError) throw error;
+      throw new Error('No historical block could be verified.');
+    }
+    if (error instanceof RecoveryBudgetError) budgetDetail = ' ' + error.message;
     paused = true;
   }
 
@@ -409,7 +428,7 @@ async function scanReplacements(budget, record, intent, anchor, pending, policy)
   return { ...pending, replacementCursor,
     detail: (paused ? 'Historical replacement search paused after verifying through block '
       : 'Historical replacement search verified through block ') + reached + ' of ' + height
-      + '. No verified replacement found yet; the operation remains unresolved.' };
+      + '. No verified replacement found yet; the operation remains unresolved.' + budgetDetail };
 }
 
 export function assertGenesisRecoveryDeployment({ chainId, contract, deploymentTxHash }) {
@@ -433,7 +452,7 @@ export function createGenesisRecoveryReader(budget) {
 
   function pair(reserve = 0) {
     function readBoth(method, params, includeRevertData = false) {
-      if (!budget.canRead(2 + reserve)) throw new Error('Insufficient Genesis recovery budget for rechecks.');
+      budget.requireReads(2 + reserve);
       return onBoth(async read => {
         try {
           return { result: await read(method, params, includeRevertData) };
@@ -502,7 +521,10 @@ async function recoverGenesis(budget, record, intent, candidateHash, inspect) {
     request,
     agree,
     async pendingNonce(savedIntent, nonce) {
-      const tx = await readMatchingTransaction(corroborate, record, savedIntent, nonce).catch(() => null);
+      const tx = await readMatchingTransaction(corroborate, record, savedIntent, nonce).catch(error => {
+        if (error instanceof RecoveryBudgetError) throw error;
+        return null;
+      });
       if (!tx || tx.blockHash != null || tx.blockNumber != null) {
         throw new Error('Genesis RPCs did not corroborate the original pending transaction.');
       }
@@ -516,9 +538,14 @@ async function recoverGenesis(budget, record, intent, candidateHash, inspect) {
       }
       const mandatoryReads = GENESIS_EVIDENCE_READS + 2 + 4 + 2 * anchors.length
         + (isSelfSend(tx, record) ? 2 : 0) + (discoveredBlock ? 2 : 0) + policy.inspectionReads;
-      if (!budget.canRead(mandatoryReads)) throw new Error('Insufficient Genesis recovery budget for settlement rechecks.');
-      const evidence = await readGenesisSettlementEvidence({ height: tx.blockNumber, transactionHash: tx.hash, budget });
-      if (evidence.status !== 'agreement') throw new Error('Genesis settlement evidence is incomplete or conflicting.');
+      budget.requireReads(mandatoryReads);
+      // The shared budget caps the verifier at the attempt's original deadline.
+      const evidence = await readGenesisSettlementEvidence({ height: tx.blockNumber, transactionHash: tx.hash,
+        budget, timeoutMs: GENESIS_RECOVERY_LIMIT });
+      if (evidence.status !== 'agreement') {
+        budget.requireReads(0);
+        throw new Error('Genesis settlement evidence is incomplete or conflicting.');
+      }
       const { transaction, receipt, block, descendant } = evidence.providers[0];
       for (const field of ['hash', 'chainId', 'from', 'to', 'nonce', 'input', 'value', 'blockHash', 'blockNumber', 'transactionIndex']) {
         if (transaction[field] !== tx[field]?.toLowerCase()) {
@@ -553,6 +580,7 @@ async function recoverGenesis(budget, record, intent, candidateHash, inspect) {
     assertSession();
     if (error instanceof TransactionIntentMismatchError) throw error;
     return { state: 'unknown', hash: intent.hash,
-      detail: 'Genesis recovery evidence could not be corroborated. Check pending status again.' };
+      detail: error instanceof RecoveryBudgetError ? error.message
+        : 'Genesis recovery evidence could not be corroborated. Check pending status again.' };
   }
 }

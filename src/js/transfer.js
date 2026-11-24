@@ -168,7 +168,7 @@ export async function submitTransfer(accepted) {
   });
 }
 
-async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc), candidateHash) {
+async function reconcile(record, abi, session, settle = true, budget = createRecoveryBudget(rpc, record.chainId), candidateHash) {
   async function readFinal(snapshot) {
     const tokenId = await verifiedTokenId(snapshot, record.label);
     if (tokenId !== record.tokenId) throw new Error('Saved token ID does not match the name.');
@@ -233,6 +233,6 @@ export async function reconcileTransferUnderLock(context, session, settle = true
   const record = read(context);
   if (!record && candidateHash !== undefined) throw new Error('No pending transfer for this wallet.');
   if (!record) return { state: 'none' };
-  const budget = createRecoveryBudget(rpc);
+  const budget = createRecoveryBudget(rpc, record.chainId);
   return reconcile(record, await budget.read(0, () => metadata(record)), session, settle, budget, candidateHash);
 }
