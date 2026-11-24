@@ -4,7 +4,7 @@
 
 Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
 
-**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. Public production remains read-only pending release approval.
+**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. The [public frontend](https://helyxnames.helyxlab.workers.dev) is live in read-only mode pending final release approval.
 
 ## MVP
 
@@ -54,7 +54,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 | M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
 | M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
 | M6 · Release readiness | In progress | Transaction feedback, RPC optimization, social links, documentation, public hosting validation, and explicit production write approval. |
-| M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
+| M7 · Launch & Community Feedback | Pending | Public launch, ecosystem outreach, developer integration, and initial community feedback. |
 
 ## Documentation
 
