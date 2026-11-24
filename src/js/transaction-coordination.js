@@ -1,3 +1,5 @@
+import { assertGenesisRecoveryDeployment } from './transaction-recovery.js';
+
 const operations = {
   registration: {
     label: 'registration',
@@ -36,19 +38,28 @@ export class TransactionLockBusyError extends Error {
   }
 }
 
-export function pendingOperationKey(operation, { contract, account }) {
+export function pendingOperationKey(operation, context) {
+  const { chainId, contract, account } = context;
+  if (chainId === '0x1d') {
+    const deployment = assertGenesisRecoveryDeployment(context);
+    return ['helyx.genesis', '0x1d', deployment.address.toLowerCase(), deployment.deploymentTxHash.toLowerCase(),
+      account.toLowerCase(), operation].join(':');
+  }
+  if (chainId != null && BigInt(chainId) !== 31337n) throw new Error('Unsupported transaction recovery chain.');
   // Retain existing Local Anvil keys so unresolved intents survive the upgrade.
   return operations[operation].prefix + contract + ':' + account;
 }
 
-export async function withTransactionLock({ chainId, account }, action) {
+export async function withTransactionLock(context, action) {
+  const { chainId, account } = context;
   if (!globalThis.navigator?.locks || typeof navigator.locks.request !== 'function') {
     throw new Error('This browser needs Web Locks for safe wallet transactions.');
   }
   const chain = BigInt(chainId);
-  if (chain !== 31337n || !/^0x[0-9a-f]{40}$/i.test(account)) {
-    throw new Error('Transaction coordination requires a valid Local Anvil account.');
+  if (!/^0x[0-9a-f]{40}$/i.test(account) || (chain !== 31337n && chainId !== '0x1d')) {
+    throw new Error('Transaction coordination requires a valid supported account.');
   }
+  if (chainId === '0x1d') assertGenesisRecoveryDeployment(context);
   const key = 'helyx:tx:' + chain + ':' + account.toLowerCase();
   return navigator.locks.request(key, { mode: 'exclusive', ifAvailable: true }, async lock => {
     if (!lock) throw new TransactionLockBusyError();
@@ -68,6 +79,9 @@ export async function assertNoOtherPendingTransactions(context, session, current
       throw new Error('Browser storage is unavailable. Enable storage before submitting a transaction.');
     }
     if (raw === null) continue;
+    if (context.chainId === '0x1d') {
+      throw new Error('The saved ' + config.label + ' requires Genesis recovery before submitting.');
+    }
     const settled = config.settled ?? ['none', 'success', 'reverted', 'transactionCancelled'];
     try {
       const progress = await config.inspect(context, session);

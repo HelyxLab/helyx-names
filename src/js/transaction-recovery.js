@@ -1,5 +1,12 @@
 import { localRegistry } from './registry.local.js';
+import { createGenesisSettlementClients, genesisRegistry, readGenesisSettlementEvidence } from './registry.production.js';
 
+const GENESIS_CHAIN = '0x1d';
+const GENESIS_CURSOR_VERSION = 1;
+// Preserve capacity after discovery for evidence, pinned code (registry and
+// cancellation), final paired block rechecks, and up to two saved anchors.
+const GENESIS_EVIDENCE_READS = 16;
+const GENESIS_SETTLEMENT_RESERVE = GENESIS_EVIDENCE_READS + 4 + 4 + 4;
 const HASH = /^0x[0-9a-f]{64}$/i;
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
 const SEARCH_BLOCKS = 12n;
@@ -25,16 +32,22 @@ export function createRecoveryBudget(rpc) {
   let remaining = REQUEST_LIMIT;
   // Fixed-size snapshot and context reads reserve their RPC count as a group.
   // Only read operations may run through this budget.
-  async function read(count, action, limit = deadline) {
+  async function read(count, action, limit = deadline, reserve = 0) {
     const error = new Error('Recovery search budget reached. Check pending status again.');
     const time = limit - performance.now();
-    if (time <= 0 || count > remaining) throw error;
+    if (time <= 0 || count + reserve > remaining) throw error;
     remaining -= count;
+    const controller = new AbortController();
     let timer;
     try {
       const result = await Promise.race([
-        new Promise((_, reject) => { timer = setTimeout(() => reject(error), time); }),
-        action()
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(error);
+            controller.abort();
+          }, time);
+        }),
+        action(controller.signal)
       ]);
       if (performance.now() >= limit) throw error;
       return result;
@@ -42,21 +55,24 @@ export function createRecoveryBudget(rpc) {
       clearTimeout(timer);
     }
   }
-  function startHistoricalScan() {
+  function startHistoricalScan(reserve = 0) {
     deadline = startedAt + HISTORICAL_RECOVERY_LIMIT;
     const scanDeadline = startedAt + HISTORICAL_SCAN_LIMIT;
     let slowestRead = 0;
+    async function scanRead(action) {
+      const started = performance.now();
+      const result = await read(1, action, scanDeadline, reserve);
+      slowestRead = Math.max(slowestRead, performance.now() - started);
+      return result;
+    }
     return {
-      async request(...args) {
-        const started = performance.now();
-        const result = await read(1, () => rpc(...args), scanDeadline);
-        slowestRead = Math.max(slowestRead, performance.now() - started);
-        return result;
-      },
-      canContinue: () => scanDeadline - performance.now() > slowestRead
+      read: scanRead,
+      request: (...args) => scanRead(() => rpc(...args)),
+      canContinue: () => (reserve === 0 || remaining > reserve) && scanDeadline - performance.now() > slowestRead
     };
   }
-  return { read, request: (...args) => read(1, () => rpc(...args)), startHistoricalScan };
+  return { read, request: (...args) => read(1, () => rpc(...args)), startHistoricalScan,
+    canRead: count => remaining >= count && performance.now() < deadline };
 }
 
 function sameQuantity(value, expected) {
@@ -80,6 +96,7 @@ export function verifyRecoveryAnchor(request, record) {
 }
 
 export async function recheckRecovery(request, record, result) {
+  if (record.chainId === GENESIS_CHAIN) throw new Error('Genesis recovery requires corroborated rechecks.');
   await verifyRecoveryAnchor(request, record);
   if (result.block) await verifyBlock(request, result.block.number, result.block.hash);
 }
@@ -183,61 +200,87 @@ async function readMatchingTransaction(request, record, intent, expectedNonce, a
   return tx;
 }
 
-export async function verifyTransactionCandidate(request, record, intent, allowCancellation = false) {
+export function verifyTransactionCandidate(request, record, intent, allowCancellation = false) {
+  if (record.chainId === GENESIS_CHAIN) return Promise.reject(new Error('Use Genesis recovery to check this transaction.'));
+  return checkCandidate(request, record, intent, allowCancellation);
+}
+
+async function checkCandidate(request, record, intent, allowCancellation, policy) {
   // A candidate lookup establishes chain facts about this hash, without binding it to a wallet request.
-  await verifyRecoveryAnchor(request, record);
+  if (!policy) await verifyRecoveryAnchor(request, record);
   const tx = await readMatchingTransaction(request, record, intent, intent.nonce, allowCancellation);
   if (!tx) throw new Error('Transaction hash was not found on Local Anvil. Check the hash in your wallet.');
   const { hash } = intent;
-  const receipt = await request('eth_getTransactionReceipt', [hash]);
+  const { receipt, block, descendant } = await readInclusion(request, record, tx, policy);
   const nonce = tx.nonce.toLowerCase();
   if (!receipt && tx.blockHash == null && tx.blockNumber == null) return { state: 'pending', hash, nonce };
-  const block = await canonicalReceipt(request, record, tx, receipt);
   if (!block) throw new Error('The candidate has no canonical receipt. Check its status in your wallet.');
+  const corroborated = policy ? { descendant } : {};
   if (!matchesIntent(tx, record, intent)) {
-    if (!await isCanonicalCancellation(request, record, receipt, block)) {
+    if (!await isCanonicalCancellation(policy?.agree ?? request, record, receipt, block)) {
       throw new Error('The candidate could not be verified as a cancellation. The operation remains unresolved.');
     }
-    return { state: 'transactionCancelled', hash, receipt, block, nonce };
+    return { state: 'transactionCancelled', hash, receipt, block, nonce, ...corroborated };
   }
-  return { state: receipt.status === '0x1' ? 'success' : 'reverted', hash, receipt, block, nonce };
+  return { state: receipt.status === '0x1' ? 'success' : 'reverted', hash, receipt, block, nonce, ...corroborated };
 }
 
-function verifiedNonce(intent) {
+async function readInclusion(request, record, tx, policy, foundBlock) {
+  if (policy) {
+    if (!foundBlock && tx.blockHash == null && tx.blockNumber == null) return { receipt: null, block: null };
+    return policy.inclusion(tx, foundBlock);
+  }
+  const receipt = await request('eth_getTransactionReceipt', [tx.hash.toLowerCase()]);
+  return { receipt, block: await canonicalReceipt(request, record, tx, receipt, foundBlock) };
+}
+
+function verifiedNonce(intent, policy) {
+  if (policy) return intent.hash && QUANTITY.test(intent.submittedNonce) ? intent.submittedNonce : undefined;
   // The legacy flag is only set after checking the original wallet hash against the stored nonce.
   return intent.hash ? intent.submittedNonce ?? (intent.nonceVerified === true ? intent.nonce : undefined) : undefined;
 }
 
 export async function recoverOperation(budget, record, intent, candidateHash) {
-  if (candidateHash === undefined) return recoverTransaction(budget, record, intent);
+  if (record.chainId === GENESIS_CHAIN) return recoverGenesis(budget, record, intent, candidateHash);
+  if (record.chainId !== '0x7a69') throw new Error('Unsupported transaction recovery chain.');
+  return recover(budget, record, intent, candidateHash);
+}
 
-  const { request } = budget;
-  const submittedNonce = verifiedNonce(intent);
+async function recover(budget, record, intent, candidateHash, policy) {
+  if (candidateHash === undefined) return findTransaction(budget, record, intent, policy);
+
+  const request = policy?.request ?? budget.request;
+  const submittedNonce = verifiedNonce(intent, policy);
   const original = candidateHash === intent.hash;
-  const result = await verifyTransactionCandidate(request, record, { ...intent, hash: candidateHash, nonce: submittedNonce },
-    !original && submittedNonce !== undefined);
+  const result = await checkCandidate(request, record, { ...intent, hash: candidateHash, nonce: submittedNonce },
+    !original && submittedNonce !== undefined, policy);
   // A different hash can settle only through a previously verified nonce for the original wallet request.
   if (result.state === 'pending') result.reviewState = 'candidatePending';
   else if (!original && submittedNonce === undefined) {
     result.reviewState = result.state === 'success' ? 'candidateConfirmed' : 'candidateReverted';
   }
-  if (original) result.submittedNonce = result.nonce;
+  if (original) {
+    result.submittedNonce = policy && result.state === 'pending' ? await policy.pendingNonce(intent, result.nonce) : result.nonce;
+  }
   return result;
 }
 
-export async function recoverTransaction(budget, record, intent) {
-  const { request } = budget;
+export function recoverTransaction(budget, record, intent) {
+  return recoverOperation(budget, record, intent);
+}
+
+async function findTransaction(budget, record, intent, policy) {
+  const request = policy?.request ?? budget.request;
   const { hash } = intent;
-  const anchor = await verifyRecoveryAnchor(request, record);
-  let submittedNonce = verifiedNonce(intent);
+  const anchor = policy?.anchor ?? await verifyRecoveryAnchor(request, record);
+  let submittedNonce = verifiedNonce(intent, policy);
   const original = await readMatchingTransaction(request, record, intent, submittedNonce);
   if (original) {
-    const receipt = await request('eth_getTransactionReceipt', [hash]);
-    const block = await canonicalReceipt(request, record, original, receipt);
-    if (block) return { state: receipt.status === '0x1' ? 'success' : 'reverted', hash, receipt, block,
-      submittedNonce: original.nonce.toLowerCase() };
-    if (!receipt && original.blockHash == null && original.blockNumber == null) {
-      submittedNonce = original.nonce.toLowerCase();
+    const included = await readInclusion(request, record, original, policy);
+    if (included.block) return { state: included.receipt.status === '0x1' ? 'success' : 'reverted', hash,
+      ...included, submittedNonce: original.nonce.toLowerCase() };
+    if (!included.receipt && original.blockHash == null && original.blockNumber == null) {
+      submittedNonce = policy ? (submittedNonce ?? await policy.pendingNonce(intent, original.nonce)) : original.nonce.toLowerCase();
     }
   }
 
@@ -246,8 +289,10 @@ export async function recoverTransaction(budget, record, intent) {
     detail: 'Check the original transaction in your wallet. Its submitted nonce could not be verified.' };
 
   try {
-    return await scanReplacements(budget, record, intent, anchor, pending);
+    return await scanReplacements(budget, record, intent, anchor, pending, policy);
   } catch {
+    if (policy) return { ...pending, submittedNonce: verifiedNonce(intent, policy),
+      detail: 'Genesis replacement search could not be corroborated. Check pending status again.' };
     return { ...pending, detail: 'Historical replacement search paused. Canonical history could not be verified; check pending status again.' };
   }
 }
@@ -263,8 +308,12 @@ export function replacementProgress(record, result) {
   return cursor && JSON.stringify(cursor) !== JSON.stringify(record.replacementCursor) ? { replacementCursor: cursor } : null;
 }
 
-async function scanReplacements(budget, record, intent, anchor, pending) {
-  const { request, canContinue } = budget.startHistoricalScan();
+async function scanReplacements(budget, record, intent, anchor, pending, policy) {
+  // The history scan still uses its original deadline. The reserve also covers
+  // rechecking the discovery head and anchor if it finds a candidate.
+  const scan = budget.startHistoricalScan(policy ? GENESIS_SETTLEMENT_RESERVE + 2 : 0);
+  const request = policy ? (method, params) => scan.read(signal => policy.client(method, params, { signal })) : scan.request;
+  const verify = policy?.request ?? budget.request;
   const { hash, submittedNonce } = pending;
   const head = await request('eth_getBlockByNumber', ['latest', false]);
   if (!HASH.test(head?.hash) || !QUANTITY.test(head?.number)) throw new Error('Canonical recovery head unavailable.');
@@ -278,7 +327,8 @@ async function scanReplacements(budget, record, intent, anchor, pending) {
   let number = BigInt(anchor.number);
   let previous;
   const saved = intent.replacementCursor;
-  if (matchesCursor(saved, hash, submittedNonce, anchor)) {
+  // Older Genesis cursors may have skipped blocks based on one provider's list.
+  if ((!policy || saved?.version === GENESIS_CURSOR_VERSION) && matchesCursor(saved, hash, submittedNonce, anchor)) {
     if (BigInt(saved.blockNumber) > height) throw new Error('Recovery head is behind the saved cursor.');
     const block = await request('eth_getBlockByNumber', [saved.blockNumber, false]);
     if (!sameQuantity(block?.number, saved.blockNumber) || !HASH.test(block.hash)) throw new Error('Recovery cursor block unavailable.');
@@ -312,18 +362,32 @@ async function scanReplacements(budget, record, intent, anchor, pending) {
         const exact = matchesIntent(tx, record, intent);
         const selfSend = tx.hash.toLowerCase() !== hash && isSelfSend(tx, record);
         if (!exact && !selfSend) return { ...pending, detail: 'An unrecognized transaction used the verified nonce. Recovery is unresolved.' };
-        const receipt = await request('eth_getTransactionReceipt', [tx.hash]);
-        if (!await canonicalReceipt(request, record, tx, receipt, block)) throw new Error('Replacement receipt unavailable.');
-        if (!exact && !await isCanonicalCancellation(request, record, receipt, block)) {
+        const included = await readInclusion(request, record, tx, policy, block);
+        if (!included.block) throw new Error('Replacement receipt unavailable.');
+        const { receipt } = included;
+        if (!exact && !await isCanonicalCancellation(policy?.agree ?? request, record, receipt, included.block)) {
           return { ...pending, detail: 'The same-nonce transaction could not be verified as a cancellation. Recovery is unresolved.' };
         }
-        await verifyBlock(request, head.number, head.hash);
-        await verifyRecoveryAnchor(request, record);
+        await verifyBlock(policy ? verify : request, head.number, head.hash);
+        await verifyRecoveryAnchor(policy ? verify : request, record);
         const state = exact ? (receipt.status === '0x1' ? 'success' : 'reverted') : 'transactionCancelled';
-        return { state, hash: tx.hash.toLowerCase(), receipt, block, submittedNonce };
+        return { state, hash: tx.hash.toLowerCase(), ...included, submittedNonce };
+      }
+      // Compare the fields used to rule out a replacement before checkpointing.
+      if (policy) {
+        const other = await scan.read(signal => policy.witness('eth_getBlockByNumber', [tag, true], { signal }));
+        if (!sameQuantity(other?.number, tag) || other.hash?.toLowerCase() !== block.hash.toLowerCase()
+          || !Array.isArray(other.transactions) || other.transactions.length !== block.transactions.length
+          || block.transactions.some((tx, index) => {
+            const witness = other.transactions[index];
+            return witness?.hash?.toLowerCase() !== tx.hash.toLowerCase()
+              || witness.from?.toLowerCase() !== tx.from.toLowerCase() || !sameQuantity(witness.nonce, tx.nonce);
+          })) {
+          throw new Error('Genesis RPCs disagree on the historical transaction list.');
+        }
       }
       previous = scanned = block;
-      if (!canContinue()) break;
+      if (!scan.canContinue()) break;
     }
   } catch {
     if (!scanned) throw new Error('No historical block could be verified.');
@@ -333,17 +397,127 @@ async function scanReplacements(budget, record, intent, anchor, pending) {
   if (scanned) {
     // A failed or timed-out read leaves a gap. Only checkpoint the contiguous
     // prefix before it, after independently rechecking the numbered headers.
-    const verify = budget.request;
     await Promise.all([
       verifyRecoveryAnchor(verify, record),
       verifyBlock(verify, head.number, head.hash),
       ...(scanned.number === head.number ? [] : [verifyBlock(verify, scanned.number, scanned.hash)])
     ]);
   }
-  const replacementCursor = { hash, nonce: submittedNonce, blockNumber: previous.number, blockHash: previous.hash.toLowerCase() };
+  const replacementCursor = { hash, nonce: submittedNonce, blockNumber: previous.number, blockHash: previous.hash.toLowerCase(),
+    ...(policy ? { version: GENESIS_CURSOR_VERSION } : {}) };
   const reached = BigInt(previous.number);
   return { ...pending, replacementCursor,
     detail: (paused ? 'Historical replacement search paused after verifying through block '
       : 'Historical replacement search verified through block ') + reached + ' of ' + height
       + '. No verified replacement found yet; the operation remains unresolved.' };
+}
+
+export function assertGenesisRecoveryDeployment({ chainId, contract, deploymentTxHash }) {
+  const deployment = genesisRegistry.deployment;
+  if (!sameQuantity(chainId, genesisRegistry.chainId) || typeof deployment?.address !== 'string'
+    || !/^0x[0-9a-f]{40}$/i.test(deployment.address) || /^0x0{40}$/i.test(deployment.address)
+    || !HASH.test(deployment.deploymentTxHash) || !HASH.test(deployment.runtimeCodeSha256)
+    || /^0x0{64}$/i.test(deployment.deploymentTxHash) || /^0x0{64}$/i.test(deployment.runtimeCodeSha256)
+    || typeof contract !== 'string' || contract.toLowerCase() !== deployment.address.toLowerCase()
+    || typeof deploymentTxHash !== 'string' || deploymentTxHash.toLowerCase() !== deployment.deploymentTxHash.toLowerCase()) {
+    throw new Error('Genesis recovery requires the configured registry deployment identity.');
+  }
+  return deployment;
+}
+
+async function recoverGenesis(budget, record, intent, candidateHash) {
+  const deployment = assertGenesisRecoveryDeployment(record);
+  if (intent.hash != null && normalizeCandidateHash(intent.hash) !== intent.hash) throw new Error('Invalid saved wallet hash.');
+  if (candidateHash !== undefined) candidateHash = normalizeCandidateHash(candidateHash);
+  const { getWalletSession } = await import('./wallet.js');
+  const session = getWalletSession();
+  function assertSession() {
+    if (getWalletSession() !== session || typeof session?.provider?.request !== 'function'
+      || session.chainId !== GENESIS_CHAIN || !/^0x[0-9a-f]{40}$/.test(record.account)
+      || session.account?.toLowerCase() !== record.account) {
+      throw new Error('Wallet session changed. Check pending status again.');
+    }
+  }
+  assertSession();
+
+  const [primary, witness] = createGenesisSettlementClients();
+  const requests = [primary, witness].map(client =>
+    (method, params) => budget.read(1, signal => client(method, params, { signal })));
+  const [request, corroborate] = requests;
+  const onBoth = check => Promise.all(requests.map(check));
+  const anchors = [record, ...(record.reveal?.anchor ? [record.reveal.anchor] : [])];
+  const checkAnchors = () => onBoth(read => Promise.all(anchors.map(anchor => verifyRecoveryAnchor(read, anchor))));
+
+  async function agree(method, params) {
+    const [left, right] = await onBoth(read => read(method, params));
+    if (typeof left !== 'string' || typeof right !== 'string' || left.toLowerCase() !== right.toLowerCase()) {
+      throw new Error('Genesis RPCs did not corroborate the pinned account code.');
+    }
+    return left.toLowerCase();
+  }
+
+  async function checkRuntime(blockHash) {
+    const { verifyRegistryRuntime } = await import('./registry.js');
+    const code = await agree('eth_getCode', [record.contract, { blockHash, requireCanonical: true }]);
+    await verifyRegistryRuntime(code, deployment.runtimeCodeSha256, 'Genesis RPCs');
+  }
+
+  const policy = {
+    client: primary,
+    witness,
+    request,
+    agree,
+    async pendingNonce(savedIntent, nonce) {
+      const tx = await readMatchingTransaction(corroborate, record, savedIntent, nonce).catch(() => null);
+      if (!tx || tx.blockHash != null || tx.blockNumber != null) {
+        throw new Error('Genesis RPCs did not corroborate the original pending transaction.');
+      }
+      await checkRuntime(policy.anchor.hash);
+      return nonce.toLowerCase();
+    },
+    async inclusion(tx, discoveredBlock) {
+      if (!QUANTITY.test(tx.blockNumber) || anchors.some(anchor => BigInt(tx.blockNumber) < BigInt(anchor.anchorBlockNumber))
+        || !HASH.test(tx.blockHash) || (discoveredBlock && tx.blockHash.toLowerCase() !== discoveredBlock.hash.toLowerCase())) {
+        throw new Error('Genesis receipt block does not match the discovered transaction.');
+      }
+      const mandatoryReads = GENESIS_EVIDENCE_READS + 2 + 4 + 2 * anchors.length
+        + (isSelfSend(tx, record) ? 2 : 0) + (discoveredBlock ? 2 : 0);
+      if (!budget.canRead(mandatoryReads)) throw new Error('Insufficient Genesis recovery budget for settlement rechecks.');
+      const evidence = await readGenesisSettlementEvidence({ height: tx.blockNumber, transactionHash: tx.hash, budget });
+      if (evidence.status !== 'agreement') throw new Error('Genesis settlement evidence is incomplete or conflicting.');
+      const { transaction, receipt, block, descendant } = evidence.providers[0];
+      for (const field of ['hash', 'chainId', 'from', 'to', 'nonce', 'input', 'value', 'blockHash', 'blockNumber', 'transactionIndex']) {
+        if (transaction[field] !== tx[field]?.toLowerCase()) {
+          throw new Error('Corroborated Genesis transaction differs from the discovered transaction.');
+        }
+      }
+      await checkRuntime(block.hash);
+      const { transactionHash, blockHash, blockNumber, transactionIndex } = receipt;
+      const logs = receipt.logs.map(log => ({ ...log, transactionHash, blockHash, blockNumber, transactionIndex, removed: false }));
+      return { receipt: { ...receipt, logs }, block, descendant };
+    }
+  };
+
+  try {
+    const chains = await onBoth(read => read('eth_chainId', []));
+    if (!chains.every(chain => sameQuantity(chain, genesisRegistry.chainId))) throw new Error('Unexpected Genesis chain ID.');
+    const [[anchor]] = await checkAnchors();
+    policy.anchor = anchor;
+    const result = await recover(budget, record, intent, candidateHash, policy);
+    if (result.block) {
+      await onBoth(read => Promise.all([result.block, result.descendant].map(block => verifyBlock(read, block.number, block.hash))));
+    }
+    if (result.replacementCursor) {
+      const { blockNumber, blockHash } = result.replacementCursor;
+      await onBoth(read => verifyBlock(read, blockNumber, blockHash));
+    }
+    await checkAnchors();
+    assertSession();
+    return result;
+  } catch (error) {
+    assertSession();
+    if (error instanceof TransactionIntentMismatchError) throw error;
+    return { state: 'unknown', hash: intent.hash,
+      detail: 'Genesis recovery evidence could not be corroborated. Check pending status again.' };
+  }
 }

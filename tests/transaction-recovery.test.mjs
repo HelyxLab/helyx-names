@@ -1634,3 +1634,277 @@ test('recovery enforces a shared request cap and cuts off a stalled read', async
   t.mock.timers.tick(5000);
   await failure;
 });
+
+test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC fixtures', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'helyx-genesis-recovery-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(join(folder, 'package.json'), '{"type":"module"}');
+  const deployment = { address: contract, deploymentTxHash: hashOf('d'), runtimeCodeSha256: abi.runtimeCodeSha256 };
+  for (const file of ['transaction-recovery', 'registry.local', 'registry', 'genesis-verification']) {
+    copyFileSync(new URL(file + '.js', source), join(folder, file + '.js'));
+  }
+  writeFileSync(join(folder, 'registry.production.js'),
+    readFileSync(new URL('registry.production.js', source), 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify(deployment)));
+  writeFileSync(join(folder, 'wallet.js'), 'export const getWalletSession = () => globalThis.genesisRecoverySession;');
+  t.after(() => { delete globalThis.genesisRecoverySession; });
+  const { recoverOperation, recoverTransaction, recheckRecovery } = await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);
+  const genesisChain = '0x1d';
+  const originalHash = hashOf('a');
+  const replacementHash = hashOf('b');
+  const anchor = { number: '0x10', hash: hashOf('1'), parentHash: hashOf('0'), timestamp: '0x100', transactions: [] };
+  const included = { number: '0x11', hash: hashOf('2'), parentHash: anchor.hash, timestamp: '0x101', transactions: [] };
+  const descendant = { number: '0x12', hash: hashOf('3'), parentHash: included.hash, timestamp: '0x102', transactions: [] };
+  const record = Object.freeze({ chainId: genesisChain, contract, account, deploymentTxHash: deployment.deploymentTxHash,
+    anchorBlockNumber: anchor.number, anchorBlockHash: anchor.hash });
+  const intent = Object.freeze({ hash: originalHash, input: '0x1234', value: 7n, nonce: '0x4' });
+  const session = Object.freeze({ account, chainId: genesisChain, provider: { request() { assert.fail('Unexpected wallet RPC'); } } });
+  const tx = { hash: originalHash, from: account, to: contract, input: intent.input, value: '0x7', nonce: '0x5', chainId: genesisChain,
+    blockNumber: included.number, blockHash: included.hash, transactionIndex: '0x0' };
+  const setMined = (changes = {}, status = '0x1') => {
+    const mined = { ...tx, ...changes };
+    const { blockHash, blockNumber, transactionIndex, from, to } = mined;
+    const receipt = { transactionHash: mined.hash, blockHash, blockNumber, transactionIndex, from, to, status,
+      gasUsed: to === account ? '0x5208' : '0x9000', contractAddress: null, logs: [] };
+    if (status === '0x1' && to === contract) {
+      receipt.logs.push({ transactionHash: mined.hash, blockHash, blockNumber, transactionIndex,
+        address: contract, topics: [hashOf('9')], data: '0x', logIndex: '0x0', removed: false });
+    }
+    return {
+      txs: new Map([[mined.hash, mined]]), receipts: new Map([[mined.hash, receipt]]),
+      blocks: [anchor, { ...included, transactions: [mined] }, descendant]
+    };
+  };
+  let snapshot, hook, calls;
+  const pair = ['evm.genesisl1.firsttensor.com', 'evm.vicky.gl1infra.online'];
+  t.mock.method(globalThis, 'fetch', async (endpoint, options) => {
+    const { id, method, params } = JSON.parse(options.body);
+    assert.ok(pair.includes(endpoint.hostname), 'Settlement must stay on the fixed pair');
+    assert.ok(options.signal instanceof AbortSignal);
+    const witness = endpoint.hostname === pair[1];
+    calls.push({ method, params, witness });
+    let result;
+    switch (method) {
+      case 'eth_chainId': result = genesisChain; break;
+      case 'eth_blockNumber': result = snapshot.blocks.at(-1).number; break;
+      case 'eth_getBlockByNumber': {
+        const [height, full] = params;
+        const block = height === 'latest' ? snapshot.blocks.at(-1) : snapshot.blocks.find(block => block.number === height);
+        result = block && { ...block, transactions: full ? block.transactions : block.transactions.map(tx => tx.hash) };
+        break;
+      }
+      case 'eth_getTransactionByHash': result = snapshot.txs.get(params[0]); break;
+      case 'eth_getTransactionReceipt': result = snapshot.receipts.get(params[0]); break;
+      case 'eth_getTransactionCount': result = snapshot.receipts.size ? '0x6' : '0x5'; break;
+      case 'eth_getCode':
+        assert.deepEqual(params[1], {
+          blockHash: snapshot.receipts.size ? included.hash : anchor.hash, requireCanonical: true
+        });
+        result = params[0] === contract ? code : '0x';
+        break;
+      default: assert.fail('Unexpected recovery RPC ' + method);
+    }
+    result = hook?.(method, params, witness, result) ?? result;
+    return { ok: true, json: async () => ({ jsonrpc: '2.0', id, result: result ?? null }) };
+  });
+
+  const budget = () => createRecoveryBudget(() => assert.fail('Genesis recovery must use the fixed pair.'));
+  const check = (saved = intent, candidateHash, context = record, attempt = budget()) =>
+    recoverOperation(attempt, context, saved, candidateHash);
+  async function scenario(name, run) {
+    await t.test(name, async () => {
+      globalThis.genesisRecoverySession = session;
+      snapshot = setMined();
+      calls = [];
+      hook = undefined;
+      await run();
+    });
+  }
+
+  await scenario('agreement includes positioned receipt logs and paired anchor and block rechecks', async () => {
+    const result = await check();
+    assert.equal(result.state, 'success');
+    assert.equal(result.submittedNonce, '0x5');
+    assert.equal(result.receipt.logs[0].blockHash, included.hash);
+    assert.equal(result.receipt.logs[0].transactionIndex, '0x0');
+    assert.equal(calls.length, 29);
+    for (const witness of [false, true]) {
+      assert.equal(calls.filter(call => call.witness === witness && call.params[0] === anchor.number).length, 2);
+    }
+    await assert.rejects(recheckRecovery(budget().request, record, result), /corroborated rechecks/);
+  });
+  await scenario('a corroborated revert keeps its outcome and verified nonce distinct', async () => {
+    snapshot = setMined({}, '0x0');
+    const result = await recoverTransaction(budget(), record, intent);
+    assert.equal(result.state, 'reverted');
+    assert.equal(result.receipt.status, '0x0');
+    assert.equal(result.submittedNonce, '0x5');
+  });
+  await scenario('a pasted matching hash without binding is review-only', async () => {
+    const result = await check({ ...intent, hash: null, submittedNonce: '0x5', nonceVerified: true }, originalHash);
+    assert.equal(result.reviewState, 'candidateConfirmed');
+    assert.equal(result.submittedNonce, undefined);
+  });
+  await scenario('intent mismatch is rejected', async () => {
+    await assert.rejects(check({ ...intent, value: 8n }), /saved intent/);
+  });
+  await scenario('unsupported chain and mismatched or missing deployment fail before RPC', async () => {
+    for (const [changes, message] of [[{ chainId: '0x1' }, /chain/],
+      [{ deploymentTxHash: undefined }, /deployment identity/], [{ deploymentTxHash: hashOf('e') }, /deployment identity/],
+      [{ contract: recipient }, /deployment identity/]]) {
+      await assert.rejects(check(intent, undefined, { ...record, ...changes }), message);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  for (const [name, alter] of [
+    ['wrong provider chain', (method, _, witness) => witness && method === 'eth_chainId' ? '0x1' : undefined],
+    ['conflicting receipt', (method, _, witness, result) => witness && method === 'eth_getTransactionReceipt'
+      ? { ...result, status: '0x0', logs: [] } : undefined],
+    ['unavailable receipt', (method, _, witness) => {
+      if (witness && method === 'eth_getTransactionReceipt') throw new Error('offline');
+    }],
+    ['wrong pinned registry runtime', (method, _, witness) => witness && method === 'eth_getCode' ? '0x61ff' : undefined],
+    ['changed signing anchor', (method, params, witness, block) =>
+      witness && method === 'eth_getBlockByNumber' && params[0] === anchor.number
+        && calls.filter(call => call.witness && call.params[0] === anchor.number).length === 2 ? { ...block, hash: hashOf('4') } : undefined],
+    ['changed descendant in final recheck', (method, params, witness, block) =>
+      witness && method === 'eth_getBlockByNumber' && params[0] === descendant.number
+        && calls.filter(call => call.witness && call.params[0] === descendant.number).length === 3 ? { ...block, hash: hashOf('4') } : undefined]
+  ]) {
+    await scenario(name + ' leaves the operation unresolved', async () => {
+      hook = alter;
+      const result = await check();
+      assert.equal(result.state, 'unknown');
+      assert.equal(result.hash, originalHash);
+      assert.equal(result.submittedNonce, undefined);
+      assert.equal(result.replacementCursor, undefined);
+    });
+  }
+
+  await scenario('dual pending lookups can bind a nonce, disagreement cannot', async () => {
+    snapshot = { txs: new Map([[originalHash, { ...tx, blockNumber: null, blockHash: null, transactionIndex: null }]]),
+      receipts: new Map(), blocks: [anchor] };
+    const result = await check();
+    assert.equal(result.state, 'pending');
+    assert.equal(result.submittedNonce, '0x5');
+    hook = (method, _, witness, value) => witness && method === 'eth_getTransactionByHash' ? { ...value, nonce: '0x6' } : undefined;
+    const conflict = await check();
+    assert.equal(conflict.state, 'unknown');
+    assert.equal(conflict.submittedNonce, undefined);
+  });
+
+  await scenario('replacement and cancellation require a previously corroborated nonce and matching code evidence', async () => {
+    snapshot = setMined({ hash: replacementHash });
+    const saved = { ...intent, submittedNonce: '0x5' };
+    assert.equal((await check({ ...intent, nonce: '0x5', nonceVerified: true })).state, 'unknown');
+    assert.equal((await check(saved)).hash, replacementHash);
+    snapshot = setMined({ hash: replacementHash, to: account, input: '0x', value: '0x0' });
+    assert.equal((await check(saved)).state, 'transactionCancelled');
+    assert.equal((await check(saved, replacementHash)).state, 'transactionCancelled');
+    hook = (method, params, witness) => witness && method === 'eth_getCode' && params[0] === account ? '0x6000' : undefined;
+    assert.equal((await check(saved)).state, 'unknown');
+    assert.equal((await check(saved, replacementHash)).state, 'unknown');
+  });
+
+  await scenario('a primary omission cannot move the cursor past a replacement', async () => {
+    snapshot = setMined({ hash: replacementHash });
+    const saved = { ...intent, submittedNonce: '0x5' };
+    hook = (method, [height, full], witness, block) =>
+      method === 'eth_getBlockByNumber' && height === included.number && full && !witness
+        ? { ...block, transactions: [] } : undefined;
+
+    const pending = await check(saved);
+    assert.equal(pending.state, 'unknown');
+    assert.equal(pending.replacementCursor?.blockNumber, anchor.number);
+
+    hook = undefined;
+    const recovered = await check({ ...saved, replacementCursor: pending.replacementCursor });
+    assert.equal(recovered.state, 'success');
+    assert.equal(recovered.hash, replacementHash);
+  });
+
+  await scenario('matching transaction hashes with conflicting nonces cannot advance the cursor', async () => {
+    snapshot = setMined({ hash: replacementHash });
+    hook = (method, [height, full], witness, block) =>
+      method === 'eth_getBlockByNumber' && height === included.number && full && !witness
+        ? { ...block, transactions: block.transactions.map(transaction => ({ ...transaction, nonce: '0x6' })) }
+        : undefined;
+    const result = await check({ ...intent, submittedNonce: '0x5' });
+    assert.equal(result.state, 'unknown');
+    assert.equal(result.replacementCursor?.blockNumber, anchor.number);
+  });
+
+  await scenario('Genesis ignores an older cursor with only hash corroboration', async () => {
+    snapshot = setMined({ hash: replacementHash });
+    const saved = { ...intent, submittedNonce: '0x5', replacementCursor: {
+      hash: originalHash, nonce: '0x5', blockNumber: descendant.number, blockHash: descendant.hash
+    } };
+    const recovered = await check(saved);
+    assert.equal(recovered.state, 'success');
+    assert.equal(recovered.hash, replacementHash);
+  });
+
+  await scenario('budget exhaustion preserves just the corroborated prefix and later attempts resume', async () => {
+    snapshot = setMined({ hash: replacementHash });
+    // The primary reports an advanced account nonce, but the replacement is not
+    // visible yet. Empty blocks are safe to checkpoint only when both agree.
+    snapshot.blocks[1].transactions = [];
+    const saved = { ...intent, submittedNonce: '0x5' };
+    const firstBudget = budget();
+    await firstBudget.read(16, () => undefined);
+    const first = await check(saved, undefined, record, firstBudget);
+    assert.equal(first.replacementCursor?.blockNumber, anchor.number);
+    assert.ok(!calls.some(call => call.witness && call.params[0] === included.number && call.params[1] === true),
+      'the exhausted discovery budget must keep the settlement reserve intact');
+
+    const nextBudget = budget();
+    await nextBudget.read(16, () => undefined);
+    calls = [];
+    const next = await check({ ...saved, replacementCursor: first.replacementCursor }, undefined, record, nextBudget);
+    assert.equal(next.replacementCursor?.blockNumber, included.number);
+    assert.ok(!calls.some(call => call.params[0] === anchor.number && call.params[1] === true));
+    assert.deepEqual(calls.filter(call => call.params[1] === true).map(call => [call.params[0], call.witness]),
+      [[included.number, false], [included.number, true]]);
+    const last = await check({ ...saved, replacementCursor: next.replacementCursor });
+    assert.equal(last.replacementCursor?.blockNumber, descendant.number);
+  });
+
+  await scenario('the shared settlement transport rejects wallet or write methods before fetch', async () => {
+    const { createGenesisSettlementClients } = await import(pathToFileURL(join(folder, 'registry.production.js')).href);
+    const signal = new AbortController().signal;
+    for (const client of createGenesisSettlementClients()) {
+      await assert.rejects(client('eth_sendTransaction', [], { signal }), /Unsupported Genesis settlement RPC method/);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  await scenario('a second saved signing anchor must remain canonical on both providers', async () => {
+    const earlier = { ...anchor, number: '0xf', hash: anchor.parentHash };
+    snapshot.blocks.unshift(earlier);
+    const reveal = { anchor: { anchorBlockNumber: anchor.number, anchorBlockHash: anchor.hash } };
+    hook = (method, params, witness, block) => witness && method === 'eth_getBlockByNumber' && params[0] === anchor.number
+      && calls.some(call => call.method === 'eth_getCode') ? { ...block, hash: hashOf('4') } : undefined;
+    const result = await check(intent, undefined, {
+      ...record, anchorBlockNumber: earlier.number, anchorBlockHash: earlier.hash, reveal
+    });
+    assert.equal(result.state, 'unknown');
+    assert.equal(result.submittedNonce, undefined);
+  });
+
+  await scenario('wallet session changes prevent a recoverable result', async () => {
+    hook = method => {
+      if (method === 'eth_getTransactionReceipt') globalThis.genesisRecoverySession = { ...session, account: recipient };
+    };
+    await assert.rejects(check(), /Wallet session changed/);
+  });
+
+  await scenario('an already spent attempt budget cannot pass final rechecks', async () => {
+    const attempt = budget();
+    await attempt.read(28, () => undefined);
+    const result = await check(intent, undefined, record, attempt);
+    assert.equal(result.state, 'unknown');
+    assert.equal(result.submittedNonce, undefined);
+    assert.equal(calls.length, 5, 'stop before the 16 evidence requests if rechecks will not fit');
+    await assert.rejects(attempt.read(24, () => assert.fail('budget reset')), /budget reached/);
+  });
+});

@@ -455,3 +455,64 @@ test('coordinate real write modules across simulated tabs', async t => {
     assert.equal(prompts.length, 0);
   });
 });
+
+test('Genesis recovery isolates deployment records while locking the entire chain account', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'helyx-genesis-lock-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(join(folder, 'package.json'), '{"type":"module"}');
+  const genesis = { chainId: '0x1d', contract, account, deploymentTxHash: hash('d') };
+  async function load(name, deploymentTxHash) {
+    const path = join(folder, name);
+    mkdirSync(path);
+    for (const file of ['transaction-coordination', 'transaction-recovery', 'registry.local']) {
+      copyFileSync(new URL(file + '.js', src), join(path, file + '.js'));
+    }
+    const deployment = deploymentTxHash && { address: contract, deploymentTxHash, runtimeCodeSha256: abi.runtimeCodeSha256 };
+    writeFileSync(join(path, 'registry.production.js'),
+      readFileSync(new URL('registry.production.js', src), 'utf8').replace('deployment: null', 'deployment: ' + JSON.stringify(deployment)));
+    return import(pathToFileURL(join(path, 'transaction-coordination.js')).href);
+  }
+  const first = await load('first', genesis.deploymentTxHash);
+  const second = await load('second', genesis.deploymentTxHash);
+  const otherDeployment = await load('other', hash('e'));
+  const unconfigured = await load('unconfigured', null);
+  const local = { chainId, contract, account };
+  const storage = new Map();
+  const held = new Set();
+  const locks = {
+    async request(key, options, action) {
+      assert.deepEqual(options, { mode: 'exclusive', ifAvailable: true });
+      if (held.has(key)) return action(null);
+      held.add(key);
+      try { return await action({ name: key }); } finally { held.delete(key); }
+    }
+  };
+  for (const [name, value] of [['navigator', { locks }], ['localStorage', { getItem: key => storage.get(key) ?? null }]]) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
+  }
+
+  const key = first.pendingOperationKey('address', genesis);
+  assert.equal(key, second.pendingOperationKey('address', genesis));
+  assert.equal(first.pendingOperationKey('address', local), addressKey);
+  assert.equal(first.pendingOperationKey('registration', { contract, account }), commitKey);
+  const next = { ...genesis, deploymentTxHash: hash('e') };
+  assert.notEqual(key, otherDeployment.pendingOperationKey('address', next));
+  assert.throws(() => first.pendingOperationKey('address', next), /deployment identity/);
+  assert.throws(() => unconfigured.pendingOperationKey('address', genesis), /deployment identity/);
+  await assert.rejects(unconfigured.withTransactionLock(genesis, () => assert.fail()), /deployment identity/);
+
+  storage.set(key, '{"hash":"unresolved"}');
+  await first.withTransactionLock(genesis, async () => {
+    await assert.rejects(second.withTransactionLock(genesis, () => assert.fail('same Genesis account entered')),
+      /another tab/);
+    await assert.rejects(otherDeployment.withTransactionLock(next, () => assert.fail('same chain account entered')),
+      /another tab/);
+    await second.withTransactionLock({ ...genesis, account: other }, async () => {});
+    await second.withTransactionLock(local, async () => {});
+    await assert.rejects(first.assertNoOtherPendingTransactions(genesis, null, 'renewal'), /requires Genesis recovery/);
+  });
+  assert.equal(storage.get(key), '{"hash":"unresolved"}');
+  assert.equal(held.size, 0);
+});

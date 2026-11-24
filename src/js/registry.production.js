@@ -54,14 +54,23 @@ async function readQuantity(endpoint, method, id, signal) {
   return BigInt(result);
 }
 
-export async function readGenesisSettlementEvidence({ height, transactionHash, budget, timeoutMs }) {
-  const { compareGenesisSettlement } = await import('./genesis-verification.js');
-  const clients = [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {
+const settlementMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getTransactionByHash',
+  'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getCode']);
+
+export function createGenesisSettlementClients() {
+  return [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {
     const endpoint = new URL(url);
     let id = 0;
-    return (method, params, { signal }) => readRpc(endpoint, method, params, ++id, signal);
+    return async (method, params, { signal }) => {
+      if (!settlementMethods.has(method)) throw new Error('Unsupported Genesis settlement RPC method.');
+      return readRpc(endpoint, method, params, ++id, signal);
+    };
   });
-  return compareGenesisSettlement({ clients, height, transactionHash, budget, timeoutMs });
+}
+
+export async function readGenesisSettlementEvidence({ height, transactionHash, budget, timeoutMs }) {
+  const { compareGenesisSettlement } = await import('./genesis-verification.js');
+  return compareGenesisSettlement({ clients: createGenesisSettlementClients(), height, transactionHash, budget, timeoutMs });
 }
 
 export async function checkGenesisConnection({ rpcUrl, signal } = {}) {
