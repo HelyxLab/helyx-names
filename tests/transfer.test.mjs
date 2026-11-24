@@ -21,7 +21,8 @@ const topic = abi.eventIdentifiers['Transfer(address,address,uint256)'];
 const selector = abi.methodIdentifiers['safeTransferFrom(address,address,uint256)'];
 const input = selector + indexedAddress(owner).slice(2) + indexedAddress(recipient).slice(2) + tokenWord.slice(2);
 const exports = ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
-  'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl'];
+  'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl', 'validateTransactionContext',
+    'readTransactionSnapshot', 'transactionPreflightRpc', 'validateOperationRecoveryContext'];
 const stub = 'data:text/javascript,' + encodeURIComponent(exports
   .map(name => 'export const ' + name + '=globalThis.transferFixture.' + name + ';').join('\n'));
 const moduleUrl = 'data:text/javascript,' + encodeURIComponent(source
@@ -117,6 +118,12 @@ test('local safe transfers, receiver callbacks, and receipt recovery', async t =
       }
     }
   };
+  Object.assign(globalThis.transferFixture, {
+    validateTransactionContext: globalThis.transferFixture.validateLocalTransactionContext,
+    validateOperationRecoveryContext: globalThis.transferFixture.validateLocalTransactionContext,
+    readTransactionSnapshot: async () => (await globalThis.transferFixture.createRegistry()).snapshot(),
+    transactionPreflightRpc: (_, ...args) => globalThis.transferFixture.localRegistryRpc(...args)
+  });
   t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => abi }));
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
     getItem: key => storage.get(key) ?? null,

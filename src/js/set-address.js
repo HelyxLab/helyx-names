@@ -1,7 +1,6 @@
 import { getWalletSession } from './wallet.js';
-import { localRegistry } from './registry.local.js';
-import { createRegistry, normalizeName, registryAbiUrl } from './registry.js';
-import { genesisOperationSnapshot, recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { normalizeName, registryAbiUrl } from './registry.js';
+import { genesisOperationSnapshot, recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
@@ -53,7 +52,7 @@ function read(context) {
     || (Object.hasOwn(record, 'submittedNonce') && (record.hash === null
       || typeof record.submittedNonce !== 'string' || !quantity.test(record.submittedNonce)))
     || (Object.hasOwn(record, 'nonceVerified') && (record.nonceVerified !== true || record.hash === null))) {
-    throw new Error('Saved address update does not match the local wallet and contract.');
+    throw new Error('Saved address update does not match the wallet and contract.');
   }
   return record;
 }
@@ -63,11 +62,7 @@ function save(record) {
 }
 
 function sameSession(session) {
-  if (session !== getWalletSession()) throw new Error('Wallet changed. Return to the original local account and check pending status.');
-}
-
-async function reader(context) {
-  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
+  if (session !== getWalletSession()) throw new Error('Wallet changed. Return to the original account and check pending status.');
 }
 
 export function quoteAddressChange(label, destination) {
@@ -79,13 +74,17 @@ export function quoteClearAddress(label) {
 }
 
 async function quoteChange(label, destination, clearing = false) {
-  label = validateRegistrationParameters({ label, numYears: 1 }).label;
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
-  const snapshot = await (await reader(context)).snapshot();
+  const quote = await quoteChangeAt(await validateTransactionContext(), label, destination, clearing);
+  sameSession(session);
+  return quote;
+}
+
+async function quoteChangeAt(context, label, destination, clearing) {
+  label = validateRegistrationParameters({ label, numYears: 1 }).label;
+  const snapshot = await readTransactionSnapshot(context);
   const id = await snapshot.idOf(label);
   const [owner, expiry, resolved] = await Promise.all([snapshot.ownerOf(id), snapshot.expiries(id), snapshot.resolve(label)]);
-  sameSession(session);
   if (owner !== context.account) throw new Error('Only the current name owner can change the resolved address.');
   if (snapshot.timestamp > expiry) throw new Error('The name has expired, including its grace period for address changes.');
   if (clearing && resolved === zero) throw new Error('This name has no address to clear.');
@@ -95,24 +94,23 @@ async function quoteChange(label, destination, clearing = false) {
 
 export async function submitAddressChange(accepted) {
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   return withTransactionLock(context, async () => {
     sameSession(session);
     if (read(context)) throw new PendingAddressChangeError('An address update is already pending. Check its status before retrying.');
     await assertNoOtherPendingTransactions(context, session, 'address');
     sameSession(session);
-    const quote = accepted.address === zero ? await quoteClearAddress(accepted.label)
-      : await quoteAddressChange(accepted.label, accepted.address);
+    const quote = await quoteChangeAt(context, accepted.label, accepted.address, accepted.address === zero);
     if (Object.keys(quote).some(field => quote[field] !== accepted[field])) throw new Error('Address update details changed. Review the change again.');
-    const abi = await metadata();
-    const nonce = await rpc('eth_getTransactionCount', [context.account, 'pending']);
-    if (typeof nonce !== 'string' || !quantity.test(nonce)) throw new Error('Invalid local nonce.');
-    const record = { ...context, label: quote.label, address: quote.address, nonce, hash: null };
-    const tx = { from: context.account, to: context.contract, chainId: '0x7a69', nonce, value: '0x0', data: input(record, abi) };
-    // Simulation is required on the local Anvil RPC, which supports eth_call.
-    await rpc('eth_call', [tx, 'latest']);
-    await validateWalletTransactionContext(context);
+    const abi = await metadata(context);
+    const nonce = await transactionPreflightRpc(context, 'eth_getTransactionCount', [context.account, 'pending']);
+    if (typeof nonce !== 'string' || !quantity.test(nonce)) throw new Error('Invalid account nonce.');
+    const intent = { label: quote.label, address: quote.address, nonce, hash: null };
+    const tx = { from: context.account, to: context.contract, chainId: context.chainId, nonce, value: '0x0', data: input(intent, abi) };
+    await transactionPreflightRpc(context, 'eth_call', [tx, 'latest']);
+    const fresh = await validateWalletTransactionContext(context);
     sameSession(session);
+    const record = { ...(context.chainId === '0x1d' ? fresh : context), ...intent };
     save(record);
     let hash;
     try { hash = await session.provider.request({ method: 'eth_sendTransaction', params: [tx] }); } catch (error) {
@@ -187,7 +185,7 @@ export async function reconcileAddressUnderLock(context, session, settle = true,
     return summary;
   }
   const final = state === 'success' ? (record.chainId === '0x1d' ? result.inspection
-    : await budget.read(20, async () => readFinal(await (await reader(context)).snapshot(), receipt))) : undefined;
+    : await budget.read(20, async () => readFinal(await readTransactionSnapshot(context), receipt))) : undefined;
   if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
   const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
   if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);

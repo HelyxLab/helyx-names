@@ -45,6 +45,28 @@ For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` f
 
 Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Production writes remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
+## M5.3 private mainnet testing
+
+After review, prepare a fresh static staging directory inside the isolated test environment. Run these commands from the reviewed Helyx Names checkout.
+
+```sh
+stage="$HOME/Projetos/helyx-names-mainnet-test/m5.3"
+mkdir "$stage" &&
+  cp -R index.html about.html developers.html legal.html licenses.html src assets public "$stage/"
+```
+
+In the staged copy of `src/js/registry.local.js`, set `walletNetworkMode` to `'production'` and populate `privateGenesisTestAccounts` with the approved 20-byte EVM addresses. Keep those addresses in the isolated copy. Leave `genesisRegistry.writesEnabled` set to `false`. Serve the files from loopback.
+
+```sh
+python3 -m http.server 8766 --bind 127.0.0.1 --directory "$stage"
+```
+
+Open `http://127.0.0.1:8766` as a top-level page. Use a browser with Web Locks and a dedicated, approved test wallet on Genesis L1 chain 29. A different origin, an empty or invalid allowlist, an unlisted account, or the wrong chain blocks wallet transaction requests. Check those cases before requesting separate approval for live transactions. Preserve this origin and the browser profile’s storage so pending records and Reveal secrets remain recoverable.
+
+Before signing, the frontend checks both fixed providers against the verified deployment block and runtime, pins operation state to a recent block with a linked descendant, and checks the wallet RPC against the signing block and runtime. The five-minute checkpoint freshness ceiling also applies to this preflight. The wallet can change transaction fields before signing. Verify the displayed chain, account, registry, action, value, and fees in the wallet. A provider disagreement or unavailable required RPC blocks preflight or leaves an already submitted intent pending. Use the original allowlisted wallet and the recovery controls before retrying an interrupted operation.
+
+This browser gate controls the staged frontend. The on-chain registry remains callable independently, and the gate assumes a trusted local server, browser profile, and wallet. The approved multi-RPC trust model still applies.
+
 ## Registry and administrator behavior
 
 - Labels contain 1–63 lowercase ASCII letters, digits, or hyphens, with no leading or trailing hyphen. Names of one and two characters are reserved at deployment. Registration and renewal are in whole years, from one to ten, subject to the ten-year expiration limit. Anyone can renew a name during its renewal window. Expired names have a 30-day renewal grace period before becoming available again.

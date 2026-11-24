@@ -38,7 +38,12 @@ test('primary name writes use the real local transaction and recovery modules', 
     cpSync(src, dir, { recursive: true });
     writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
     const config = join(dir, 'registry.local.js');
-    writeFileSync(config, readFileSync(config, 'utf8').replace("abiVersion: '5.0'", "abiVersion: '" + abiVersion + "'"));
+    let localConfig = readFileSync(config, 'utf8').replace("abiVersion: '5.0'", "abiVersion: '" + abiVersion + "'");
+    if (name === 'genesis') {
+      localConfig = localConfig.replace("walletNetworkMode = 'local'", "walletNetworkMode = 'production'")
+        .replace('privateGenesisTestAccounts = Object.freeze([])', 'privateGenesisTestAccounts = Object.freeze([' + JSON.stringify(account) + '])');
+    }
+    writeFileSync(config, localConfig);
     if (name === 'genesis') {
       const config = join(dir, 'registry.production.js');
       writeFileSync(config, readFileSync(config, 'utf8').replace(/^  deployment$/m, '  deployment: ' + JSON.stringify({
@@ -69,6 +74,8 @@ test('primary name writes use the real local transaction and recovery modules', 
       else delete globalThis[name];
     });
   }
+  mockGlobal('location', { origin: 'http://127.0.0.1:8766' });
+  mockGlobal('top', globalThis);
   mockGlobal('localStorage', {
     getItem: key => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),

@@ -1645,12 +1645,18 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   }
   mkdirSync(join(folder, 'vendor'));
   copyFileSync(new URL('vendor/keccak256.js', source), join(folder, 'vendor', 'keccak256.js'));
+  copyFileSync(new URL('primary-name.js', source), join(folder, 'primary-name.js'));
   writeFileSync(join(folder, 'registry.production.js'),
-    readFileSync(new URL('registry.production.js', source), 'utf8').replace(/^  deployment$/m, '  deployment: ' + JSON.stringify(deployment)));
+    readFileSync(new URL('registry.production.js', source), 'utf8').replace(/^  deployment$/m,
+      '  deployment: { ...' + JSON.stringify(deployment) + ', blockNumber: 16n, blockHash: ' + JSON.stringify(hashOf('1')) + ' }'));
+  const config = join(folder, 'registry.local.js');
+  writeFileSync(config, readFileSync(config, 'utf8').replace("walletNetworkMode = 'local'", "walletNetworkMode = 'production'")
+    .replace('privateGenesisTestAccounts = Object.freeze([])', 'privateGenesisTestAccounts = Object.freeze([' + JSON.stringify(account) + '])'));
   writeFileSync(join(folder, 'wallet.js'), 'export const getWalletSession = () => globalThis.genesisRecoverySession;');
   t.after(() => { delete globalThis.genesisRecoverySession; });
   const { recoverOperation, recoverTransaction, recheckRecovery } = await import(pathToFileURL(join(folder, 'transaction-recovery.js')).href);
   const api = Object.assign({}, ...await Promise.all(modules.map(name => import(pathToFileURL(join(folder, name + '.js')).href))));
+  Object.assign(api, await import(pathToFileURL(join(folder, 'primary-name.js')).href));
   const { calculateCommitment } = await import(pathToFileURL(join(folder, 'commitment.js')).href);
   const genesisAbi = { ...JSON.parse(readFileSync(new URL('abi/GL1Names.v5.1.json', source))), runtimeCodeSha256: abi.runtimeCodeSha256 };
   const methods = genesisAbi.methodIdentifiers;
@@ -1685,6 +1691,8 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
   const locks = new Set();
   const tokenId = '0xb39c69d9bdfcadf79b415157306eba32f393029bfec231cd5c189873801c44ee';
   for (const [name, value] of [
+    ['location', { origin: 'http://127.0.0.1:8766' }],
+    ['top', globalThis],
     ['localStorage', { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key) }],
     ['navigator', { locks: { async request(key, options, callback) {
@@ -1695,7 +1703,7 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     } } }]
   ]) {
     const old = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { configurable: true, value });
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
     t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
   }
   let snapshot, hook, calls, historyLogs, commitProbe;
@@ -1724,6 +1732,10 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
       case 'eth_getTransactionByHash': result = snapshot.txs.get(params[0]); break;
       case 'eth_getTransactionReceipt': result = snapshot.receipts.get(params[0]); break;
       case 'eth_getTransactionCount': result = snapshot.receipts.size ? '0x6' : '0x5'; break;
+      case 'eth_getBalance':
+        assert.equal(params[0], account);
+        assert.equal(params[1].requireCanonical, true);
+        result = '0xa0'; break;
       case 'eth_getCode':
         assert.equal(params[1].requireCanonical, true);
         assert.ok(snapshot.blocks.some(block => block.hash === params[1].blockHash));
@@ -1745,6 +1757,12 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
           case methods['ownerOf(uint256)']:
           case methods['resolve(string)']: result = '0x' + word(account); break;
           case methods['expiries(uint256)']: result = '0x' + word(999); break;
+          case methods['registrationVersions(uint256)']: result = '0x' + word(1); break;
+          case methods['available(string)']: result = '0x' + word(1); break;
+          case methods['rentPrice(string,uint256)']: result = '0x' + word(7); break;
+          case methods['renew(string,uint256,uint256)']:
+          case methods['safeTransferFrom(address,address,uint256)']:
+          case methods['setAddr(string,address)']: result = '0x'; break;
           case methods['cancelCommitment(bytes32)']: result = commitProbe; break;
           default: assert.fail('Unexpected contract call ' + call.data.slice(0, 10));
         }
@@ -1983,6 +2001,145 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     snapshot = setMined({ input, value, ...changes });
     Object.assign(snapshot.receipts.values().next().value.logs[0], { topics, data });
   }
+
+  function privateWallet(send, { keepHistory = false, walletChain = genesisChain, walletAccounts = [account],
+    beforeSigningBlock } = {}) {
+    if (!keepHistory) {
+      snapshot.txs.clear();
+      snapshot.receipts.clear();
+      const now = BigInt(Math.floor(Date.now() / 1000));
+      snapshot.blocks = snapshot.blocks.map((block, index) => ({ ...block, transactions: [],
+        timestamp: hex(now - 45n + BigInt(index) * 15n) }));
+      hook = (method, [call]) => method === 'eth_call' && call.data.startsWith(methods['expiries(uint256)'])
+        ? '0x' + word(now + year) : undefined;
+    }
+    globalThis.genesisRecoverySession = { ...session, provider: { async request({ method, params }) {
+      if (method === 'eth_accounts') return walletAccounts;
+      if (method === 'eth_chainId') return walletChain;
+      if (method === 'eth_getBlockByNumber') {
+        beforeSigningBlock?.();
+        return snapshot.blocks.find(block => block.number === params[0]);
+      }
+      if (method === 'eth_getCode') return code;
+      assert.equal(method, 'eth_sendTransaction');
+      assert.ok(locks.size, 'the wallet is called under the account Web Lock');
+      return send(params[0]);
+    } } };
+  }
+
+  await scenario('private write authorization requires the exact top-level loopback origin, account, and network', async () => {
+    const failSend = () => assert.fail('Unauthorized wallet prompt');
+    privateWallet(failSend);
+    const wallet = globalThis.genesisRecoverySession;
+    for (const origin of ['http://localhost:8766', 'http://127.0.0.1:8000', 'https://127.0.0.1:8766',
+      'https://helyx.example', 'null']) {
+      globalThis.location = { origin };
+      try { await assert.rejects(api.clearPrimaryName(), /writes are disabled/); }
+      finally { globalThis.location = { origin: 'http://127.0.0.1:8766' }; }
+    }
+    globalThis.top = {};
+    try { await assert.rejects(api.clearPrimaryName(), /writes are disabled/); }
+    finally { globalThis.top = globalThis; }
+    globalThis.genesisRecoverySession = { ...wallet, account: recipient };
+    await assert.rejects(api.clearPrimaryName(), /allowlisted/);
+    globalThis.genesisRecoverySession = { ...wallet, chainId: '0x7a69' };
+    await assert.rejects(api.clearPrimaryName(), /Genesis L1 chain 29/);
+    await assert.rejects(api.recoverPrimaryName(), /Genesis L1 chain 29/);
+    privateWallet(failSend, { walletChain: '0x7a69' });
+    await assert.rejects(api.clearPrimaryName(), /network changed/);
+    privateWallet(failSend, { walletAccounts: [recipient] });
+    await assert.rejects(api.clearPrimaryName(), /account or network changed/);
+    assert.equal(calls.length, 0);
+    assert.equal(storage.size, 0);
+  });
+
+  await scenario('a Genesis RPC chain, deployment, or pending nonce conflict stops before signing', async () => {
+    privateWallet(() => assert.fail('Conflicting data reached the wallet prompt'));
+    for (const [methodToAlter, override] of [['eth_chainId', () => '0x7a69'],
+      ['eth_getBlockByNumber', block => ({ ...block, hash: hashOf('9') })], ['eth_getCode', () => '0x60ff'],
+      ['eth_getTransactionCount', () => '0x25']]) {
+      hook = (method, _, witness, result) => witness && method === methodToAlter ? override(result) : undefined;
+      await assert.rejects(api.clearPrimaryName(), /RPCs disagree/);
+      assert.equal(storage.size, 0);
+    }
+  });
+
+  await scenario('account changes during the Genesis wallet signing preflight cannot prompt or create an attempt', async () => {
+    privateWallet(() => assert.fail('Stale session reached the wallet prompt'), {
+      beforeSigningBlock() { globalThis.genesisRecoverySession = { ...session, account: recipient }; }
+    });
+    await assert.rejects(api.clearPrimaryName(), /Wallet changed/);
+    assert.equal(storage.size, 0);
+  });
+
+  for (const [name, operation, prepare, submit, selector] of [
+    ['Commit', 'registration', null, () => api.submitCommitment(params), 'commit(bytes32)'],
+    ['Renewal', 'renewal', () => api.quoteRenewal(params), api.submitRenewal, 'renew(string,uint256,uint256)'],
+    ['Set Address', 'address', () => api.quoteAddressChange(params.label, recipient), api.submitAddressChange, 'setAddr(string,address)'],
+    ['Clear Address', 'address', () => api.quoteClearAddress(params.label), api.submitAddressChange, 'setAddr(string,address)'],
+    ['Transfer', 'transfer', () => api.quoteTransfer(params.label, recipient), api.submitTransfer, 'safeTransferFrom(address,address,uint256)'],
+    ['Set Primary Name', 'primaryName', null, () => api.setPrimaryName(params.label), 'setPrimaryName(string)'],
+    ['Clear Primary Name', 'primaryName', null, () => api.clearPrimaryName(), 'clearPrimaryName()']
+  ]) {
+    await scenario('private Genesis signing persists the ' + name + ' intent', async () => {
+      const prompts = [];
+      const key = api.pendingOperationKey(operation, record);
+      privateWallet(tx => {
+        prompts.push({ tx, saved: JSON.parse(storage.get(key)), locked: locks.size });
+        throw new Error('Wallet transport interrupted');
+      });
+      const quote = await prepare?.();
+      const result = await submit(quote).catch(error => {
+        assert.match(error.message, /unresolved|outcome unknown/);
+        return { state: 'unknown' };
+      });
+      assert.equal(result.state, 'unknown');
+      assert.ok(storage.has(key));
+      await assert.rejects(submit(quote), /pending|recover/i);
+      assert.equal(prompts.length, 1);
+      const [{ tx, saved, locked }] = prompts;
+      assert.equal(locked, 1);
+      assert.deepEqual([tx.chainId, tx.from, tx.to, tx.nonce], [genesisChain, account, contract, '0x5']);
+      assert.equal(tx.value, operation === 'renewal' ? '0x7' : '0x0');
+      assert.ok(tx.data.startsWith(methods[selector]));
+      if (operation === 'address') assert.equal(tx.data, addressData(saved.address));
+      assert.equal(saved.chainId, genesisChain);
+      assert.equal(saved.deploymentTxHash, deployment.deploymentTxHash);
+      assert.equal(saved.anchorBlockHash, included.hash);
+      if (operation === 'registration') {
+        assert.equal(saved.commitState, 'requesting');
+        assert.equal(tx.data, methods[selector] + saved.commitment.slice(2));
+        assert.ok(!JSON.stringify(calls).includes(saved.secret.slice(2)));
+      } else {
+        assert.equal(saved.hash, null);
+      }
+    });
+  }
+
+  await scenario('a Genesis hash returned after a wallet change stays with the original account and waits for paired recovery', async () => {
+    privateWallet(() => {
+      globalThis.genesisRecoverySession = { ...session, account: recipient };
+      return originalHash;
+    });
+    const wallet = globalThis.genesisRecoverySession;
+    await assert.rejects(api.clearPrimaryName(), /Wallet session changed|Wallet changed/);
+    const key = api.pendingOperationKey('primaryName', record);
+    const saved = JSON.parse(storage.get(key));
+    assert.equal(saved.account, account);
+    assert.equal(saved.hash, originalHash);
+    globalThis.genesisRecoverySession = wallet;
+    const input = methods['clearPrimaryName()'];
+    mineOperation(input, '0x0', [event('PrimaryNameCleared(address)'), '0x' + word(account)], '0x');
+    // The attempt was anchored at included, so keep that canonical block when mining.
+    hook = (method, _, witness, receipt) => witness && method === 'eth_getTransactionReceipt'
+      ? { ...receipt, status: '0x0', logs: [] } : undefined;
+    assert.equal((await api.recoverPrimaryName()).state, 'unknown');
+    assert.deepEqual(JSON.parse(storage.get(key)), saved);
+    hook = undefined;
+    assert.equal((await api.recoverPrimaryName()).state, 'success');
+    assert.equal(storage.has(key), false);
+  });
+
   for (const [operation, method, fields, input, value, topics, data] of operations) {
     await scenario('Genesis operation ' + operation + (fields.address?.endsWith('0000') ? ' clear' : '') + ' settles only with its event', async () => {
       const key = store(operation, fields);
@@ -2067,6 +2224,28 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     historyLogs = snapshot.receipts.get(originalHash).logs;
     return saved;
   }
+
+  await scenario('private Genesis Reveal uses the verified commitment and never sends secret calldata to either RPC', async () => {
+    const commitment = commitRecord({ age: -600n });
+    const prompts = [];
+    privateWallet(tx => {
+      prompts.push({ tx, saved: JSON.parse(storage.get(registrationKey)) });
+      throw new Error('Wallet transport interrupted');
+    }, { keepHistory: true });
+    const quote = await api.quoteRegistration();
+    assert.equal((await api.completeRegistration(quote)).state, 'revealUnknown');
+    await assert.rejects(api.completeRegistration(quote), /unexpired commitment with no unresolved reveal/);
+    await assert.rejects(api.discardPendingRegistration(), /may still be submitted/);
+    assert.equal(JSON.parse(storage.get(registrationKey)).secret, commitment.secret);
+    assert.ok(!JSON.stringify(calls).includes(commitment.secret.slice(2)));
+    assert.equal(prompts.length, 1);
+    const [{ tx, saved }] = prompts;
+    assert.equal(saved.secret, commitment.secret);
+    assert.equal(saved.reveal.state, 'requesting');
+    assert.equal(saved.reveal.anchor.anchorBlockHash, descendant.hash);
+    assert.deepEqual([tx.chainId, tx.to, tx.value], [genesisChain, contract, '0x7']);
+    assert.equal(tx.data, methods['register(string,uint256,bytes32)'] + word(96) + word(1) + saved.secret.slice(2) + labelData);
+  });
 
   await scenario('a hashless Genesis Commit recovers live state without binding the wallet hash or nonce', async () => {
     const saved = { ...commitRecord({ age: -60n }), commitState: 'uncertain', commitTxHash: null };

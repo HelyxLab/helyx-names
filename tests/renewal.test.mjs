@@ -18,7 +18,8 @@ const selector = abi.methodIdentifiers['renew(string,uint256,uint256)'];
 const event = abi.eventIdentifiers['NameRenewed(uint256,string,uint256)'];
 const stub = 'data:text/javascript,' + encodeURIComponent(
   ['getWalletSession', 'localRegistry', 'createRegistry', 'validateLocalTransactionContext', 'validateWalletTransactionContext',
-    'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
+    'validateRegistrationParameters', 'localRegistryRpc', 'registryAbiUrl', 'validateTransactionContext',
+    'readTransactionSnapshot', 'transactionPreflightRpc', 'validateOperationRecoveryContext'].map(name => 'export const ' + name + '=globalThis.fixture.' + name + ';').join('\n')
 );
 const moduleSource = source
   .replace(/^import (.+) from '(.+?)';$/gm, (_, bindings, path) =>
@@ -101,6 +102,12 @@ test('local renewal quotes, payments, receipts and recovery', async t => {
       }
     }
   };
+  Object.assign(globalThis.fixture, {
+    validateTransactionContext: globalThis.fixture.validateLocalTransactionContext,
+    validateOperationRecoveryContext: globalThis.fixture.validateLocalTransactionContext,
+    readTransactionSnapshot: async () => (await globalThis.fixture.createRegistry()).snapshot(),
+    transactionPreflightRpc: (_, ...args) => globalThis.fixture.localRegistryRpc(...args)
+  });
   t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => abi }));
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
     getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),

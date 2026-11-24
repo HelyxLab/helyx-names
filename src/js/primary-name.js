@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
-import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
-import { createRegistry, encodeString, normalizeName, registryAbiUrl, verifyRegistryRuntime } from './registry.js';
-import { recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, localRegistryRpc as rpc, validateLocalTransactionContext, validateWalletTransactionContext, walletErrorCodes } from './registration.js';
+import { assertLocalWritesEnabled, assertPrivateGenesisTestSession, localRegistry, walletNetworkMode } from './registry.local.js';
+import { encodeString, normalizeName, registryAbiUrl, verifyRegistryRuntime } from './registry.js';
+import { recoveryAbiVersion, validateOperationRecoveryContext, verifyRecoveryAbi, localRegistryRpc as rpc, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, walletErrorCodes } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, PendingTransactionError, withTransactionLock } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 import { keccak_256 } from './vendor/keccak256.js';
@@ -64,7 +64,7 @@ function save(record) {
 }
 
 function assertSession(session) {
-  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account and check pending status.');
+  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original account and check pending status.');
 }
 
 export function setPrimaryName(label) {
@@ -76,13 +76,14 @@ export function clearPrimaryName() {
 }
 
 async function submitPrimaryName(label, clear) {
-  requirePrimaryNameWrites();
+  if (walletNetworkMode === 'local') requirePrimaryNameWrites();
+  else assertPrivateGenesisTestSession(getWalletSession());
   if (!clear) {
     label = normalizeName(label);
     if (!label) throw new Error('Invalid .gl1 label.');
   }
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   return withTransactionLock(context, async () => {
     assertSession(session);
     const requireNoPending = () => {
@@ -90,16 +91,16 @@ async function submitPrimaryName(label, clear) {
     };
     requireNoPending();
     await assertNoOtherPendingTransactions(context, session, 'primaryName');
-    const abi = await metadata();
+    const abi = await metadata(context);
     if (!clear) {
-      const registry = await createRegistry({ ...localRegistry, address: context.contract, expectedChainId: localRegistry.chainId });
+      const snapshot = await readTransactionSnapshot(context);
       // The verified registry returns zero for an unregistered or expired name.
-      if (await registry.resolve(label) !== context.account) {
+      if (await snapshot.resolve(label) !== context.account) {
         throw new Error('Select an active .gl1 name that resolves to your connected wallet.');
       }
     }
-    const nonce = await rpc('eth_getTransactionCount', [context.account, 'pending']);
-    if (!isQuantity(nonce)) throw new Error('Invalid local nonce.');
+    const nonce = await transactionPreflightRpc(context, 'eth_getTransactionCount', [context.account, 'pending']);
+    if (!isQuantity(nonce)) throw new Error('Invalid account nonce.');
     const signingContext = await validateWalletTransactionContext(context);
     assertSession(session);
     requireNoPending();
@@ -132,9 +133,9 @@ async function submitPrimaryName(label, clear) {
 
 export async function recoverPrimaryName(hash) {
   const session = getWalletSession();
-  if (session.chainId !== '0x1d') requirePrimaryNameWrites();
-  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
+  if (walletNetworkMode === 'local' && session.chainId !== '0x1d') requirePrimaryNameWrites();
   const context = await validateOperationRecoveryContext(session);
+  const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   return withTransactionLock(context, () => reconcilePrimaryNameUnderLock(context, session, true, candidateHash));
 }
 

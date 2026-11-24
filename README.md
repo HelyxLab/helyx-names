@@ -44,7 +44,7 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 | M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
 | M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
 | M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
-| M5 · Deployed registry validation | In progress | M5.1 configures and verifies read-only lookup. Browser validation from the intended origin and live operation settlement and recovery remain pending. |
+| M5 · Deployed registry validation | In progress | M5.1 verifies read-only lookup. M5.3 adds an opt-in [private mainnet test configuration](contracts/README.md#m53-private-mainnet-testing). Live write and recovery testing awaits approval. |
 | M6 · Release readiness | Pending | Review deployment evidence, publish verified integration details, and obtain explicit approval for production write activation. |
 | M7 · Launch & Community Feedback | Pending | Present the MVP privately to the Genesis L1 developer, publish announcements and developer-facing documentation, and collect initial user feedback. |
 

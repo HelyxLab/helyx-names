@@ -213,7 +213,7 @@ function mountGenesisUi(registryConfig, options) {
     },
     window: { location: new URL('http://localhost:8000/'), history: { pushState() {} }, addEventListener() {} },
     URL, normalizeInput: normalizeName, isShortNameReserved,
-    walletNetworkMode: 'production', genesisRegistry: registryConfig,
+    walletNetworkMode: 'production', genesisRegistry: registryConfig, privateGenesisTestingEnabled: () => false,
     createRegistry: forbidden, readMyNames: forbidden, bindPrimaryName: forbidden,
     getWalletSession: forbidden, onWalletSessionChange: forbidden,
     get localRegistry() { return forbidden(); },

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { localRegistry } from '../src/js/registry.local.js';
+import { genesisRegistry } from '../src/js/registry.production.js';
 import { normalizeName } from '../src/js/registry.js';
 import { pendingOperationKey, TransactionLockBusyError } from '../src/js/transaction-coordination.js';
 
@@ -27,7 +28,8 @@ class Element {
   focus() { this.focused = true; }
 }
 
-function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending = 'none', connected = true } = {}) {
+function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending = 'none', connected = true,
+  privateGenesis = false } = {}) {
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, new Element());
@@ -38,7 +40,7 @@ function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending 
   });
   const window = Object.assign(new Element(), { localStorage: {} });
   const calls = [];
-  let session = { account: connected ? account : '', chainId: '0x7a69' };
+  let session = { account: connected ? account : '', chainId: privateGenesis ? '0x1d' : '0x7a69' };
   let onChange;
   const controls = {
     read: () => name,
@@ -49,14 +51,16 @@ function open({ abiVersion = '5.1', mode = 'local', name = 'helyx.gl1', pending 
   };
   const refresh = runInNewContext(source, {
     document, window, AbortController, normalizeName, pendingOperationKey, setTimeout, clearTimeout,
-    localRegistry: { ...localRegistry, abiVersion }, walletNetworkMode: mode,
+    localRegistry: { ...localRegistry, abiVersion }, walletNetworkMode: mode, genesisRegistry,
+    privateGenesisTestingEnabled: () => privateGenesis, isPrivateGenesisTestAccount: candidate => candidate === account,
     getWalletSession: () => session, onWalletSessionChange: callback => { onChange = callback; },
     async createRegistry(options) {
       assert.equal(options.abiVersion, '5.1');
-      assert.equal(options.expectedChainId, 31337n);
+      assert.equal(options.expectedChainId, privateGenesis ? 29n : 31337n);
+      assert.equal(options.address, privateGenesis ? genesisRegistry.deployment.address : localRegistry.address);
       return {
         async deploymentAnchor(hash) {
-          assert.equal(hash, localRegistry.deploymentTxHash);
+          assert.equal(hash, privateGenesis ? genesisRegistry.deployment.deploymentTxHash : localRegistry.deploymentTxHash);
           calls.push(['verify']);
           return controls.verify();
         },
@@ -88,6 +92,21 @@ test('Anvil 5.0 and Genesis mode leave the panel hidden without wiring any opera
     assert.equal(view.node('').hidden, true);
     assert.deepEqual(view.node('form').handlers, {});
     assert.deepEqual(view.calls, []);
+  }
+});
+
+test('private Genesis primary name controls follow the allowlisted account and chain', async () => {
+  const view = open({ mode: 'production', abiVersion: '5.0', privateGenesis: true });
+  await loaded();
+  assert.equal(view.node('').hidden, false);
+  assert.equal(view.node('set').disabled, false);
+  assert.deepEqual(view.calls, [['verify'], ['read', account], ['recover']]);
+  for (const session of [{ account: other, chainId: '0x1d' }, { account, chainId: '0x7a69' }]) {
+    await view.switchWallet(session);
+    assert.equal(view.node('set').disabled, true);
+    assert.equal(view.node('clear').disabled, true);
+    assert.equal(view.node('check').disabled, true);
+    assert.equal(view.calls.length, 3);
   }
 });
 

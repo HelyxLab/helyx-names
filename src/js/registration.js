@@ -1,7 +1,7 @@
 // Commitments are hashed locally. Only the selected wallet receives the Reveal submission calldata.
 import { getWalletSession } from './wallet.js';
 import { genesisRegistry } from './registry.production.js';
-import { assertLocalWritesEnabled, localRegistry } from './registry.local.js';
+import { assertLocalWritesEnabled, assertPrivateGenesisTestSession, localRegistry, walletNetworkMode } from './registry.local.js';
 import { calculateCommitment } from './commitment.js';
 import { createRegistry, isShortNameReserved, normalizeName, verifyRegistryRuntime, registryAbiUrl } from './registry.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock } from './transaction-coordination.js';
@@ -81,14 +81,8 @@ export function validateRegistrationContext() {
   return validateContext();
 }
 
-async function validateContext(abi, expectedContext) {
-  localEndpoint();
-  const session = getWalletSession();
-  if (!session.provider || typeof session.provider.request !== 'function'
-    || !ADDRESS.test(session.account) || session.account.toLowerCase() === ZERO_ADDRESS) {
-    throw new Error('Connect a disposable local EVM wallet account.');
-  }
-  async function walletRead(method, params = []) {
+function walletReader(session, networkName) {
+  return async (method, params = []) => {
     let timer;
     let timedOut = false;
     try {
@@ -107,11 +101,21 @@ async function validateContext(abi, expectedContext) {
       if (walletErrorCodes(error).includes(4100)) {
         throw Object.assign(new Error('Wallet authorization check failed (4100) during ' + method + '. No transaction was requested.'), { code: 4100 });
       }
-      throw new Error('Wallet could not verify Local Anvil (' + method + '). Check the wallet RPC and retry.');
+      throw new Error('Wallet could not verify ' + networkName + ' (' + method + '). Check the wallet RPC and retry.');
     } finally {
       clearTimeout(timer);
     }
+  };
+}
+
+async function validateContext(abi, expectedContext) {
+  localEndpoint();
+  const session = getWalletSession();
+  if (!session.provider || typeof session.provider.request !== 'function'
+    || !ADDRESS.test(session.account) || session.account.toLowerCase() === ZERO_ADDRESS) {
+    throw new Error('Connect a disposable local EVM wallet account.');
   }
+  const walletRead = walletReader(session, 'Local Anvil');
   async function checkWalletAndChain() {
     const [accounts, walletChain, rpcChain] = await Promise.all([
       walletRead('eth_accounts'),
@@ -335,7 +339,7 @@ function prepareRegistration(context, parameters) {
 // Hashes and secrets from storage remain untrusted until reconciled on-chain.
 export async function recoverPendingRegistration() {
   const initialSession = getWalletSession();
-  const genesis = initialSession.chainId === '0x1d';
+  const genesis = walletNetworkMode !== 'local' || initialSession.chainId === '0x1d';
   const context = genesis ? await validateOperationRecoveryContext(initialSession) : await validateRegistrationContext();
   const session = genesis ? initialSession : getWalletSession();
   const record = storedRecord(context);
@@ -347,8 +351,9 @@ export async function recoverPendingRegistration() {
 
 async function withRegistrationLock(action, recovery = false) {
   const session = getWalletSession();
-  const context = recovery && session.chainId === '0x1d'
-    ? await validateOperationRecoveryContext(session) : await validateRegistrationContext();
+  const context = recovery && (walletNetworkMode !== 'local' || session.chainId === '0x1d')
+    ? await validateOperationRecoveryContext(session)
+    : walletNetworkMode === 'local' ? await validateRegistrationContext() : await validateGenesisTransactionContext();
   return withTransactionLock(context, async () => {
     assertSession(session);
     return action(context, session);
@@ -417,8 +422,13 @@ export async function validateLocalTransactionContext() {
   return validateContext(await metadata());
 }
 
+export function validateTransactionContext() {
+  return walletNetworkMode === 'local' ? validateLocalTransactionContext() : validateGenesisTransactionContext();
+}
+
 // Only signing needs the wallet's block and bytecode queries.
-export async function validateWalletTransactionContext(expectedContext) {
+export async function validateWalletTransactionContext(expectedContext, savedAnchor) {
+  if (walletNetworkMode !== 'local') return validateGenesisTransactionContext(expectedContext, true, savedAnchor);
   assertLocalWritesEnabled();
   if (!expectedContext) throw new Error('Missing local transaction context. Review the action again.');
   return validateContext(await metadata(), expectedContext);
@@ -436,13 +446,96 @@ export function verifyRecoveryAbi(context, abi) {
 }
 
 export async function validateOperationRecoveryContext(session) {
-  if (session.chainId !== '0x1d') return validateLocalTransactionContext();
+  if (walletNetworkMode === 'local' && session.chainId !== '0x1d') return validateLocalTransactionContext();
+  assertPrivateGenesisTestSession(session);
   assertSession(session);
+  return genesisContext(session);
+}
+
+function genesisContext(session) {
   const context = { chainId: session.chainId, account: session.account?.toLowerCase(),
     contract: genesisRegistry.deployment?.address?.toLowerCase(), deploymentTxHash: genesisRegistry.deployment?.deploymentTxHash };
   assertGenesisRecoveryDeployment(context);
-  if (!session.provider || !ADDRESS.test(context.account)) throw new Error('Connect the original Genesis wallet to recover this operation.');
   return context;
+}
+
+async function validateGenesisTransactionContext(expected, signing = false, savedAnchor) {
+  const session = getWalletSession();
+  assertPrivateGenesisTestSession(session);
+  const context = genesisContext(session);
+  if (signing && (!validAnchor(expected) || Object.keys(context).some(key => context[key] !== expected[key]))) {
+    throw new Error('Genesis transaction context changed. Review the action again.');
+  }
+  const deployment = genesisRegistry.deployment;
+  if (typeof deployment.blockNumber !== 'bigint' || !HASH.test(deployment.blockHash)) {
+    throw new Error('Missing verified Genesis deployment block.');
+  }
+  const walletRead = walletReader(session, 'Genesis L1');
+  async function checkWallet() {
+    const [accounts, chain] = await Promise.all([walletRead('eth_accounts'), walletRead('eth_chainId')]);
+    assertSession(session);
+    assertPrivateGenesisTestSession(session);
+    if (chain !== context.chainId || !Array.isArray(accounts) || typeof accounts[0] !== 'string'
+      || accounts[0].toLowerCase() !== context.account) {
+      throw new Error('Wallet account or network changed. Review the action again.');
+    }
+  }
+  await checkWallet();
+  const pair = createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair();
+  const { request } = pair;
+  const creation = { anchorBlockNumber: '0x' + deployment.blockNumber.toString(16), anchorBlockHash: deployment.blockHash };
+  if (await request('eth_chainId', []) !== context.chainId) throw new Error('Unexpected Genesis RPC chain ID.');
+  await verifyRecoveryAnchor(request, creation);
+  const { block, child } = signing
+    ? await genesisCheckpointAt(request, expected.anchorBlockNumber, expected.anchorBlockHash)
+    : await genesisCommitmentCheckpoint(pair, creation.anchorBlockNumber, context);
+  if (BigInt(block.number) < deployment.blockNumber) throw new Error('Genesis checkpoint precedes deployment.');
+  const pin = { blockHash: block.hash, requireCanonical: true };
+  await verifyRegistryRuntime(await request('eth_getCode', [context.contract, pin]), deployment.runtimeCodeSha256, 'Genesis RPCs');
+  if (signing) {
+    const [walletBlock, code] = await Promise.all([walletRead('eth_getBlockByNumber', [block.number, false]),
+      walletRead('eth_getCode', [context.contract, block.number])]);
+    await verifyRegistryRuntime(code, deployment.runtimeCodeSha256, 'Wallet RPC');
+    if (walletBlock?.number !== block.number || walletBlock.hash?.toLowerCase() !== block.hash) {
+      throw new Error('Wallet RPC and Genesis settlement providers disagree on the signing block.');
+    }
+    const recheckedWalletBlock = await walletRead('eth_getBlockByNumber', [block.number, false]);
+    if (recheckedWalletBlock?.number !== block.number || recheckedWalletBlock.hash?.toLowerCase() !== block.hash) {
+      throw new Error('Wallet signing block changed. Review the action again.');
+    }
+    if (savedAnchor) await verifyRecoveryAnchor(request, savedAnchor);
+  }
+  await recheckGenesisCommitmentCheckpoint(request, block, child);
+  await checkWallet();
+  requireFreshGenesisCheckpoint(block.timestamp);
+  return Object.freeze({ ...context, anchorBlockNumber: block.number, anchorBlockHash: block.hash });
+}
+
+export async function readTransactionSnapshot(context) {
+  if (context.chainId !== '0x1d') {
+    const reader = await createRegistry({ address: context.contract, rpcUrl: localEndpoint(),
+      expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
+    return reader.snapshot();
+  }
+  const request = createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair().request;
+  const block = await verifyRecoveryAnchor(request, context);
+  requireFreshGenesisCheckpoint(block.timestamp);
+  return genesisOperationSnapshot(context, block, request);
+}
+
+export async function transactionPreflightRpc(context, method, params, includeRevertData = false) {
+  if (context.chainId !== '0x1d') return rpc(method, params, includeRevertData);
+  const pin = { blockHash: context.anchorBlockHash, requireCanonical: true };
+  const request = createGenesisRecoveryReader(createRecoveryBudget(rpc)).pair().request;
+  if (method === 'eth_getTransactionCount') return request(method, [context.account, 'pending']);
+  if (method === 'eth_getBalance') return request(method, [context.account, pin]);
+  if (method === 'eth_call') {
+    const { from, to, data, value } = params[0];
+    const result = await request(method, [{ from, to, data, value }, pin], includeRevertData);
+    if (result !== '0x') throw new Error('Invalid Genesis transaction simulation response.');
+    return result;
+  }
+  throw new Error('Unsupported Genesis transaction preflight.');
 }
 
 export async function genesisOperationSnapshot(record, block, request) {
@@ -475,7 +568,7 @@ function verifyStoredCommitment(record) {
 }
 
 function assertSession(session) {
-  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account and check pending status.');
+  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original account and check pending status.');
 }
 
 export async function submitCommitment(parameters, onStage) {
@@ -483,14 +576,14 @@ export async function submitCommitment(parameters, onStage) {
     try { onStage?.(stage); } catch { /* UI feedback does not control submission. */ }
   }
   return withRegistrationLock(async (context, session) => {
-    const abi = await metadata();
-    await verifyRuntimeCode(context, abi);
+    const genesis = context.chainId === '0x1d';
+    const abi = await metadata(context);
+    if (!genesis) await verifyRuntimeCode(context, abi);
     await assertNoOtherPendingTransactions(context, session, 'registration');
     const params = validateRegistrationParameters(parameters);
     let commitContext = context;
     if (params.label.length < 3) {
-      const reader = await createRegistry({ address: context.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-      const snapshot = await reader.snapshot();
+      const snapshot = await readTransactionSnapshot(context);
       if (await isShortNameReserved(snapshot, params.label)) throw new Error('This short name is reserved until the on-chain release.');
       // Wallet preflight rechecks the exact history that authorized opening.
       commitContext = { ...context, anchorBlockNumber: '0x' + snapshot.blockNumber.toString(16), anchorBlockHash: snapshot.blockHash };
@@ -498,20 +591,21 @@ export async function submitCommitment(parameters, onStage) {
     assertSession(session);
     const record = prepareRegistration(commitContext, params);
     const commitment = calculateCommitment(record);
-    const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
-    if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local account nonce.');
+    const nonce = await transactionPreflightRpc(record, 'eth_getTransactionCount', [record.account, 'pending']);
+    if (typeof nonce !== 'string' || !QUANTITY.test(nonce)) throw new Error('Invalid account nonce.');
     await validateWalletTransactionContext(record);
     const requesting = { ...record, commitment, commitNonce: nonce, commitState: 'requesting' };
     assertSession(session);
     assertPendingRecordUnchanged(storedRecord, record);
     save(requesting);
     reportStage('wallet');
+    assertSession(session);
     let hash;
     try {
       // The commitment request is chain-bound and carries no payment.
       hash = await session.provider.request({
         method: 'eth_sendTransaction',
-        params: [{ from: record.account, to: record.contract, chainId: CHAIN_ID,
+        params: [{ from: record.account, to: record.contract, chainId: record.chainId,
           nonce, value: '0x0', data: abi.methodIdentifiers['commit(bytes32)'] + commitment.slice(2) }]
       });
     } catch (error) {
@@ -722,14 +816,18 @@ async function genesisCommitmentCheckpoint({ request, readBoth }, minimumHeight,
   const height = left < right ? left : right;
   if (height <= BigInt(minimumHeight)) throw new Error('Genesis checkpoint has no linked descendant.');
   const tag = '0x' + (height - 1n).toString(16);
-  const childTag = '0x' + height.toString(16);
   if (record.commitHistory && BigInt(tag) < BigInt(record.commitHistory.anchorBlockNumber)) {
     throw new Error('Genesis checkpoint is behind the saved history.');
   }
+  return genesisCheckpointAt(request, tag, tag === included?.number ? included.hash : undefined);
+}
+
+async function genesisCheckpointAt(request, tag, expectedHash) {
+  const childTag = '0x' + (BigInt(tag) + 1n).toString(16);
   const [block, child] = await Promise.all([request('eth_getBlockByNumber', [tag, false]),
     request('eth_getBlockByNumber', [childTag, false])]);
   if (block?.number !== tag || child?.number !== childTag || !HASH.test(block.hash) || !HASH.test(child.hash)
-    || (tag === included?.number && block.hash !== included.hash)
+    || (expectedHash && block.hash !== expectedHash)
     || child.parentHash !== block.hash || child.hash === block.hash) throw new Error('Genesis descendant does not match.');
   requireFreshGenesisCheckpoint(block.timestamp);
   return { block, child };
@@ -1022,18 +1120,17 @@ function registrationInput(record, abi) {
 }
 
 export function quoteRegistration() {
-  return withRegistrationLock((context, session) => quoteCommitment(storedRecord(context), session));
+  return withRegistrationLock((context, session) => quoteCommitment(context, storedRecord(context), session));
 }
 
-async function quoteCommitment(record, session) {
+async function quoteCommitment(context, record, session) {
   const progress = await checkCommitment(record, session);
   if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
-  return readRegistrationQuote(record, progress, session);
+  return readRegistrationQuote(record, progress, session, context);
 }
 
-async function readRegistrationQuote(record, progress, session, reader) {
-  reader ??= await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-  const snapshot = await reader.snapshot();
+async function readRegistrationQuote(record, progress, session, context, reader) {
+  const snapshot = reader ? await reader.snapshot() : await readTransactionSnapshot(context);
   const [available, price] = await Promise.all([
     snapshot.available(record.label), snapshot.rentPrice(record.label, record.numYears)
   ]);
@@ -1061,27 +1158,31 @@ function requireRegistrationQuote(accepted, current) {
 
 export async function completeRegistration(acceptedQuote) {
   return withRegistrationLock(async (context, session) => {
-    const abi = await metadata();
-    await verifyRuntimeCode(context, abi);
+    const genesis = context.chainId === '0x1d';
+    const abi = await metadata(context);
+    if (!genesis) await verifyRuntimeCode(context, abi);
     await assertNoOtherPendingTransactions(context, session, 'registration');
     assertSession(session);
     const progress = await checkCommitment(storedRecord(context), session);
     if (progress.state !== 'committed') throw new Error('A mature, unexpired commitment with no unresolved reveal is required.');
     const record = storedRecord(context);
     if (record?.commitTxHash !== progress.hash) throw new Error('The saved commitment changed. Check pending status again.');
-    const reader = await createRegistry({ address: record.contract, rpcUrl: localEndpoint(), expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-    const quote = await readRegistrationQuote(record, progress, session, reader);
+    const reader = genesis ? null : await createRegistry({ address: record.contract, rpcUrl: localEndpoint(),
+      expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
+    const quote = await readRegistrationQuote(record, progress, session, context, reader);
     requireRegistrationQuote(acceptedQuote, quote);
-    const nonce = await rpc('eth_getTransactionCount', [record.account, 'pending']);
-    if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce)) throw new Error('Invalid local nonce.');
-    const balance = await rpc('eth_getBalance', [record.account, 'pending']);
-    if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient local balance for the registration price.');
-    requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, reader));
-    const { anchorBlockNumber, anchorBlockHash } = await validateWalletTransactionContext(record);
+    const nonce = await transactionPreflightRpc(context, 'eth_getTransactionCount', [record.account, 'pending']);
+    if (typeof nonce !== 'string' || !QUANTITY.test(nonce)) throw new Error('Invalid account nonce.');
+    const balance = await transactionPreflightRpc(context, 'eth_getBalance', [record.account, 'pending']);
+    if (genesis && !QUANTITY.test(balance)) throw new Error('Invalid Genesis account balance.');
+    if (BigInt(balance) < BigInt(quote.price)) throw new Error('Insufficient balance for the registration price.');
+    if (!genesis) requireRegistrationQuote(quote, await readRegistrationQuote(record, progress, session, context, reader));
+    const { anchorBlockNumber, anchorBlockHash } = await (genesis
+      ? validateWalletTransactionContext(context, record) : validateWalletTransactionContext(record));
     assertSession(session);
     assertPendingRecordUnchanged(storedRecord, record);
     // Leave transaction simulation and gas estimation to the selected wallet.
-    const transaction = { from: record.account, to: record.contract, chainId: CHAIN_ID, nonce,
+    const transaction = { from: record.account, to: record.contract, chainId: record.chainId, nonce,
       value: '0x' + BigInt(quote.price).toString(16), data: registrationInput(record, abi) };
     const anchor = { anchorBlockNumber, anchorBlockHash };
     let pending = { ...record, revealTxHash: null, reveal: { state: 'requesting', nonce, price: quote.price, anchor } };

@@ -1,4 +1,5 @@
-import { localRegistry, walletNetworkMode } from './registry.local.js';
+import { isPrivateGenesisTestAccount, localRegistry, privateGenesisTestingEnabled, walletNetworkMode } from './registry.local.js';
+import { genesisRegistry } from './registry.production.js';
 import { createRegistry, normalizeName } from './registry.js';
 import { getWalletSession, onWalletSessionChange } from './wallet.js';
 import { clearPrimaryName, recoverPrimaryName, setPrimaryName } from './primary-name.js';
@@ -18,7 +19,11 @@ const settled = ['none', 'success', 'rejected', 'reverted', 'transactionCancelle
 const retryDelays = [3000, 6000, 12000, 12000]; // UI check intervals, independent of block timing.
 
 export function bindPrimaryName() {
-  if (walletNetworkMode !== 'local' || localRegistry.abiVersion !== '5.1') return () => {};
+  const local = walletNetworkMode === 'local';
+  const privateGenesis = !local && privateGenesisTestingEnabled();
+  if (local ? localRegistry.abiVersion !== '5.1' : !privateGenesis || !genesisRegistry.deployment) return () => {};
+  const deployment = local ? localRegistry : genesisRegistry.deployment;
+  const chainId = local ? '0x7a69' : '0x1d';
   const panel = document.getElementById('primary-name');
   const value = document.getElementById('primary-name-value');
   const status = document.getElementById('primary-name-status');
@@ -55,8 +60,10 @@ export function bindPrimaryName() {
     render();
     let deploymentVerified = false;
     try {
-      const registry = await createRegistry({ ...localRegistry, expectedChainId: localRegistry.chainId, signal: request.signal });
-      await registry.deploymentAnchor(localRegistry.deploymentTxHash);
+      const registry = await createRegistry({ address: deployment.address, abiVersion: '5.1',
+        rpcUrl: local ? localRegistry.rpcUrl : genesisRegistry.rpcUrl,
+        expectedChainId: local ? localRegistry.chainId : genesisRegistry.chainId, signal: request.signal });
+      await registry.deploymentAnchor(deployment.deploymentTxHash);
       if (!current(view) || lookup !== request) return false;
       deploymentVerified = true;
       const name = await registry.reverseResolve(view.wallet.account);
@@ -67,7 +74,8 @@ export function bindPrimaryName() {
       return true;
     } catch {
       if (!current(view) || lookup !== request) return false;
-      value.textContent = deploymentVerified ? 'Could not read the primary name.' : 'Could not verify the configured Anvil 5.1 registry.';
+      value.textContent = deploymentVerified ? 'Could not read the primary name.'
+        : local ? 'Could not verify the configured Anvil 5.1 registry.' : 'Could not verify the configured Genesis L1 registry.';
       return deploymentVerified;
     } finally {
       if (lookup === request) render();
@@ -178,9 +186,10 @@ export function bindPrimaryName() {
     if (!pageActive) return;
     reset();
     const wallet = getWalletSession();
-    if (wallet.account && wallet.chainId === '0x7a69') session = { wallet };
+    if (wallet.account && wallet.chainId === chainId && (local || isPrivateGenesisTestAccount(wallet.account))) session = { wallet };
     if (session) return checkStatus();
-    value.textContent = 'Connect a Local Anvil wallet to manage its primary name.';
+    value.textContent = local ? 'Connect a Local Anvil wallet to manage its primary name.'
+      : 'Connect an allowlisted Genesis L1 wallet to manage its primary name.';
   }
   onWalletSessionChange(connect);
   window.addEventListener('pagehide', () => {
@@ -199,7 +208,8 @@ export function bindPrimaryName() {
   window.addEventListener('storage', event => {
     if (!current(session) || event.storageArea !== window.localStorage) return;
     const key = pendingOperationKey('primaryName', {
-      account: session.wallet.account.toLowerCase(), contract: localRegistry.address.toLowerCase()
+      account: session.wallet.account.toLowerCase(), contract: deployment.address.toLowerCase(),
+      ...(privateGenesis && { chainId, deploymentTxHash: deployment.deploymentTxHash })
     });
     if (event.key === key) checkAfterEvent();
   });

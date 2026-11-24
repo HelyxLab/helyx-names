@@ -2,6 +2,7 @@ const deployment = Object.freeze({
   address: '0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF',
   deploymentTxHash: '0xe60f9292dd357b416214f3f5f298c27941782fbbfa3b519c5946f46717fc2d8c',
   blockNumber: 14091743n,
+  blockHash: '0x8a8b64fc95407b3d42ffdfc48313c06e76677737038f7088062ae8858e6a0eed',
   runtimeCodeSha256: '0x627881a492bcfc5fbdaa06451ddd4850d1a0901dc39d19222ca9e3527c628f4d'
 });
 
@@ -67,7 +68,7 @@ async function readQuantity(endpoint, method, id, signal) {
 }
 
 const settlementMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getTransactionByHash',
-  'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getCode', 'eth_getLogs', 'eth_call']);
+  'eth_getTransactionReceipt', 'eth_getTransactionCount', 'eth_getBalance', 'eth_getCode', 'eth_getLogs', 'eth_call']);
 
 export function createGenesisSettlementClients() {
   return [genesisRegistry.rpcUrl, vickyRpcUrl].map(url => {

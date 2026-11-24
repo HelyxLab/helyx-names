@@ -1,8 +1,8 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry, registryAbiUrl } from './registry.js';
+import { registryAbiUrl } from './registry.js';
 import { keccak_256 } from './vendor/keccak256.js';
-import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { validateOperationRecoveryContext, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
@@ -25,7 +25,7 @@ export function validateTransferRecipient(value, owner) {
 }
 
 function assertSession(session) {
-  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account to check transfer status.');
+  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original account to check transfer status.');
 }
 
 async function metadata(context) {
@@ -69,10 +69,6 @@ function save(record) {
   localStorage.setItem(key(record), JSON.stringify(record));
 }
 
-function registryFor(context) {
-  return createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-}
-
 async function verifiedTokenId(snapshot, label) {
   const digest = keccak_256(new TextEncoder().encode(label));
   const tokenId = '0x' + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -83,8 +79,7 @@ async function verifiedTokenId(snapshot, label) {
 }
 
 async function quoteAt(context, label, recipient) {
-  const registry = await registryFor(context);
-  const snapshot = await registry.snapshot();
+  const snapshot = await readTransactionSnapshot(context);
   const tokenId = await verifiedTokenId(snapshot, label);
   const id = BigInt(tokenId);
   const [owner, expiry, version] = await Promise.all([
@@ -97,7 +92,7 @@ async function quoteAt(context, label, recipient) {
 
 export async function quoteTransfer(label, destination) {
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   const bareLabel = validateRegistrationParameters({ label, numYears: 1 }).label;
   const quote = await quoteAt(context, bareLabel, validateTransferRecipient(destination, context.account));
   assertSession(session);
@@ -116,7 +111,7 @@ function calldata(record, abi) {
 
 export async function submitTransfer(accepted) {
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   return withTransactionLock(context, async () => {
     assertSession(session);
     if (read(context)) throw new PendingTransactionError('A transfer is already pending. Check its status before retrying.');
@@ -126,13 +121,13 @@ export async function submitTransfer(accepted) {
     const recipient = validateTransferRecipient(accepted.recipient, context.account);
     const quote = await quoteAt(context, label, recipient);
     requireSameQuote(accepted, quote);
-    const abi = await metadata();
-    const nonce = await rpc('eth_getTransactionCount', [context.account, 'pending']);
-    if (!QUANTITY.test(nonce)) throw new Error('Invalid local account nonce.');
-    const tx = { from: context.account, to: context.contract, chainId: CHAIN_ID, nonce,
+    const abi = await metadata(context);
+    const nonce = await transactionPreflightRpc(context, 'eth_getTransactionCount', [context.account, 'pending']);
+    if (!QUANTITY.test(nonce)) throw new Error('Invalid account nonce.');
+    const tx = { from: context.account, to: context.contract, chainId: context.chainId, nonce,
       value: '0x0', data: calldata(quote, abi) };
     try {
-      await rpc('eth_call', [tx, 'latest'], true);
+      await transactionPreflightRpc(context, 'eth_call', [tx, 'latest'], true);
     } catch (error) {
       const data = typeof error.data === 'string' ? error.data : error.data?.data;
       if (typeof data === 'string' && data.toLowerCase().startsWith(abi.invalidReceiver)) {
@@ -140,7 +135,7 @@ export async function submitTransfer(accepted) {
       }
       throw new Error('Safe transfer simulation failed. Check the name’s ownership and expiry. A recipient contract must accept ERC-721 tokens.');
     }
-    requireSameQuote(accepted, await quoteAt(context, label, recipient));
+    if (context.chainId !== '0x1d') requireSameQuote(accepted, await quoteAt(context, label, recipient));
     const fresh = await validateWalletTransactionContext(context);
     if (fresh.account !== context.account || fresh.contract !== context.contract) {
       throw new Error('Transfer context changed. Review and confirm the recipient again.');
@@ -211,7 +206,7 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
     throw new Error('Matching Transfer event missing.');
   }
   const final = state === 'success' ? (record.chainId === '0x1d' ? result.inspection
-    : await budget.read(20, async () => readFinal(await (await registryFor(record)).snapshot()))) : undefined;
+    : await budget.read(20, async () => readFinal(await readTransactionSnapshot(record)))) : undefined;
   if (record.chainId !== '0x1d') await budget.read(8, validateLocalTransactionContext);
   const awaitingFinality = record.chainId !== '0x1d' && !result.reviewState && !await hasLocalFinality(budget.request, record, result.block);
   if (record.chainId !== '0x1d') await recheckRecovery(budget.request, record, result);
@@ -228,8 +223,7 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
 export async function recoverTransfer(hash) {
   const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = session.chainId === '0x1d'
-    ? await (await import('./registration.js')).validateOperationRecoveryContext(session) : await validateLocalTransactionContext();
+  const context = await validateOperationRecoveryContext(session);
   if (candidateHash === undefined && !read(context)) return { state: 'none' };
   return withTransactionLock(context, () => reconcileTransferUnderLock(context, session, true, candidateHash));
 }

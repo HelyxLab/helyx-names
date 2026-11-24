@@ -1,7 +1,7 @@
 import { getWalletSession } from './wallet.js';
 import { localRegistry } from './registry.local.js';
-import { createRegistry, registryAbiUrl } from './registry.js';
-import { validateLocalTransactionContext, validateWalletTransactionContext, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
+import { registryAbiUrl } from './registry.js';
+import { validateOperationRecoveryContext, validateLocalTransactionContext, validateTransactionContext, validateWalletTransactionContext, readTransactionSnapshot, transactionPreflightRpc, validateRegistrationParameters, localRegistryRpc as rpc } from './registration.js';
 import { assertNoOtherPendingTransactions, assertPendingRecordUnchanged, pendingOperationKey, withTransactionLock, PendingTransactionError } from './transaction-coordination.js';
 import { createRecoveryBudget, hasLocalFinality, normalizeCandidateHash, recoverOperation, recheckRecovery, replacementProgress } from './transaction-recovery.js';
 
@@ -29,7 +29,7 @@ async function metadata(context) {
 }
 
 function assertSession(session) {
-  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original local account to check renewal status.');
+  if (getWalletSession() !== session) throw new Error('Wallet changed. Return to the original account to check renewal status.');
 }
 
 function read(context) {
@@ -65,8 +65,7 @@ function calldata(record, abi) {
 }
 
 async function quoteAt(context, label, numYears) {
-  const registry = await createRegistry({ address: context.contract, rpcUrl: localRegistry.rpcUrl, expectedChainId: 31337n, abiVersion: localRegistry.abiVersion });
-  const snapshot = await registry.snapshot();
+  const snapshot = await readTransactionSnapshot(context);
   const id = await snapshot.idOf(label);
   const [owner, expiry, version, price] = await Promise.all([
     snapshot.ownerOf(id), snapshot.expiries(id), snapshot.registrationVersions(id), snapshot.rentPrice(label, numYears)
@@ -83,7 +82,7 @@ async function quoteAt(context, label, numYears) {
 export async function quoteRenewal(parameters) {
   const { label, numYears } = validateRegistrationParameters(parameters);
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   const quote = await quoteAt(context, label, numYears);
   assertSession(session);
   return Object.freeze(quote);
@@ -97,7 +96,7 @@ function requireSameQuote(accepted, fresh) {
 
 export async function submitRenewal(accepted) {
   const session = getWalletSession();
-  const context = await validateLocalTransactionContext();
+  const context = await validateTransactionContext();
   return withTransactionLock(context, async () => {
     assertSession(session);
     if (read(context)) throw new PendingTransactionError('A renewal is already pending. Check its status before retrying.');
@@ -106,18 +105,20 @@ export async function submitRenewal(accepted) {
     const { label, numYears } = validateRegistrationParameters(accepted);
     const quote = await quoteAt(context, label, numYears);
     requireSameQuote(accepted, quote);
-    const abi = await metadata();
-    const nonce = await rpc('eth_getTransactionCount', [context.account, 'pending']);
-    if (!QUANTITY.test(nonce)) throw new Error('Invalid local account nonce.');
-    const tx = { from: context.account, to: context.contract, chainId: CHAIN, nonce,
+    const abi = await metadata(context);
+    const nonce = await transactionPreflightRpc(context, 'eth_getTransactionCount', [context.account, 'pending']);
+    if (!QUANTITY.test(nonce)) throw new Error('Invalid account nonce.');
+    const tx = { from: context.account, to: context.contract, chainId: context.chainId, nonce,
       value: '0x' + BigInt(quote.price).toString(16), data: calldata(quote, abi) };
-    if (BigInt(await rpc('eth_getBalance', [context.account, 'pending'])) < BigInt(quote.price)) {
-      throw new Error('Insufficient local funds for the renewal price and gas.');
+    const balance = await transactionPreflightRpc(context, 'eth_getBalance', [context.account, 'pending']);
+    if (context.chainId === '0x1d' && !QUANTITY.test(balance)) throw new Error('Invalid Genesis account balance.');
+    if (BigInt(balance) < BigInt(quote.price)) {
+      throw new Error('Insufficient funds for the renewal price and gas.');
     }
-    try { await rpc('eth_call', [tx, 'latest']); } catch {
-      throw new Error('Local renewal simulation failed. Check the network, funds, and current quote.');
+    try { await transactionPreflightRpc(context, 'eth_call', [tx, 'latest']); } catch {
+      throw new Error('Renewal simulation failed. Check the network, funds, and current quote.');
     }
-    requireSameQuote(accepted, await quoteAt(context, label, numYears));
+    if (context.chainId !== '0x1d') requireSameQuote(accepted, await quoteAt(context, label, numYears));
     const freshContext = await validateWalletTransactionContext(context);
     assertSession(session);
     if (freshContext.account !== context.account || freshContext.contract !== context.contract) {
@@ -195,8 +196,7 @@ async function reconcile(record, abi, session, settle = true, budget = createRec
 export async function recoverRenewal(hash) {
   const candidateHash = hash === undefined ? undefined : normalizeCandidateHash(hash);
   const session = getWalletSession();
-  const context = session.chainId === '0x1d'
-    ? await (await import('./registration.js')).validateOperationRecoveryContext(session) : await validateLocalTransactionContext();
+  const context = await validateOperationRecoveryContext(session);
   if (candidateHash === undefined && !read(context)) return { state: 'none' };
   return withTransactionLock(context, () => reconcileRenewalUnderLock(context, session, true, candidateHash));
 }

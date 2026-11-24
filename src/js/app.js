@@ -1,6 +1,6 @@
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { readMyNames } from './my-names.js';
-import { localRegistry, walletNetworkMode } from './registry.local.js';
+import { isPrivateGenesisTestAccount, localRegistry, privateGenesisTestingEnabled, walletNetworkMode } from './registry.local.js';
 import { checkGenesisConnection, genesisRegistry } from './registry.production.js';
 import { getWalletSession, onWalletSessionChange, recheckWalletAuthorization } from './wallet.js';
 import { submitCommitment, checkPendingCommitment, verifyCommitmentTransaction, verifyRevealTransaction, discardPendingRegistration, quoteRegistration, completeRegistration, RegistrationQuoteChangedError } from './registration.js';
@@ -18,12 +18,17 @@ document.addEventListener('DOMContentLoaded', () => {
   const suggestionPills = document.querySelectorAll('.pill-suggestion');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
-  const readOnly = walletNetworkMode !== 'local';
-  const networkName = readOnly ? 'Genesis L1' : 'Local Anvil';
-  const deployment = readOnly ? genesisRegistry.deployment : localRegistry;
-  const searchPrompt = readOnly
-    ? 'Search .gl1 names on Genesis L1. Registration and name management are disabled.'
-    : 'Submit a name to read the local registry.';
+  const local = walletNetworkMode === 'local';
+  const privateGenesis = !local && privateGenesisTestingEnabled();
+  const readOnly = !local && !privateGenesis;
+  const networkName = local ? 'Local Anvil' : 'Genesis L1';
+  const chainId = local ? '0x7a69' : '0x1d';
+  const settlementDelay = privateGenesis ? 15000 : 3000;
+  const chainNumber = local ? 31337n : genesisRegistry.chainId;
+  const deployment = local ? localRegistry : genesisRegistry.deployment;
+  const searchPrompt = local ? 'Submit a name to read the local registry.'
+    : privateGenesis ? 'Genesis L1 private test. Transactions spend real L1.'
+      : 'Search .gl1 names on Genesis L1. Registration and name management are disabled.';
   const zeroAddress = '0x' + '0'.repeat(40);
   const managementForms = new Map();
   let updateRegistrationControls = () => {};
@@ -31,7 +36,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let renderedLabel = '';
   bindMobileNavigation();
 
-  if (readOnly) {
+  if (readOnly || !deployment) {
     document.getElementById('my-names-network').textContent = networkName;
     document.getElementById('my-names-status').textContent = deployment
       ? 'Wallet name management is disabled on Genesis L1.' : 'Registry not deployed.';
@@ -123,8 +128,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const busyMessage = 'Another wallet operation is in progress. Check its status before trying again.';
   const recoveryRetryDelay = 3000;
-  function isCurrentLocalSession(session) {
-    return Boolean(session.account) && session.chainId === '0x7a69' && session === getWalletSession();
+  function isCurrentTransactionSession(session) {
+    return Boolean(session.account) && session.chainId === chainId && session === getWalletSession()
+      && (local || isPrivateGenesisTestAccount(session.account));
   }
   function createHashVerification(id, verify, onSettled, getVersion) {
     const button = element('button', 'btn registration-secondary name-action', 'Verify transaction hash');
@@ -193,10 +199,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const session = getWalletSession();
       const version = getVersion();
       const current = operation;
-      const isCurrent = () => isCurrentLocalSession(session) && version === getVersion() && current === operation;
+      const isCurrent = () => isCurrentTransactionSession(session) && version === getVersion() && current === operation;
       hashVerificationBusy = true;
       submit.disabled = button.disabled = input.disabled = true;
-      feedback.textContent = 'Verifying the ' + current + ' transaction on Local Anvil…';
+      feedback.textContent = 'Verifying the ' + current + ' transaction on ' + networkName + '…';
       try {
         const progress = await verify(hash, current);
         if (!isCurrent()) return;
@@ -253,7 +259,7 @@ document.addEventListener('DOMContentLoaded', () => {
       progress.state === 'success');
     checkTransfer.hidden = !transferPending;
     transferVerification.show(transferPending ? 'Transfer' : null);
-    if (transferPending) transferTimer = setTimeout(checkTransferProgress, 3000);
+    if (transferPending) transferTimer = setTimeout(checkTransferProgress, settlementDelay);
     if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
@@ -280,7 +286,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === transferVersion) showTransfer(progress);
     } catch (error) {
       if (version !== transferVersion || session !== getWalletSession()) return;
-      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+      if (error instanceof TransactionLockBusyError && isCurrentTransactionSession(session)) {
         transferTimer = setTimeout(checkTransferProgress, recoveryRetryDelay);
         return;
       }
@@ -317,7 +323,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setManagementStatus(renewalStatus, progress.state === 'none' ? '' : messages[progress.state]
       + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
       progress.state === 'success');
-    if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
+    if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, settlementDelay);
     if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
@@ -338,7 +344,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === renewalVersion) showRenewal(progress);
     } catch (error) {
       if (version !== renewalVersion || session !== getWalletSession()) return;
-      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+      if (error instanceof TransactionLockBusyError && isCurrentTransactionSession(session)) {
         renewalTimer = setTimeout(checkRenewalProgress, recoveryRetryDelay);
         return;
       }
@@ -364,13 +370,13 @@ document.addEventListener('DOMContentLoaded', () => {
       success: progress.clearing ? 'Address cleared and verified.' : 'Address updated and verified.',
       reverted: 'Address update reverted. Review before retrying.',
       transactionCancelled: 'Address update cancelled in the wallet.' };
-    setManagementStatus(addressStatus, progress.state === 'none' ? '' : 'Local Anvil · ' + messages[progress.state]
+    setManagementStatus(addressStatus, progress.state === 'none' ? '' : networkName + ' · ' + messages[progress.state]
       + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
       progress.state === 'success');
     checkAddress.hidden = !addressPending;
     addressVerification.show(addressPending ? 'Set Address' : null);
     clearTimeout(addressTimer);
-    if (addressPending) addressTimer = setTimeout(checkAddressProgress, 3000);
+    if (addressPending) addressTimer = setTimeout(checkAddressProgress, settlementDelay);
     if (progress.state === 'success' || progress.state === 'reverted') {
       searchInput.value = progress.label + '.gl1';
       search('replace');
@@ -378,7 +384,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   async function checkAddressProgress() {
     if (addressBusy || hashVerificationBusy) {
-      if (getWalletSession().chainId === '0x7a69') {
+      if (isCurrentTransactionSession(getWalletSession())) {
         clearTimeout(addressTimer);
         addressTimer = setTimeout(checkAddressProgress, 500);
       }
@@ -392,11 +398,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === addressVersion) showAddressProgress(progress);
     } catch (error) {
       if (version !== addressVersion || session !== getWalletSession()) return;
-      if (error instanceof TransactionLockBusyError && isCurrentLocalSession(session)) {
+      if (error instanceof TransactionLockBusyError && isCurrentTransactionSession(session)) {
         addressTimer = setTimeout(checkAddressProgress, recoveryRetryDelay);
         return;
       }
-      setManagementStatus(addressStatus, 'Local Anvil · ' + error.message);
+      setManagementStatus(addressStatus, networkName + ' · ' + error.message);
       checkAddress.hidden = false;
     }
   }
@@ -410,7 +416,9 @@ document.addEventListener('DOMContentLoaded', () => {
     statusTimer = null;
   }
   const commitPanel = element('div', 'search-result-card', '');
-  const commitMessage = element('p', 'wallet-status', 'Local Anvil commitments require a connected disposable wallet on chain 31337.');
+  const commitMessage = element('p', 'wallet-status', local
+    ? 'Local Anvil commitments require a connected disposable wallet on chain 31337.'
+    : 'Private mainnet testing requires an allowlisted wallet on Genesis L1 chain 29.');
   commitMessage.setAttribute('role', 'status');
   const countdown = element('div', 'registration-countdown', '');
   countdown.hidden = true;
@@ -470,7 +478,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const discoveryStatus = discovery ? (discovery.complete
       ? ' No matching Commit found through block ' + BigInt(discovery.block) + '. The attempt remains unresolved.'
       : ' Commit search reached block ' + BigInt(discovery.block) + '. Searching remaining blocks…') : '';
-    setCommitMessage('Local Anvil · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
+    setCommitMessage(networkName + ' · ' + (progress.label ? progress.label + '.gl1 · ' + formatYears(progress.numYears) + ' · ' : '')
       + (progress.revealRejected ? 'Wallet request declined. ' : '') + description[progress.state]
       + (progress.detail ? ' ' + progress.detail : '')
       + discoveryStatus
@@ -512,7 +520,7 @@ document.addEventListener('DOMContentLoaded', () => {
     discardCommit.textContent = unsubmitted ? 'Discard unsubmitted attempt' : 'Discard invalid attempt';
     complete.hidden = progress.state !== 'committed';
     if (pendingCommit || pendingReveal || ['finalityPending', 'waiting', 'historyPending', 'committed'].includes(progress.state)) {
-      statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : 3000);
+      statusTimer = setTimeout(refreshCommitment, progress.state === 'committed' ? 15000 : settlementDelay);
     } else if (['revealRejected', 'revealReverted', 'revealCancelled'].includes(progress.state)) {
       const feedback = { revealRejected: '', revealReverted: 'Registration reverted.', revealCancelled: 'Registration cancelled in the wallet.' };
       statusTimer = setTimeout(() => refreshCommitment(feedback[progress.state]), 0);
@@ -527,7 +535,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function refreshCommitment(feedback = '') {
     if (checkingStatus || commitBusy || hashVerificationBusy) {
       const session = getWalletSession();
-      if (session.account && session.chainId === '0x7a69') {
+      if (isCurrentTransactionSession(session)) {
         stopStatusPolling();
         statusTimer = setTimeout(() => refreshCommitment(feedback), 500);
       }
@@ -536,7 +544,7 @@ document.addEventListener('DOMContentLoaded', () => {
     stopStatusPolling();
     checkingStatus = true;
     const version = ++commitStatusVersion;
-    if (!lastProgress) setCommitMessage('Local Anvil · Checking the latest blockchain state…');
+    if (!lastProgress) setCommitMessage(networkName + ' · Checking the latest blockchain state…');
     try {
       const progress = await checkPendingCommitment();
       if (version === commitStatusVersion && !commitmentStorageChanged) showCommitment(progress, feedback);
@@ -544,10 +552,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version === commitStatusVersion) {
         complete.hidden = true;
         discardCommit.hidden = true;
-        setCommitMessage('Local Anvil · ' + (feedback ? feedback + ' ' : '') + error.message);
+        setCommitMessage(networkName + ' · ' + (feedback ? feedback + ' ' : '') + error.message);
         const session = getWalletSession();
-        if (session.account && session.chainId === '0x7a69') {
-          statusTimer = setTimeout(() => refreshCommitment(feedback), 3000);
+        if (isCurrentTransactionSession(session)) {
+          statusTimer = setTimeout(() => refreshCommitment(feedback), settlementDelay);
         }
       }
     } finally {
@@ -562,9 +570,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   window.addEventListener('storage', event => {
     const session = getWalletSession();
-    if (!isCurrentLocalSession(session) || !localRegistry.address) return;
+    if (!isCurrentTransactionSession(session) || !deployment.address) return;
     const key = pendingOperationKey('registration', {
-      contract: localRegistry.address.toLowerCase(), account: session.account.toLowerCase()
+      contract: deployment.address.toLowerCase(), account: session.account.toLowerCase(),
+      ...(privateGenesis && { chainId, deploymentTxHash: deployment.deploymentTxHash })
     });
     if (event.key !== key || event.storageArea !== window.localStorage) return;
     // Storage only signals a change. Recovery verifies the current record under the shared lock.
@@ -573,7 +582,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   checkCommit.addEventListener('click', () => refreshCommitment());
   function registrationDetails(quote) {
-    return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply. Local Anvil only.';
+    return quote.label + '.gl1 · ' + formatYears(quote.numYears) + ' · ' + formatRegistrationPrice(BigInt(quote.price)) + '. Network gas fees apply on ' + networkName + '.';
   }
 
   complete.addEventListener('click', async () => {
@@ -604,7 +613,7 @@ document.addEventListener('DOMContentLoaded', () => {
           setCommitMessage('Registration quote changed. Review and confirm again. ' + registrationDetails(error.quote));
           retry = true;
         } else {
-          setCommitMessage('Local Anvil · ' + error.message);
+          setCommitMessage(networkName + ' · ' + error.message);
           statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
         }
       }
@@ -634,7 +643,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version === commitStatusVersion) {
         discardCommit.hidden = complete.hidden = true;
-        setCommitMessage('Local Anvil · ' + error.message);
+        setCommitMessage(networkName + ' · ' + error.message);
         if (error instanceof TransactionLockBusyError) {
           statusTimer = setTimeout(refreshCommitment, recoveryRetryDelay);
         }
@@ -683,10 +692,11 @@ document.addEventListener('DOMContentLoaded', () => {
     complete.hidden = true;
     const session = getWalletSession();
     setCommitMessage(!session.account
-      ? 'Local Anvil · Connect or reconnect your wallet to check pending registration.'
-      : session.chainId === '0x7a69' ? 'Local Anvil · Checking registration for the active account…'
-        : 'Local Anvil · Select chain 31337 to check pending registration.');
-    if (session.account && session.chainId === '0x7a69') {
+      ? networkName + ' · Connect or reconnect your wallet to check pending registration.'
+      : isCurrentTransactionSession(session) ? networkName + ' · Checking registration for the active account…'
+        : local ? 'Local Anvil · Select chain 31337 to check pending registration.'
+          : 'Use an allowlisted test wallet on Genesis L1 chain 29.');
+    if (isCurrentTransactionSession(session)) {
       // Defer until any previous account's in-flight check finishes.
       statusTimer = setTimeout(refreshCommitment, 100);
       addressTimer = setTimeout(checkAddressProgress, 100);
@@ -695,10 +705,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
     }
   });
-  if (getWalletSession().account) refreshCommitment();
-  if (getWalletSession().chainId === '0x7a69') checkAddressProgress();
-  if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkRenewalProgress();
-  if (getWalletSession().account && getWalletSession().chainId === '0x7a69') checkTransferProgress();
+  if (local ? getWalletSession().account : isCurrentTransactionSession(getWalletSession())) refreshCommitment();
+  if (isCurrentTransactionSession(getWalletSession())) checkAddressProgress();
+  if (isCurrentTransactionSession(getWalletSession())) checkRenewalProgress();
+  if (isCurrentTransactionSession(getWalletSession())) checkTransferProgress();
   window.addEventListener('pagehide', () => {
     commitmentStorageChanged = false;
     registrationVerification.show(null);
@@ -717,8 +727,8 @@ document.addEventListener('DOMContentLoaded', () => {
     clearTimeout(transferTimer);
   });
   window.addEventListener('pageshow', event => {
-    if (event.persisted && getWalletSession().account) refreshCommitment();
-    if (event.persisted && isCurrentLocalSession(getWalletSession())) {
+    if (event.persisted && isCurrentTransactionSession(getWalletSession())) refreshCommitment();
+    if (event.persisted && isCurrentTransactionSession(getWalletSession())) {
       checkAddressProgress();
       checkRenewalProgress();
       checkTransferProgress();
@@ -738,12 +748,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
     header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
-    header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only' : networkName));
+    header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only' : privateGenesis ? networkName + ' · Private test' : networkName));
     card.append(header);
     card.append(element('p', 'demo-disclaimer-banner', message));
     const footer = element('div', 'result-card-footer', '');
     footer.append(element('span', 'result-meta-note',
-      networkName + ' · Chain ID ' + (readOnly ? genesisRegistry.chainId : '31337')));
+      networkName + ' · Chain ID ' + chainNumber));
     footer.append(element('span', 'result-meta-note registry-address',
       'Contract: ' + (deployment?.address || 'not configured')));
     card.append(footer);
@@ -793,10 +803,10 @@ document.addEventListener('DOMContentLoaded', () => {
     searchStatus.textContent = label + '.gl1. ' + availability + '.';
     // Match GL1Names.GRACE_PERIOD. The exact final grace timestamp is still renewable.
     const graceEnd = state.expiry + 30n * 86400n;
-    const card = resultCard(label, availability + (readOnly ? ' · Read from Genesis L1' : ' · Read from the local registry'));
+    const card = resultCard(label, availability + (local ? ' · Read from the local registry' : ' · Read from Genesis L1'));
     const rows = element('div', 'address-mappings', '');
     const fields = [
-      ...(state.available && !readOnly ? [] : [['Annual price', formatL1(state.price)]]),
+      ...(state.available && local ? [] : [['Annual price', formatL1(state.price)]]),
       [state.available && state.owner ? 'Previous owner' : 'Owner', state.owner || 'No token exists'],
       ['EVM resolution', state.resolved === zeroAddress ? 'No active EVM resolution (zero address)' : state.resolved],
       ['Expiry', state.owner === null ? 'No registration' : formatDate(state.expiry)],
@@ -831,7 +841,8 @@ document.addEventListener('DOMContentLoaded', () => {
     card.insertBefore(rows, card.lastElementChild);
     if (readOnly) return;
     const wallet = getWalletSession();
-    if (!expired && state.owner && wallet.chainId === '0x7a69'
+    if (privateGenesis && !isCurrentTransactionSession(wallet)) return;
+    if (!expired && state.owner && isCurrentTransactionSession(wallet)
       && wallet.account?.toLowerCase() === state.owner.toLowerCase()) {
       addressControls = element('div', 'set-address-controls', '');
       const open = element('button', 'btn registration-secondary name-action', 'Set address');
@@ -914,8 +925,8 @@ document.addEventListener('DOMContentLoaded', () => {
           const confirmation = clearing ? 'Clear the address for ' + quote.label + '.gl1? The name will no longer resolve to an EVM address.'
             : 'Change ' + quote.label + '.gl1 from ' + quote.current + ' to ' + quote.address + '.';
           if (!clearing) proposed.textContent = confirmation;
-          if (!window.confirm(confirmation + ' Network gas fees apply on Local Anvil.')) return;
-          setManagementStatus(addressStatus, 'Local Anvil · Confirm the address update in your wallet.');
+          if (!window.confirm(confirmation + ' Network gas fees apply on ' + networkName + '.')) return;
+          setManagementStatus(addressStatus, networkName + ' · Confirm the address update in your wallet.');
           const progress = await submitAddressChange(quote);
           if (version === addressVersion) {
             showAddressProgress(progress);
@@ -925,7 +936,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (version === addressVersion) {
             addressPending ||= error instanceof PendingAddressChangeError;
             validation.textContent = error.message;
-            setManagementStatus(addressStatus, 'Local Anvil · ' + error.message);
+            setManagementStatus(addressStatus, networkName + ' · ' + error.message);
             checkAddress.hidden = !addressPending;
             addressVerification.show(addressPending ? 'Set Address' : null);
           }
@@ -980,9 +991,9 @@ document.addEventListener('DOMContentLoaded', () => {
     let hasAttempt = false;
 
     function renderControls() {
-      button.textContent = 'Commit name · ' + formatYears(Number(duration.value)) + ' · Local Anvil';
+      button.textContent = 'Commit name · ' + formatYears(Number(duration.value)) + ' · ' + networkName;
       duration.disabled = commitBusy || hasAttempt;
-      button.disabled = duration.disabled || quotedPrice === null || !isCurrentLocalSession(getWalletSession());
+      button.disabled = duration.disabled || quotedPrice === null || !isCurrentTransactionSession(getWalletSession());
     }
 
     function showPrice(total, annual = null) {
@@ -1047,20 +1058,20 @@ document.addEventListener('DOMContentLoaded', () => {
       const version = ++commitStatusVersion;
       renderControls();
       checkCommit.disabled = discardCommit.disabled = true;
-      setCommitMessage('Local Anvil · Verifying transaction prerequisites…');
+      setCommitMessage(networkName + ' · Verifying transaction prerequisites…');
       async function checkCommitAccess(message) {
         const outcome = await recheckWalletAuthorization(session);
         const current = getWalletSession();
         if (outcome === 'accessLost' && version + 1 === commitStatusVersion && current.provider === session.provider && !current.account) {
-          setCommitMessage('Local Anvil · ' + message + ' Wallet account access was lost. Reconnect Wallet to check pending registration.');
+          setCommitMessage(networkName + ' · ' + message + ' Wallet account access was lost. Reconnect Wallet to check pending registration.');
         }
       }
       try {
         const progress = await submitCommitment({ label, numYears }, stage => {
           if (version !== commitStatusVersion) return;
           setCommitMessage(stage === 'wallet'
-            ? 'Local Anvil · Waiting for wallet confirmation. Confirm chain 31337 and gas only.'
-            : 'Local Anvil · Waiting for blockchain confirmation of the commitment.');
+            ? networkName + ' · Waiting for wallet confirmation. Confirm chain ' + chainNumber + ' and gas only.'
+            : networkName + ' · Waiting for blockchain confirmation of the commitment.');
         });
         if (version === commitStatusVersion && session === getWalletSession()) {
           showCommitment(progress);
@@ -1068,7 +1079,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } catch (error) {
         if (version === commitStatusVersion) {
-          setCommitMessage('Local Anvil · ' + error.message);
+          setCommitMessage(networkName + ' · ' + error.message);
           if (error.code === 4100 && session === getWalletSession()) await checkCommitAccess(error.message);
           if (version === commitStatusVersion) {
             statusTimer = setTimeout(() => refreshCommitment(error instanceof TransactionLockBusyError ? '' : error.message), 0);
@@ -1142,7 +1153,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const quote = await quoteTransfer(label, destination);
         if (version !== transferVersion) return;
         if (!window.confirm('Transfer ' + label + '.gl1 to ' + quote.recipient
-          + '? This moves ownership and resets resolution. Local Anvil, gas only.')) return;
+          + '? This moves ownership and resets resolution. ' + networkName + ', gas only.')) return;
         setManagementStatus(transferStatus, 'Checking the transfer before opening your wallet.');
         const progress = await submitTransfer(quote);
         if (version === transferVersion) showTransfer(progress);
@@ -1225,7 +1236,7 @@ document.addEventListener('DOMContentLoaded', () => {
           setManagementStatus(renewalStatus, error.message);
           checkRenewal.hidden = !renewalPending;
           renewalVerification.show(renewalPending ? 'Renewal' : null);
-          if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, 3000);
+          if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, settlementDelay);
         }
       } finally {
         renewalBusy = false;
@@ -1265,12 +1276,12 @@ document.addEventListener('DOMContentLoaded', () => {
         window.history[historyMode === 'replace' ? 'replaceState' : 'pushState'](null, '', url.href);
       }
     }
-    resultCard(label, readOnly ? 'Reading the Genesis L1 registry…' : 'Reading the local registry…');
+    resultCard(label, local ? 'Reading the local registry…' : 'Reading the Genesis L1 registry…');
     searchStatus.textContent = 'Searching for ' + label + '.gl1.';
     searchResultArea.setAttribute('aria-busy', 'true');
     try {
-      if (!readOnly) validateLocalConfig();
-      const registry = await createRegistry(readOnly ? {
+      if (local) validateLocalConfig();
+      const registry = await createRegistry(!local ? {
         address: deployment.address,
         rpcUrl: genesisRegistry.rpcUrl,
         expectedChainId: genesisRegistry.chainId,
@@ -1282,7 +1293,7 @@ document.addEventListener('DOMContentLoaded', () => {
         abiVersion: localRegistry.abiVersion
       });
       const snapshot = await registry.snapshot();
-      if (readOnly && snapshot.blockNumber < deployment.blockNumber) {
+      if (!local && snapshot.blockNumber < deployment.blockNumber) {
         throw new Error('The current RPC block precedes the registry deployment.');
       }
       if (await isShortNameReserved(snapshot, label)) {
@@ -1303,10 +1314,10 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (version !== searchVersion) return;
       // Adapter errors contain controlled messages, never raw RPC/provider messages.
-      resultCard(label, (readOnly ? 'Genesis L1 registry unavailable. ' : 'Local registry unavailable. ') + error.message
-        + (readOnly ? ' Try again later.' : ' Check Anvil and the configured deployment address, then retry.'));
-      searchStatus.textContent = readOnly ? 'Search failed. The Genesis L1 registry is unavailable.'
-        : 'Search failed. The local registry is unavailable.';
+      resultCard(label, (local ? 'Local registry unavailable. ' : 'Genesis L1 registry unavailable. ') + error.message
+        + (local ? ' Check Anvil and the configured deployment address, then retry.' : ' Try again later.'));
+      searchStatus.textContent = local ? 'Search failed. The local registry is unavailable.'
+        : 'Search failed. The Genesis L1 registry is unavailable.';
     } finally {
       if (version === searchVersion) searchResultArea.removeAttribute('aria-busy');
     }
@@ -1364,6 +1375,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const more = document.getElementById('my-names-continue');
     let state;
     let inFlight;
+    if (privateGenesis) document.getElementById('my-names-network').textContent = networkName;
 
     function clearList() {
       list.replaceChildren();
@@ -1376,9 +1388,9 @@ document.addEventListener('DOMContentLoaded', () => {
       inFlight = null;
       state = null;
       clearList();
-      load.disabled = !isCurrentLocalSession(getWalletSession());
+      load.disabled = !isCurrentTransactionSession(getWalletSession());
       load.textContent = 'Load my names';
-      status.textContent = load.disabled ? 'Connect a Local Anvil wallet to see your names.' : '';
+      status.textContent = load.disabled ? 'Connect ' + (local ? 'a Local Anvil wallet' : 'an allowlisted Genesis L1 wallet') + ' to see your names.' : '';
     }
 
     function nameRow(id, details) {
@@ -1406,17 +1418,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function showNames(resume = false) {
       const session = getWalletSession();
-      if (inFlight || !isCurrentLocalSession(session)) return;
+      if (inFlight || !isCurrentTransactionSession(session)) return;
       const request = new AbortController();
       inFlight = request;
-      const current = () => inFlight === request && isCurrentLocalSession(session);
+      const current = () => inFlight === request && isCurrentTransactionSession(session);
       load.disabled = more.disabled = true;
-      status.textContent = 'Checking wallet ownership on Local Anvil…';
+      status.textContent = 'Checking wallet ownership on ' + networkName + '…';
       try {
-        validateLocalConfig();
-        const registry = await createRegistry({ address: localRegistry.address, rpcUrl: localRegistry.rpcUrl,
-          expectedChainId: localRegistry.chainId, abiVersion: localRegistry.abiVersion, signal: request.signal });
-        const result = await readMyNames(registry, { account: session.account, deploymentTxHash: localRegistry.deploymentTxHash,
+        if (local) validateLocalConfig();
+        const registry = await createRegistry({ address: deployment.address, rpcUrl: local ? localRegistry.rpcUrl : genesisRegistry.rpcUrl,
+          expectedChainId: chainNumber, abiVersion: local ? localRegistry.abiVersion : '5.1', signal: request.signal });
+        const result = await readMyNames(registry, { account: session.account, deploymentTxHash: deployment.deploymentTxHash,
           previous: state, resume, signal: request.signal });
         if (!current()) return;
         state = result;
@@ -1443,7 +1455,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    if (localRegistry.abiVersion === '5.1') refreshPrimaryName = bindPrimaryName();
+    if (privateGenesis || localRegistry.abiVersion === '5.1') refreshPrimaryName = bindPrimaryName();
     load.addEventListener('click', () => {
       refreshPrimaryName();
       return showNames();
