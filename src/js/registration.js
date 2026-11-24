@@ -864,8 +864,8 @@ async function checkGenesisCommitment(record, session, budget, { settle, inspect
   const discoveredHash = !record.commitTxHash && !candidateHash ? record.commitDiscovery?.transactionHash : undefined;
   if (!record.commitTxHash && !candidateHash && !discoveredHash) {
     if (!settle || inspectOnly) return { ...summary, state: 'unknown' };
-    await discoverGenesisCommitment(record, session, budget, [topic, accountTopic, record.commitment]);
-    return { ...summary, state: 'historyPending' };
+    const foundCandidate = await discoverGenesisCommitment(record, session, budget, [topic, accountTopic, record.commitment]);
+    return { ...summary, state: foundCandidate ? 'commitCandidatePending' : 'commitScanning' };
   }
   const result = await recoverOperation(budget, record, {
     hash: record.commitTxHash, submittedNonce: record.commitSubmittedNonce, replacementCursor: record.replacementCursor,
@@ -891,8 +891,11 @@ async function checkGenesisCommitment(record, session, budget, { settle, inspect
   if (live) requireFreshGenesisCheckpoint(live.block.timestamp);
   if (discoveredHash) {
     if (settle && live) save({ ...record, commitHistory: live.history });
-    if (settle && result.state !== 'success') await resetDisplacedDiscovery(record, session, budget);
-    if (inspectOnly || result.state !== 'success') return { ...progress, state: 'unknown' };
+    const displaced = settle && result.state !== 'success' && await resetDisplacedDiscovery(record, session, budget);
+    if (inspectOnly || result.state !== 'success') {
+      const awaitingReceipt = !inspectOnly && !displaced && ['pending', 'unknown'].includes(result.state);
+      return { ...progress, state: awaitingReceipt ? 'commitCandidatePending' : 'unknown' };
+    }
   } else if (settle) {
     const cursor = replacementProgress(record, result);
     const recovered = { ...record, ...cursor };
@@ -978,6 +981,7 @@ async function discoverGenesisCommitment(record, session, budget, topics) {
   assertSession(session);
   assertPendingRecordUnchanged(storedRecord, record);
   if (JSON.stringify(record.commitDiscovery) !== JSON.stringify(discovery)) save({ ...record, commitDiscovery: discovery });
+  return Boolean(log);
 }
 
 async function resetDisplacedDiscovery(record, session, budget) {
@@ -993,6 +997,7 @@ async function resetDisplacedDiscovery(record, session, budget) {
   assertPendingRecordUnchanged(storedRecord, record);
   const { commitDiscovery, commitHistory, ...pending } = record;
   save(pending);
+  return true;
 }
 
 async function discoverCommitment(request, record, intent, topics) {

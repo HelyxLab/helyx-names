@@ -2341,8 +2341,14 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.equal((await api.verifyCommitmentTransaction(originalHash)).state, 'candidateConfirmed');
     assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
     calls = [];
-    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    assert.equal((await api.checkPendingCommitment()).state, 'commitCandidatePending');
     assert.ok(calls.length <= 56);
+    hook = (method, _, witness) => method === 'eth_call' && witness ? '0x01' : undefined;
+    const verifyingHistory = await api.checkPendingCommitment();
+    assert.equal(verifyingHistory.state, 'historyPending');
+    assert.equal(verifyingHistory.hash, null);
+    assert.equal(JSON.parse(storage.get(registrationKey)).commitHistory, undefined);
+    hook = undefined;
     calls = [];
     const result = await api.checkPendingCommitment();
     assert.equal(result.state, 'committed');
@@ -2365,15 +2371,30 @@ test('Genesis recovery uses the real fixed-pair verifier with deterministic RPC 
     assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
 
     hook = undefined;
-    assert.equal((await api.checkPendingCommitment()).state, 'historyPending');
+    assert.equal((await api.checkPendingCommitment()).state, 'commitCandidatePending');
     snapshot.receipts.delete(originalHash);
-    assert.equal((await api.checkPendingCommitment()).state, 'unknown');
+    assert.equal((await api.checkPendingCommitment()).state, 'commitCandidatePending');
     assert.equal(JSON.parse(storage.get(registrationKey)).commitDiscovery.transactionHash, originalHash);
 
     snapshot.blocks[1] = { ...snapshot.blocks[1], hash: hashOf('8'), transactions: [] };
     assert.equal((await api.checkPendingCommitment()).state, 'unknown');
     assert.deepEqual(JSON.parse(storage.get(registrationKey)), saved);
     assert.ok(!JSON.stringify(calls).includes(saved.secret.slice(2)));
+  });
+
+  await scenario('empty Genesis Commit history remains unresolved without a candidate or receipt', async () => {
+    const saved = { ...commitRecord({ age: -60n }), commitState: 'uncertain', commitTxHash: null };
+    storage.set(registrationKey, JSON.stringify(saved));
+    historyLogs = [];
+    const result = await api.checkPendingCommitment();
+    assert.equal(result.state, 'commitScanning');
+    assert.equal(result.hash, null);
+    assert.ok(!calls.some(call => call.method === 'eth_getTransactionReceipt'));
+    const pending = JSON.parse(storage.get(registrationKey));
+    assert.equal(pending.commitDiscovery.transactionHash, undefined);
+    assert.equal(pending.commitState, 'uncertain');
+    assert.equal(pending.secret, saved.secret);
+    await assert.rejects(api.discardPendingRegistration(), /unresolved/);
   });
 
   await scenario('Genesis commitment history advances across multiple 2048-block ranges', async () => {

@@ -461,7 +461,9 @@ document.addEventListener('DOMContentLoaded', () => {
       reverted: 'Commit transaction reverted. Discard this attempt to start again.',
       transactionCancelled: 'Commit transaction cancelled in the wallet. Discard this attempt to start again.',
       waiting: 'Commit transaction confirmed. The minimum wait is 60 seconds from its block timestamp.',
-      historyPending: 'Commitment confirmed. Checking its history before reveal.',
+      commitScanning: 'Searching on-chain history for a matching Commit. No receipt has been verified.',
+      commitCandidatePending: 'Found a possible Commit. Checking its receipt and settlement.',
+      historyPending: 'Checking the commitment history and reveal eligibility.',
       committed: 'Ready to register',
       expired: 'Commitment expired after its 24-hour window. Discard it to start again.',
       cancelled: 'Commitment was cancelled on-chain. Discard this attempt to start again.',
@@ -513,7 +515,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     commitMessage.style.overflowWrap = 'anywhere';
     const unsubmitted = ['prepared', 'rejected'].includes(progress.state);
-    const pendingCommit = ['unknown', 'pending'].includes(progress.state);
+    const pendingCommit = ['unknown', 'pending', 'commitScanning', 'commitCandidatePending'].includes(progress.state);
     const pendingReveal = ['revealUnknown', 'revealPending', 'revealFinalityPending'].includes(progress.state);
     registrationVerification.show(pendingCommit ? 'Commit' : pendingReveal ? 'Reveal' : null);
     discardCommit.hidden = !unsubmitted && !['expired', 'cancelled', 'reverted', 'transactionCancelled'].includes(progress.state);

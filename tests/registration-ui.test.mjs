@@ -51,7 +51,7 @@ test('registration duration and pending status stay in sync', async t => {
   const shortPriceRequests = [];
   const storage = {};
   const storageKey = pendingOperationKey('registration', { account: session.account, contract: session.account });
-  async function openPage(name = 'lucas.gl1') {
+  async function openPage(name = 'lucas.gl1', privateGenesis = false) {
     const results = new Element();
     const nav = new Element();
     const firstLink = new Element();
@@ -82,7 +82,10 @@ test('registration duration and pending status stay in sync', async t => {
       URL, setTimeout: fn => { timers.set(++nextTimer, fn); return nextTimer; },
       clearTimeout: id => timers.delete(id), clearInterval() {}, performance: { now: () => 0 },
       setInterval: () => ++countdownStarts,
-      walletNetworkMode: 'local', localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
+      walletNetworkMode: privateGenesis ? 'production' : 'local',
+      privateGenesisTestingEnabled: () => privateGenesis, isPrivateGenesisTestAccount: () => privateGenesis,
+      genesisRegistry: { chainId: 29n, deployment: { address: session.account, blockNumber: 1n } },
+      localRegistry: { rpcUrl: 'http://127.0.0.1:8545', address: session.account, chainId: 31337n },
       getWalletSession: () => session, onWalletSessionChange: handler => { sessionChanged = handler; },
       normalizeInput, isShortNameReserved,
       async recheckWalletAuthorization(expected) {
@@ -268,6 +271,55 @@ test('registration duration and pending status stay in sync', async t => {
       assert.equal(find(page.panel, node => node.textContent === 'Complete registration').hidden, true);
       assert.equal(find(page.panel, node => node.textContent.startsWith('Discard')).hidden, true);
       assert.ok(page.timers.size > 0);
+    }
+  });
+
+  await t.test('Genesis discovery and verification keep polling with neutral copy and locked actions', async () => {
+    const originalSession = session;
+    session = { ...session, chainId: '0x1d' };
+    try {
+      saved = { state: 'commitScanning', label: 'lucas', numYears: 1 };
+      const page = await openPage('lucas.gl1', true);
+      const check = find(page.panel, node => node.textContent === 'Check pending commitment');
+      const reveal = find(page.panel, node => node.textContent === 'Complete registration');
+      const discard = find(page.panel, node => node.textContent.startsWith('Discard'));
+      const assertPending = message => {
+        assert.match(page.panel.children[0].textContent, message);
+        assert.doesNotMatch(page.panel.children[0].textContent, /confirmed/i);
+        assert.equal(page.commit.disabled, true);
+        assert.equal(reveal.hidden, true);
+        assert.equal(discard.hidden, true);
+        assert.equal(page.timers.size, 1);
+      };
+      assertPending(/Searching on-chain history/);
+
+      saved.state = 'commitCandidatePending';
+      const [timer, poll] = page.timers.entries().next().value;
+      page.timers.delete(timer);
+      const beforePoll = checks;
+      await poll();
+      assert.equal(checks, beforePoll + 1);
+      assertPending(/Found a possible Commit.*Checking its receipt/);
+
+      for (const error of ['Recovery time budget reached', 'Genesis RPCs disagree']) {
+        const delayed = Promise.withResolvers();
+        pendingCheck = delayed;
+        const manual = check.handlers.click();
+        delayed.reject(new Error(error));
+        await manual;
+        assertPending(new RegExp(error));
+      }
+
+      saved.state = 'historyPending';
+      await check.handlers.click();
+      assertPending(/Checking the commitment history and reveal eligibility/);
+
+      saved.state = 'committed';
+      await check.handlers.click();
+      assert.equal(reveal.hidden, false);
+      assert.equal(discard.hidden, true);
+    } finally {
+      session = originalSession;
     }
   });
 
