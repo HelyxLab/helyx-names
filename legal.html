@@ -32,7 +32,7 @@
 
   <main class="container about-content">
     <h1 class="hero-title">Legal &amp; Transparency</h1>
-    <p>Helyx Names is an independent, experimental naming service being developed for Genesis L1. The initial release is EVM-only and uses the .gl1 namespace. Public Genesis L1 transactions are currently disabled.</p>
+    <p>Helyx Names is an independent on-chain naming service built for Genesis L1. The initial release is EVM-only and uses the .gl1 namespace. The service is experimental and has not undergone an independent security audit.</p>
 
     <section class="about-section" aria-labelledby="terms">
       <h2 id="terms" class="section-title">Terms of Use</h2>
@@ -51,12 +51,12 @@
 
     <section class="about-section" aria-labelledby="availability">
       <h2 id="availability" class="section-title">Availability and dependencies</h2>
-      <p>Availability depends on Genesis L1, RPC providers, and compatible EVM wallets. These services may be interrupted, delayed, or temporarily out of sync. If a transaction’s outcome is uncertain, check its status before trying again.</p>
+      <p>Availability depends on Genesis L1, RPC providers, and compatible EVM wallets. These services may be interrupted, delayed, or temporarily out of sync. If a transaction’s outcome is uncertain, check its status before trying again. An unresolved wallet submission may block further frontend transactions for the affected account indefinitely.</p>
     </section>
 
     <section class="about-section" aria-labelledby="privacy">
       <h2 id="privacy" class="section-title">Privacy and browser storage</h2>
-      <p>The frontend uses browser local storage to remember the selected wallet provider and retain information for pending-operation recovery. Pending registration data may include a locally stored secret needed to complete or recover the registration. Clearing site data or switching browsers can affect recovery.</p>
+      <p>The frontend uses browser local storage to remember the selected wallet provider and retain information for pending-operation recovery. Pending registration data may include a locally stored secret needed to complete or recover the registration. Keep the original browser profile, site origin, and wallet account for recovery. Clearing site data may permanently remove the secret required to complete a pending registration.</p>
       <p>The frontend currently uses no application-defined cookies or analytics. It requests fonts from Google Fonts and uses RPC endpoints for network requests. Your wallet may use its own RPC provider. External providers may receive request data and network information under their own practices. Wallet addresses and transaction details can be publicly visible on the blockchain.</p>
     </section>
 

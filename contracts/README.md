@@ -107,14 +107,16 @@ FirstTensor and Vicky agreed on final name ownership, forward resolution, expiry
 
 Subsequent security and SDK validation introduced additional regression tests and corrective changes. The resolver SDK was tested against FirstTensor and Vicky using Node.js and a local browser origin.
 
-The latest recorded automated validation includes 391 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Integrated read-only browser validation was completed, and transaction feedback and automatic primary-name refresh were refined during M6. The latest transaction-related changes have not been fully retested with real wallet submissions.
+The latest recorded automated validation includes 409 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Commit `0a6a474` introduced public transaction authorization and a recovery-capable pause. Private Rabby testing of this version confirmed a primary-name update and successful Commit–Reveal registration of `helyxlab.gl1`. The paused frontend was deployed to the public HTTPS origin, all 31 published assets matched the staged package, and both settlement RPCs returned chain ID 29 from the browser. Not all transaction operations were repeated with real wallets on this revision.
 
 ### Remaining release requirements
 
-- Validate CORS and RPC behavior from the intended public HTTPS frontend origin.
-- Validate the latest transaction and recovery changes with real wallets under separate authorization.
-- Review and explicitly accept the known unresolved hashless commitment limitation before enabling public writes.
-- Retain fail-closed recovery behavior and explicit production write approval.
+- Completed: public paused-mode validation, asset integrity checks, and browser connectivity to both settlement RPCs.
+- Completed: targeted private mainnet validation of the latest authorization changes.
+- Completed on 2026-11-25: maintainer acceptance of the documented residual risks, including the unresolved hashless commitment limitation.
+- Pending: explicit public signing approval and live transaction validation at the approved HTTPS origin.
+- Pending: live recovery validation across a paused deployment.
+- Preserve fail-closed recovery behavior and document remaining untested scenarios.
 
 Successful private mainnet tests do not constitute an independent security audit or cryptographically authenticated consensus finality. Live rejection, replacement, cancellation, and deliberately induced provider conflicts have not been established by this validation record.
 

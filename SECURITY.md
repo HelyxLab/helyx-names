@@ -49,6 +49,15 @@ finality.
 Automated testing and private mainnet validation do not
 constitute an independent security audit.
 
+Pending registration secrets must remain in the original
+browser profile and site origin. Do not clear site data
+or resubmit an unresolved transaction.
+
+The frontend can pause new transaction requests while
+preserving recovery. This does not pause the smart contract,
+extend commitment deadlines, revoke existing wallet requests,
+or disable previously loaded active frontend versions.
+
 See the [contract and deployment guide](contracts/README.md)
 for technical details, trust assumptions, and known limitations.
 
