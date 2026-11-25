@@ -46,7 +46,7 @@ For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` f
 
 Public signing is off by default. At the top-level secure origin `https://helyxnames.helyxlab.workers.dev`, the production build keeps status checks and verified reconciliation available while signing is paused. Recovery requires the original browser profile, origin, and wallet account. Keep the browser's site data, including the locally stored registration secret. After separate activation approval, public signing at that origin requires a valid Genesis L1 wallet session and the same preflight and settlement checks as private testing. The private account allowlist applies only to the isolated loopback build.
 
-Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Production writes remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
+Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Public frontend signing has been approved and enabled in the production package. The repository defaults remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
 ## M5.3 private mainnet testing
 
@@ -109,13 +109,15 @@ Subsequent security and SDK validation introduced additional regression tests an
 
 The latest recorded automated validation includes 409 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Commit `0a6a474` introduced public transaction authorization and a recovery-capable pause. Private Rabby testing of this version confirmed a primary-name update and successful Commit–Reveal registration of `helyxlab.gl1`. The paused frontend was deployed to the public HTTPS origin, all 31 published assets matched the staged package, and both settlement RPCs returned chain ID 29 from the browser. Not all transaction operations were repeated with real wallets on this revision.
 
-### Remaining release requirements
+### Release validation and remaining limitations
 
 - Completed: public paused-mode validation, asset integrity checks, and browser connectivity to both settlement RPCs.
 - Completed: targeted private mainnet validation of the latest authorization changes.
 - Completed on 2026-11-25: maintainer acceptance of the documented residual risks, including the unresolved hashless commitment limitation.
-- Pending: explicit public signing approval and live transaction validation at the approved HTTPS origin.
-- Pending: live recovery validation across a paused deployment.
+- Completed on 2026-11-25: public signing approval, production activation, and successful Rabby primary-name update restoring `helyx.gl1` at the approved HTTPS origin.
+- Completed: integrity verification of all 31 active production assets against the staged `400bf8e-active` package.
+- A recovery-capable paused package is retained for maintenance. Paused-mode operation was validated before activation; live recovery across an active-to-paused deployment remains untested.
+- Public Commit–Reveal and other management operations were not individually repeated on the public origin; private mainnet and automated validation remain the recorded evidence for those paths.
 - Preserve fail-closed recovery behavior and document remaining untested scenarios.
 
 Successful private mainnet tests do not constitute an independent security audit or cryptographically authenticated consensus finality. Live rejection, replacement, cancellation, and deliberately induced provider conflicts have not been established by this validation record.

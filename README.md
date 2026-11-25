@@ -4,7 +4,7 @@
 
 Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
 
-**Status:** Pre-launch. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. The [public frontend](https://helyxnames.helyxlab.workers.dev) is live in recovery-capable paused mode pending final release approval.
+**Status:** Live on Genesis L1 mainnet. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. The [public frontend](https://helyxnames.helyxlab.workers.dev) supports public transactions on Genesis L1.
 
 ## MVP
 
@@ -40,7 +40,7 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 
 ## Validation
 
-The latest recorded validation includes 409 passing JavaScript tests and 83 passing Solidity tests. Private mainnet operations, browser-based lookups, and the public paused frontend have been validated. Live transaction signing at the public HTTPS origin remains pending.
+The latest recorded validation includes 409 passing JavaScript tests and 83 passing Solidity tests. Private mainnet operations, browser-based lookups, and the public paused frontend have been validated. Public transaction signing and settlement have been validated with Rabby through a successful primary-name update.
 
 Automated tests and private mainnet validation do not constitute an independent security audit. See the [validation record and remaining release requirements](contracts/README.md#mainnet-validation--2026-11-24).
 
@@ -53,7 +53,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 | M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
 | M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
 | M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
-| M6 · Release readiness | In progress | Transaction feedback, RPC optimization, social links, documentation, public hosting validation, and explicit production write approval. |
+| M6 · Release readiness | Complete | Production activation, public transaction validation, documented residual risks, and recovery-capable maintenance configuration. |
 | M7 · Launch & Community Feedback | Pending | Public launch, ecosystem outreach, developer integration, and initial community feedback. |
 | M8 · Wallet Integration & Interoperability | Planned | MetaMask Snap for forward and reverse .gl1 resolution, security validation, wallet integration, and ecosystem interoperability. |
 
