@@ -1,0 +1,46 @@
+.snap-content {
+  max-width: 760px;
+}
+
+.snap-install {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+
+.snap-install .section-title {
+  margin-bottom: 0;
+}
+
+.snap-install a {
+  color: var(--accent-cyan);
+}
+
+.snap-install .btn {
+  min-height: 44px;
+  max-width: 100%;
+  margin-top: 8px;
+  font-family: inherit;
+}
+
+.snap-install .btn:disabled {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: not-allowed;
+}
+
+.snap-install .btn:focus-visible {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 3px;
+}
+
+.snap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+
+#snap-status {
+  overflow-wrap: anywhere;
+}

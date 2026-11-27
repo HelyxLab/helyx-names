@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <meta name="description" content="Private development preview of .gl1 recipient lookup in MetaMask Flask on Genesis L1.">
+  <title>MetaMask Snap | Helyx Names</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/images/helyx-names-icon.svg">
+  <link rel="stylesheet" href="./src/css/style.css">
+  <link rel="stylesheet" href="./src/css/snap.css">
+</head>
+<body class="about-page">
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-link">
+        <img src="./assets/images/helyx-names-icon.svg" alt="" width="36" height="36">
+        <span class="brand-name">Helyx Names</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container about-content snap-content">
+    <h1 class="hero-title">Helyx Names for MetaMask</h1>
+    <p class="section-desc">The Helyx Names Snap lets MetaMask Flask find the recipient address for a <code>.gl1</code> name entered in the send field on Genesis L1.</p>
+
+    <section class="about-section snap-install" aria-labelledby="snap-preview-title">
+      <h2 id="snap-preview-title" class="section-title">Private development preview</h2>
+      <p>This experimental Snap is for private testing. It has not received MetaMask approval and is not publicly distributed.</p>
+      <p>Development version 0.1.0 requires <a href="https://docs.metamask.com/snaps/get-started/install-flask/" rel="noreferrer">MetaMask Flask</a>.</p>
+      <div class="snap-actions">
+        <button class="btn btn-outline" id="install-snap" type="button" aria-describedby="snap-status" disabled>Install MetaMask Snap</button>
+        <button class="btn btn-outline" id="refresh-snap" type="button" aria-describedby="snap-status" disabled>Refresh connection status</button>
+      </div>
+      <p id="snap-status" role="status">Waiting for MetaMask Flask.</p>
+    </section>
+  </main>
+  <script type="module" src="./src/js/snap-preview.mjs"></script>
+</body>
+</html>
