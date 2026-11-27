@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { mountSnapConnection } from '../src/js/snap-connection.mjs';
+import { REQUEST_RECORD_KEY } from '../src/js/snap-request-coordination.mjs';
 
 const ORIGIN = 'http://127.0.0.1:8000';
 const ID = 'local:http://127.0.0.1:8080';
@@ -33,10 +34,40 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture(replies, origin = ORIGIN) {
+function coordination() {
+  const records = new Map();
+  let locked = false;
+  return {
+    storage: {
+      getItem: (key) => records.get(key) ?? null,
+      setItem: (key, value) => records.set(key, value),
+      removeItem: (key) => records.delete(key),
+    },
+    locks: {
+      async request(name, options, handle) {
+        assert.equal(name, REQUEST_RECORD_KEY);
+        assert.deepEqual(options, { mode: 'exclusive', ifAvailable: true });
+        if (locked) return handle(null);
+        locked = true;
+        try {
+          return await handle({});
+        } finally {
+          locked = false;
+        }
+      },
+    },
+  };
+}
+
+function fixture(replies, origin = ORIGIN, shared = coordination()) {
   const browser = new EventTarget();
   browser.Event = Event;
   browser.location = { origin };
+  browser.navigator = { locks: shared.locks };
+  browser.localStorage = shared.storage;
+  browser.crypto = globalThis.crypto;
+  browser.document = { activeElement: null };
+  browser.confirm = () => true;
   const timers = new Set();
   browser.setTimeout = (callback, delay) => {
     assert.equal(delay, 15_000);
@@ -58,26 +89,45 @@ function fixture(replies, origin = ORIGIN) {
     removeListener() {},
   };
   function makeButton() {
-    let clickListener;
+    const listeners = {};
+    const attributes = new Map();
     return {
       disabled: true,
-      addEventListener(name, listener) {
-        assert.equal(name, 'click');
-        clickListener = listener;
+      addEventListener: (name, listener) => { listeners[name] = listener; },
+      setAttribute: (name, value) => attributes.set(name, value),
+      getAttribute: (name) => attributes.get(name),
+      removeAttribute: (name) => attributes.delete(name),
+      click: (isTrusted = true) => listeners.click({ isTrusted }),
+      focus() {
+        browser.document.activeElement?.blur();
+        browser.document.activeElement = this;
       },
-      click: (isTrusted = true) => clickListener({ isTrusted }),
+      blur() {
+        browser.document.activeElement = null;
+        listeners.blur();
+      },
     };
   }
 
   const button = makeButton();
   const refreshButton = makeButton();
+  const clearButton = makeButton();
   const status = { textContent: '' };
-  mountSnapConnection(browser, button, refreshButton, status);
+  const requestStatus = { textContent: '' };
+  mountSnapConnection(browser, {
+    install: button, refresh: refreshButton, clear: clearButton, status, requestStatus,
+  });
 
   return {
-    browser, calls, button, refreshButton, status, timers,
+    browser, calls, button, refreshButton, clearButton, status, requestStatus, timers,
     click: button.click,
     refresh: refreshButton.click,
+    record: () => shared.storage.getItem(REQUEST_RECORD_KEY),
+    storageChanged() {
+      const event = new Event('storage');
+      event.key = REQUEST_RECORD_KEY;
+      browser.dispatchEvent(event);
+    },
     fireTimers() {
       for (const callback of timers) {
         timers.delete(callback);
@@ -535,4 +585,381 @@ test('an off-origin refresh cannot access the selected wallet', async () => {
   page.refresh();
   await setImmediate();
   assert.deepEqual(page.calls, [GET]);
+});
+
+test('a second tab can read its status but cannot send another pending installation', async () => {
+  const pending = deferred();
+  const shared = coordination();
+  const first = fixture([{}, {}, pending.promise, snap()], ORIGIN, shared);
+  const second = fixture([{}, {}, snap()], ORIGIN, shared);
+  first.announce();
+  second.announce();
+  await setImmediate();
+  first.click();
+  await setImmediate();
+  assert.ok(first.record());
+  second.storageChanged();
+  assert.equal(second.button.disabled, true);
+  second.click();
+  second.refresh();
+  await setImmediate();
+  expectStatus(second, ABSENT);
+  assert.deepEqual(first.calls, [GET, GET, INSTALL]);
+  assert.deepEqual(second.calls, [GET, GET]);
+
+  second.clearButton.click();
+  await setImmediate();
+  assert.ok(second.record());
+  assert.match(second.status.textContent, /Another page/);
+  pending.resolve(snap());
+  await setImmediate();
+  expectStatus(first, READY);
+  assert.equal(first.record(), null);
+  second.refresh();
+  await setImmediate();
+  expectStatus(second, READY);
+  assert.deepEqual(second.calls, [GET, GET, GET]);
+});
+
+test('a fresh page keeps an unresolved record after the initiating tab disappears', async () => {
+  const pending = deferred();
+  const shared = coordination();
+  const first = fixture([{}, {}, pending.promise], ORIGIN, shared);
+  first.announce();
+  await setImmediate();
+  first.click();
+  await setImmediate();
+  first.fireTimers();
+  assert.deepEqual(first.calls, [GET, GET, INSTALL]);
+  const marker = first.record();
+  assert.ok(marker);
+
+  // The old document releases its browser lock on teardown, but the storage area survives.
+  const reloaded = fixture([{}, {}, snap()], ORIGIN, { ...coordination(), storage: shared.storage });
+  reloaded.announce();
+  await setImmediate();
+  expectStatus(reloaded, ABSENT);
+  reloaded.click();
+  reloaded.refresh();
+  await setImmediate();
+  assert.equal(reloaded.record(), marker);
+  expectStatus(reloaded, ABSENT);
+
+  reloaded.refresh();
+  await setImmediate();
+  expectStatus(reloaded, READY);
+  assert.equal(reloaded.record(), marker);
+  assert.deepEqual(reloaded.calls, [GET, GET, GET]);
+});
+
+test('requires a separate origin permission even when the same Snap is already installed', async () => {
+  const installed = snap();
+  const otherOrigin = 'http://127.0.0.1:8001';
+  const allowedOrigins = new Set([otherOrigin]);
+  const walletStatus = () => allowedOrigins.has(ORIGIN) ? installed : {};
+  const calls = [];
+  const wallet = {
+    request(payload) {
+      calls.push(payload);
+      if (payload.method === GET.method) return walletStatus();
+      assert.deepEqual(payload, INSTALL);
+      allowedOrigins.add(ORIGIN);
+      return installed;
+    },
+    on() {},
+    removeListener() {},
+  };
+  const page = fixture([]);
+  page.announce(wallet);
+  await setImmediate();
+  expectStatus(page, ABSENT, false);
+  page.refresh();
+  await setImmediate();
+  assert.deepEqual(calls, [GET, GET]);
+
+  page.click();
+  await setImmediate();
+  expectStatus(page, READY);
+  assert.deepEqual(calls, [GET, GET, GET, INSTALL, GET]);
+  allowedOrigins.delete(ORIGIN);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, ABSENT, false);
+  assert.ok(allowedOrigins.has(otherOrigin));
+  assert.deepEqual(calls, [GET, GET, GET, INSTALL, GET, GET]);
+});
+
+test('ambiguity raised during response validation stops installation after the preflight read', async () => {
+  const page = fixture([{}, new Proxy({}, {
+    getPrototypeOf(target) {
+      page.announceSecond();
+      return Reflect.getPrototypeOf(target);
+    },
+  })]);
+  page.announce();
+  await setImmediate();
+  page.click();
+  await setImmediate();
+  expectStatus(page, AMBIGUOUS);
+  assert.equal(page.refreshButton.disabled, true);
+  assert.deepEqual(page.calls, [GET, GET]);
+});
+
+test('ambiguity raised by a provider method accessor blocks the captured method', async () => {
+  const page = fixture([]);
+  let calls = 0;
+  const request = () => {
+    calls++;
+    return {};
+  };
+  const wallet = { request, on() {}, removeListener() {} };
+  page.announce(wallet);
+  await setImmediate();
+  expectStatus(page, ABSENT, false);
+  Object.defineProperty(wallet, 'request', {
+    get() {
+      page.announceSecond();
+      return request;
+    },
+  });
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, AMBIGUOUS);
+  assert.equal(page.refreshButton.disabled, true);
+  assert.equal(calls, 1);
+});
+
+test('checks only own data fields of the target entry and ignores unrelated metadata', async () => {
+  let unsafeReads = 0;
+  const unsafe = () => { unsafeReads++; throw new Error('Unsafe provider accessor'); };
+  const valid = Object.assign(Object.create(null), snap());
+  Object.defineProperty(valid, 'npm:unrelated', { get: unsafe, enumerable: true });
+  const invalid = snap();
+  Object.defineProperty(invalid[ID], 'enabled', { get: unsafe, enumerable: true });
+
+  const page = fixture([valid, invalid]);
+  page.announce();
+  await setImmediate();
+  expectStatus(page, READY);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, MALFORMED);
+  assert.equal(unsafeReads, 0);
+  assert.deepEqual(page.calls, [GET, GET]);
+});
+
+test('lock contention before the record is written does not queue an install', async () => {
+  const preflight = deferred();
+  const shared = coordination();
+  const first = fixture([{}, preflight.promise, snap(), snap()], ORIGIN, shared);
+  const second = fixture([{}], ORIGIN, shared);
+  first.announce();
+  second.announce();
+  await setImmediate();
+  first.click();
+  second.click();
+  await setImmediate();
+  assert.equal(first.record(), null);
+  assert.match(second.status.textContent, /Another page/);
+  assert.deepEqual(second.calls, [GET]);
+
+  preflight.resolve({});
+  await setImmediate();
+  expectStatus(first, READY);
+  assert.deepEqual(first.calls, [GET, GET, INSTALL, GET]);
+  assert.deepEqual(second.calls, [GET]);
+});
+
+test('missing locks and unreadable storage disable installation while read-only refresh works', async () => {
+  for (const makeUnavailable of [
+    (browser) => { browser.navigator.locks = undefined; },
+    (browser) => { Object.defineProperty(browser, 'localStorage', { get() { throw new Error('Denied'); } }); },
+    (browser) => { browser.localStorage.getItem = () => { throw new Error('Denied'); }; },
+  ]) {
+    const page = fixture([{}, snap()]);
+    makeUnavailable(page.browser);
+    page.announce();
+    await setImmediate();
+    expectStatus(page, ABSENT);
+    assert.match(page.requestStatus.textContent, /coordination and site storage/);
+    page.click();
+    page.refresh();
+    await setImmediate();
+    expectStatus(page, READY);
+    assert.deepEqual(page.calls, [GET, GET]);
+  }
+});
+
+test('lock failures and unverified storage writes block dispatch', async () => {
+  for (const fail of [
+    (browser) => { browser.navigator.locks.request = async () => { throw new Error('Denied'); }; },
+    (browser) => { browser.localStorage.setItem = () => { throw new Error('Quota'); }; },
+    (browser) => { browser.localStorage.setItem = () => {}; },
+  ]) {
+    const page = fixture([{}, {}]);
+    page.announce();
+    await setImmediate();
+    fail(page.browser);
+    page.click();
+    await setImmediate();
+    assert.match(page.status.textContent, /coordination and site storage/);
+    assert.equal(page.button.disabled, true);
+    assert.equal(page.refreshButton.disabled, false);
+    assert.ok(page.calls.every(({ method }) => method === GET.method));
+  }
+});
+
+test('marks an attempt before calling the provider and retains it after an uncertain failure', async () => {
+  const page = fixture([]);
+  let attempt;
+  const wallet = {
+    request(payload) {
+      if (payload.method === GET.method) return {};
+      assert.deepEqual(payload, INSTALL);
+      attempt = page.record();
+      assert.match(attempt, /^[0-9a-f-]{36}$/);
+      throw rpcError(-32603);
+    },
+    on() {},
+    removeListener() {},
+  };
+  page.announce(wallet);
+  await setImmediate();
+  page.click();
+  await setImmediate();
+  expectStatus(page, INSTALL_FAILED);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, ABSENT);
+  assert.equal(page.record(), attempt);
+});
+
+test('a confirmed rejection clears only its own attempted request', async () => {
+  const page = fixture([{}, {}, rpcError(4001), {}]);
+  page.announce();
+  await setImmediate();
+  page.click();
+  await setImmediate();
+  expectStatus(page, REJECTED);
+  assert.equal(page.record(), null);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, ABSENT, false);
+  assert.deepEqual(page.calls, [GET, GET, INSTALL, GET]);
+});
+
+test('a valid install response followed by an empty or failed confirmation preserves the record', async () => {
+  for (const confirmation of [{}, rpcError(4900)]) {
+    const page = fixture([{}, {}, snap(), confirmation, snap()]);
+    page.announce();
+    await setImmediate();
+    page.click();
+    await setImmediate();
+    const attempt = page.record();
+    assert.ok(attempt);
+    page.refresh();
+    await setImmediate();
+    expectStatus(page, READY);
+    assert.equal(page.record(), attempt);
+  }
+});
+
+test('explicit recovery clears only the verified record and performs no wallet request', async () => {
+  const shared = coordination();
+  const page = fixture([{}, {}], ORIGIN, shared);
+  shared.storage.setItem(REQUEST_RECORD_KEY, 'attempt-one');
+  page.announce();
+  await setImmediate();
+
+  page.browser.confirm = () => false;
+  page.clearButton.click();
+  assert.equal(page.record(), 'attempt-one');
+  page.browser.confirm = () => {
+    shared.storage.setItem(REQUEST_RECORD_KEY, 'attempt-two');
+    return true;
+  };
+  page.clearButton.click();
+  await setImmediate();
+  assert.equal(page.record(), 'attempt-two');
+  assert.match(page.status.textContent, /record changed/);
+
+  page.browser.confirm = () => true;
+  page.clearButton.focus();
+  page.clearButton.click();
+  await setImmediate();
+  assert.equal(page.record(), null);
+  assert.equal(page.browser.document.activeElement, page.refreshButton);
+  assert.equal(page.clearButton.hidden, true);
+  assert.equal(page.button.disabled, true);
+  assert.deepEqual(page.calls, [GET]);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, ABSENT, false);
+  assert.deepEqual(page.calls, [GET, GET]);
+});
+
+test('a failed storage removal cannot report recovery or permit another installation', async () => {
+  const shared = coordination();
+  shared.storage.setItem(REQUEST_RECORD_KEY, 'attempt');
+  shared.storage.removeItem = () => {};
+  const page = fixture([{}, {}], ORIGIN, shared);
+  page.announce();
+  await setImmediate();
+  page.clearButton.click();
+  await setImmediate();
+  assert.match(page.status.textContent, /coordination and site storage/);
+  page.refresh();
+  await setImmediate();
+  expectStatus(page, ABSENT);
+  assert.equal(page.record(), 'attempt');
+  assert.deepEqual(page.calls, [GET, GET]);
+});
+
+test('a contradictory target identifier is malformed even in the presence of a valid entry', async () => {
+  const wrongEntry = ['npm:unrelated', snap()[ID]];
+  for (const reply of [
+    Object.fromEntries([wrongEntry]),
+    Object.fromEntries([[ID, snap()[ID]], wrongEntry]),
+  ]) {
+    const page = fixture([reply]);
+    page.announce();
+    await setImmediate();
+    expectStatus(page, MALFORMED);
+    page.click();
+    assert.deepEqual(page.calls, [GET]);
+  }
+
+  const page = fixture([{}, Object.fromEntries([wrongEntry])]);
+  page.announce();
+  await setImmediate();
+  page.click();
+  await setImmediate();
+  expectStatus(page, MALFORMED);
+  assert.deepEqual(page.calls, [GET, GET]);
+  assert.equal(page.record(), null);
+});
+
+test('focused buttons stay accessible but cannot be reactivated during requests', async () => {
+  const pending = deferred();
+  const page = fixture([{}, pending.promise]);
+  page.announce();
+  await setImmediate();
+  page.refreshButton.focus();
+  page.refresh();
+  assert.equal(page.browser.document.activeElement, page.refreshButton);
+  assert.equal(page.refreshButton.disabled, false);
+  assert.equal(page.refreshButton.getAttribute('aria-disabled'), 'true');
+  page.refresh();
+  page.click();
+  assert.deepEqual(page.calls, [GET, GET]);
+
+  page.refreshButton.blur();
+  const otherControl = {};
+  page.browser.document.activeElement = otherControl;
+  assert.equal(page.refreshButton.disabled, true);
+  pending.resolve({});
+  await setImmediate();
+  assert.equal(page.browser.document.activeElement, otherControl);
+  assert.equal(page.refreshButton.disabled, false);
+  assert.equal(page.refreshButton.getAttribute('aria-disabled'), undefined);
 });

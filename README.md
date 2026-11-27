@@ -55,7 +55,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 | M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
 | M6 · Release readiness | Complete | Production activation, public transaction validation, documented residual risks, and recovery-capable maintenance configuration. |
 | M7 · Launch & Community Feedback | Pending | Public launch, ecosystem outreach, developer integration, and initial community feedback. |
-| M8 · Wallet Integration & Interoperability | Planned | MetaMask Snap for forward and reverse .gl1 resolution, security validation, wallet integration, and ecosystem interoperability. |
+| M8 · Wallet integration and interoperability | In progress | The private MetaMask Flask preview has passed forward lookup and connection recovery validation. See the [Snap integration record](SNAP_INTEGRATION.md) for the November 27, 2026 results and remaining release limits. |
 
 ## Documentation
 

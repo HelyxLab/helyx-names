@@ -23,7 +23,8 @@
   font-family: inherit;
 }
 
-.snap-install .btn:disabled {
+.snap-install .btn:disabled,
+.snap-install .btn[aria-disabled="true"] {
   background: var(--bg-surface);
   border-color: var(--border-subtle);
   color: var(--text-secondary);
@@ -41,6 +42,15 @@
   gap: 0 12px;
 }
 
-#snap-status {
+#snap-status,
+#snap-request-status {
   overflow-wrap: anywhere;
+}
+
+.snap-install [hidden] {
+  display: none;
+}
+
+#snap-request-status:empty {
+  position: absolute;
 }

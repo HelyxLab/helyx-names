@@ -1,4 +1,7 @@
 import { discoverFlask, isPrivateSnapOrigin } from './flask-discovery.mjs';
+import {
+  COORDINATION_UNAVAILABLE, REQUEST_RECORD_KEY, readRequestRecord, requestRecordState, withRequestLock, writeRequestRecord,
+} from './snap-request-coordination.mjs';
 
 const SNAP_ID = 'local:http://127.0.0.1:8080';
 const SNAP_VERSION = '0.1.0';
@@ -26,6 +29,11 @@ const messages = {
   malformed: 'MetaMask Flask returned an invalid response. Refresh the connection status.',
   'install-failed': 'Could not install or connect the Snap. Check Flask and the local Snap server, then refresh the connection status.',
   unconfirmed: 'Could not confirm the Snap connection for this site. Check the Snap in Flask, then refresh the connection status.',
+  'lock-busy': 'Another page is handling a Snap request. Check MetaMask Flask, then refresh the connection status.',
+  'record-pending': 'An earlier Snap request still has an unresolved record.',
+  'record-changed': 'The request record changed. Verify the current outcome in MetaMask Flask before clearing it.',
+  'record-cleared': 'The request record was cleared. Refresh the connection status before trying again.',
+  'coordination-unavailable': 'Installation needs browser coordination and site storage. Check your browser settings, then refresh the connection status.',
   'check-failed': 'Could not check the Snap connection. Open MetaMask Flask, then refresh the connection status.',
 };
 
@@ -50,6 +58,11 @@ function readErrorCode(error) {
 
 function readSnap(result, install) {
   if (!isRecord(result) || Object.hasOwn(result, 'error') || Object.hasOwn(result, 'jsonrpc')) throw MALFORMED;
+  for (const key of Reflect.ownKeys(result)) {
+    if (key === SNAP_ID) continue;
+    const entry = readOwnValue(result, key);
+    if (entry && readOwnValue(entry, 'id') === SNAP_ID) throw MALFORMED;
+  }
   if (!Object.hasOwn(result, SNAP_ID)) {
     if (install) throw MALFORMED;
     return null;
@@ -78,6 +91,7 @@ function readSnap(result, install) {
 }
 
 function failureState(error, phase) {
+  if (error === COORDINATION_UNAVAILABLE) return 'coordination-unavailable';
   if (error === MALFORMED) return 'malformed';
   if (error === WALLET_UNAVAILABLE) return 'unavailable';
   switch (readErrorCode(error)) {
@@ -109,20 +123,52 @@ function describeSnap(snap) {
   return `Helyx Names Snap ${version} is connected to this site (${status.join(', ')}).`;
 }
 
-export function mountSnapConnection(browser, installButton, refreshButton, status) {
+export function mountSnapConnection(browser, { install, refresh, clear, status, requestStatus }) {
   let provider = null;
   let busy = false;
   let state = 'waiting';
   let walletReportedPending = false;
+  let clearing = false;
+  let requestPhase;
 
   function isCurrent(selected) {
     return selected !== null && provider === selected && isPrivateSnapOrigin(browser);
   }
 
+  function setAvailable(button, available) {
+    // A focused button stays focused while disabled. On blur it leaves the tab order.
+    const keepFocus = !available && browser.document.activeElement === button;
+    button.disabled = !available && !keepFocus;
+    if (keepFocus) button.setAttribute('aria-disabled', 'true');
+    else button.removeAttribute('aria-disabled');
+  }
+
+  for (const button of [install, refresh, clear]) {
+    button.addEventListener('blur', () => {
+      if (button.getAttribute('aria-disabled') === 'true') {
+        button.disabled = true;
+        button.removeAttribute('aria-disabled');
+      }
+    });
+  }
+
   function updateButtons() {
-    const idle = isCurrent(provider) && !busy;
-    installButton.disabled = !idle || state !== 'absent' || walletReportedPending;
-    refreshButton.disabled = !idle;
+    const current = isCurrent(provider);
+    const idle = current && !busy;
+    const record = current ? requestRecordState(browser) : 'clear';
+    setAvailable(install, idle && state === 'absent' && !walletReportedPending && record === 'clear');
+    setAvailable(refresh, idle);
+    setAvailable(clear, idle && record === 'unresolved');
+    const hideClear = record !== 'unresolved' && !clearing;
+    if (hideClear && idle && browser.document.activeElement === clear) refresh.focus();
+    clear.hidden = hideClear;
+    if (record === 'unresolved') {
+      requestStatus.textContent = 'An earlier request is unresolved. Clear its record only after you verify the outcome in MetaMask Flask.';
+    } else if (record === 'unavailable' && state !== 'coordination-unavailable') {
+      requestStatus.textContent = messages['coordination-unavailable'];
+    } else {
+      requestStatus.textContent = '';
+    }
   }
 
   function render(next, snap) {
@@ -143,6 +189,7 @@ export function mountSnapConnection(browser, installButton, refreshButton, statu
     if (!isCurrent(selected) || typeof method !== 'function') throw WALLET_UNAVAILABLE;
 
     // A slow request still owns the operation. The timer only updates the message.
+    requestPhase = state;
     const timer = browser.setTimeout(() => {
       if (isCurrent(selected)) render('slow');
     }, SLOW_REQUEST_MS);
@@ -155,64 +202,143 @@ export function mountSnapConnection(browser, installButton, refreshButton, statu
     }
   }
 
-  async function run(selected, install) {
-    if (busy || !isCurrent(selected)) return;
-    busy = true;
-    let phase = 'checking';
-    render(phase);
-    try {
-      const connected = await requestSnap(selected, { method: 'wallet_getSnaps' });
-      if (!isCurrent(selected)) return;
-      if (connected || !install) {
-        if (connected) render('connected', connected);
-        else render('absent');
-        return;
-      }
+  async function checkConnection(selected) {
+    const connected = await requestSnap(selected, { method: 'wallet_getSnaps' });
+    if (!isCurrent(selected)) return;
+    if (connected) render('connected', connected);
+    else render('absent');
+  }
 
-      phase = 'requesting';
-      render(phase);
-      const installed = await requestSnap(selected, {
+  function clearInstallRecord(storage, attempt) {
+    if (readRequestRecord(storage) !== attempt) throw COORDINATION_UNAVAILABLE;
+    writeRequestRecord(storage, null);
+  }
+
+  async function installSnap(selected, storage) {
+    if (!isCurrent(selected)) return;
+    if (readRequestRecord(storage) !== null) {
+      render('record-pending');
+      return;
+    }
+
+    const connected = await requestSnap(selected, { method: 'wallet_getSnaps' });
+    if (!isCurrent(selected)) return;
+    if (connected) {
+      render('connected', connected);
+      return;
+    }
+
+    if (readRequestRecord(storage) !== null) {
+      render('record-pending');
+      return;
+    }
+
+    let attempt;
+    try {
+      attempt = browser.crypto.randomUUID();
+    } catch {
+      throw COORDINATION_UNAVAILABLE;
+    }
+    writeRequestRecord(storage, attempt);
+    render('requesting');
+    let installed;
+    try {
+      installed = await requestSnap(selected, {
         method: 'wallet_requestSnaps',
         params: { [SNAP_ID]: { version: SNAP_VERSION } },
       });
-      if (!isCurrent(selected)) return;
-      if (!isReady(installed)) {
-        render('unconfirmed');
-        return;
+    } catch (error) {
+      // Only a rejection for this request establishes an outcome without a status read.
+      if (isCurrent(selected) && readErrorCode(error) === 4001 && isCurrent(selected)) {
+        clearInstallRecord(storage, attempt);
       }
+      throw error;
+    }
+    if (!isCurrent(selected)) return;
+    if (!isReady(installed)) {
+      render('unconfirmed');
+      return;
+    }
 
-      phase = 'confirming';
-      render(phase);
-      const confirmed = await requestSnap(selected, { method: 'wallet_getSnaps' });
-      if (!isCurrent(selected)) return;
-      if (confirmed) render('connected', confirmed);
-      else render('unconfirmed');
+    render('confirming');
+    const confirmed = await requestSnap(selected, { method: 'wallet_getSnaps' });
+    if (!isCurrent(selected)) return;
+    if (confirmed && isReady(confirmed)) clearInstallRecord(storage, attempt);
+    if (confirmed) render('connected', confirmed);
+    else render('unconfirmed');
+  }
+
+  async function run(selected, action, recordToClear) {
+    if (busy || !isCurrent(selected)) return;
+    busy = true;
+    clearing = action === 'clear';
+    if (!clearing) render('checking');
+    else updateButtons();
+    try {
+      if (action === 'check') await checkConnection(selected);
+      else {
+        const result = await withRequestLock(browser, (storage) => {
+          if (!isCurrent(selected)) return;
+          if (action === 'install') return installSnap(selected, storage);
+          if (readRequestRecord(storage) !== recordToClear) {
+            render('record-changed');
+            return;
+          }
+          writeRequestRecord(storage, null);
+          walletReportedPending = false;
+          render('record-cleared');
+        });
+        if (isCurrent(selected) && result === 'lock-busy') render(result);
+      }
     } catch (error) {
       if (!isCurrent(selected)) return;
-      const failure = failureState(error, phase);
+      const failure = failureState(error, state === 'slow' ? requestPhase : state);
       if (!isCurrent(selected)) return;
-      // A status read cannot establish that a wallet-reported request ended.
       if (failure === 'pending') walletReportedPending = true;
       render(failure);
     } finally {
+      clearing = false;
       busy = false;
       updateButtons();
     }
   }
 
-  installButton.addEventListener('click', (event) => {
-    if (!event.isTrusted || state !== 'absent' || walletReportedPending) return;
-    void run(provider, true);
+  install.addEventListener('click', (event) => {
+    if (
+      !event.isTrusted || state !== 'absent' || walletReportedPending || !isCurrent(provider) ||
+      requestRecordState(browser) !== 'clear'
+    ) return;
+    void run(provider, 'install');
   });
 
-  refreshButton.addEventListener('click', (event) => {
-    if (!event.isTrusted) return;
-    void run(provider, false);
+  refresh.addEventListener('click', (event) => {
+    if (event.isTrusted) void run(provider, 'check');
+  });
+
+  clear.addEventListener('click', (event) => {
+    if (!event.isTrusted || busy || !isCurrent(provider) || requestRecordState(browser) !== 'unresolved') return;
+    const selected = provider;
+    let record;
+    try {
+      record = readRequestRecord(browser.localStorage);
+    } catch {
+      render('coordination-unavailable');
+      return;
+    }
+    if (record === null) return;
+    const verified = browser.confirm(
+      'Clear the request record only if you verified in MetaMask Flask that the earlier request finished or was dismissed. Clearing this record cannot cancel a wallet request.',
+    );
+    if (verified) void run(selected, 'clear', record);
+  });
+
+  browser.addEventListener('storage', (event) => {
+    if (event.key === null || event.key === REQUEST_RECORD_KEY) updateButtons();
   });
 
   discoverFlask(browser, (discovery, selected = null) => {
     provider = selected;
-    if (discovery === 'detected') void run(selected, false);
+    if (discovery === 'detected') void run(selected, 'check');
     else render(discovery);
   });
 }

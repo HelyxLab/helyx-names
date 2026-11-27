@@ -30,10 +30,12 @@
       <p>This experimental Snap is for private testing. It has not received MetaMask approval and is not publicly distributed.</p>
       <p>Development version 0.1.0 requires <a href="https://docs.metamask.com/snaps/get-started/install-flask/" rel="noreferrer">MetaMask Flask</a>.</p>
       <div class="snap-actions">
-        <button class="btn btn-outline" id="install-snap" type="button" aria-describedby="snap-status" disabled>Install MetaMask Snap</button>
+        <button class="btn btn-outline" id="install-snap" type="button" aria-describedby="snap-status snap-request-status" disabled>Install MetaMask Snap</button>
         <button class="btn btn-outline" id="refresh-snap" type="button" aria-describedby="snap-status" disabled>Refresh connection status</button>
+        <button class="btn btn-outline" id="clear-snap-request" type="button" aria-describedby="snap-request-status" disabled hidden>Clear request record</button>
       </div>
       <p id="snap-status" role="status">Waiting for MetaMask Flask.</p>
+      <p id="snap-request-status" role="status"></p>
     </section>
   </main>
   <script type="module" src="./src/js/snap-preview.mjs"></script>
