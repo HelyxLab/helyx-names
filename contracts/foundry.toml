@@ -3,7 +3,7 @@ src = "src"
 out = "out"
 libs = ["lib"]
 solc_version = "0.8.24"
-# "paris" evita o opcode PUSH0; confirme se a GenesisL1 aceita versões mais novas antes de mudar
+# Paris avoids PUSH0. Verify network compatibility before changing the EVM target.
 evm_version = "paris"
 optimizer = true
 optimizer_runs = 200
