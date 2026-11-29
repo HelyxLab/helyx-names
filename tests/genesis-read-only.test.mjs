@@ -188,6 +188,7 @@ function mountGenesisUi(registryConfig, options) {
     children = [];
     style = {};
     addEventListener(name, fn) { this.handlers[name] = fn; }
+    focus() {}
     setAttribute() {}
     removeAttribute() {}
     append(...children) { this.children.push(...children); }
@@ -414,5 +415,218 @@ test('settlement uses only the fixed FirstTensor and Vicky pair', async t => {
       assert.deepEqual(new Set(calls), new Set([primary, firstFallback]));
       assert.equal(charged, calls.length);
     });
+  }
+});
+
+const searchAddressFixture = '0x' + 'a'.repeat(40);
+
+function mountUnifiedSearch({
+  primary = 'helyx.gl1',
+  available = false,
+  initialUrl = '',
+  reverse
+} = {}) {
+  const calls = [];
+  const browser = {
+    location: new URL('http://localhost:8000/' + initialUrl),
+    history: {
+      pushState(_, __, url) { browser.location = new URL(url); },
+      replaceState(_, __, url) { browser.location = new URL(url); }
+    },
+    addEventListener() {}
+  };
+
+  const { nodes } = mountGenesisUi(genesisRegistry, {
+    window: browser,
+    async createRegistry(config) {
+      assert.equal(config.abiVersion, '5.1');
+      calls.push('registry');
+      return {
+        async snapshot() {
+          return {
+            timestamp: 1n,
+            blockNumber: genesisRegistry.deployment.blockNumber + 1n,
+            shortNamesReleaseAt: async () => 0n,
+            idOf: async () => 1n,
+            available: async () => available,
+            rentPrice: async () => 15n * 10n ** 18n,
+            ownerOf: async () => available ? null : searchAddressFixture,
+            resolve: async () => available
+              ? '0x' + '0'.repeat(40) : searchAddressFixture,
+            expiries: async () => available ? 0n : 10000n,
+            async reverseResolve(address) {
+              calls.push(['reverse', address]);
+              return reverse ? reverse(address) : primary;
+            }
+          };
+        }
+      };
+    }
+  });
+
+  const input = nodes.get('search-input');
+  const mode = nodes.get('search-mode');
+  const form = nodes.get('search-form');
+  const status = nodes.get('search-status');
+
+  function text(node) {
+    return [node.textContent || '', ...node.children.map(text)].join(' ');
+  }
+
+  return {
+    input, mode, status, calls, browser,
+    result: () => text(nodes.get('search-result-area')),
+    select(value) {
+      mode.value = value;
+      mode.handlers.change();
+    },
+    submit(value) {
+      input.value = value;
+      return form.handlers.submit({ preventDefault() {} });
+    }
+  };
+}
+
+const flushSearch = () => new Promise(resolve => setImmediate(resolve));
+
+test('unified search resolves a primary name without a wallet', async () => {
+  const page = mountUnifiedSearch();
+  assert.equal(page.mode.value, 'name');
+  assert.equal(page.mode.disabled, false);
+
+  page.select('evm');
+  assert.equal(page.input.placeholder, 'Enter an EVM address');
+
+  await page.submit(searchAddressFixture);
+  assert.match(page.result(), /helyx[.]gl1/);
+  assert.match(page.result(), /Primary Name/);
+  assert.deepEqual(page.calls, ['registry', ['reverse', searchAddressFixture]]);
+  assert.equal(page.browser.location.searchParams.get('address'), searchAddressFixture);
+  assert.equal(page.browser.location.searchParams.has('name'), false);
+
+  page.select('name');
+  assert.equal(page.input.value, '');
+  assert.equal(page.browser.location.searchParams.has('address'), false);
+});
+
+test('unified search distinguishes an unset primary name from an RPC failure', async () => {
+  const absent = mountUnifiedSearch({ primary: '' });
+  absent.select('evm');
+  await absent.submit(searchAddressFixture);
+  assert.match(absent.result(), /No primary name found for this address/);
+
+  const failed = mountUnifiedSearch({
+    reverse() { throw new Error('RPC unavailable'); }
+  });
+  failed.select('evm');
+  await failed.submit(searchAddressFixture);
+  assert.match(failed.result(), /registry unavailable/);
+  assert.doesNotMatch(failed.result(), /No primary name found/);
+});
+
+test('unified search rejects malformed EVM addresses before querying the registry', async () => {
+  const page = mountUnifiedSearch();
+  page.select('evm');
+
+  for (const invalid of [
+    '', '0x123', 'helyx.gl1', '0x' + 'g'.repeat(40),
+    '0x' + 'a'.repeat(41), searchAddressFixture + ' '
+  ]) {
+    await page.submit(invalid);
+    assert.match(page.result(), /Invalid EVM address/);
+  }
+  assert.deepEqual(page.calls, []);
+});
+
+test('unified search preserves name validation and short-name reservations', async () => {
+  const page = mountUnifiedSearch();
+
+  for (const invalid of ['abc.eth', '-abc', 'abc-', 'ABC', 'a'.repeat(64)]) {
+    await page.submit(invalid);
+    assert.match(page.status.textContent, /Invalid [. ]*gl1 name/);
+  }
+  assert.deepEqual(page.calls, []);
+
+  await page.submit('a');
+  assert.match(page.result(), /Reserved/);
+  assert.deepEqual(page.calls, ['registry']);
+
+  await page.submit('0x123.gl1');
+  assert.match(page.result(), /0x123[.]gl1/);
+  assert.equal(page.mode.value, 'name');
+});
+
+test('unified search reports the primary status of an active name', async () => {
+  for (const [primary, expected] of [
+    ['helyx.gl1', 'Yes'],
+    ['another.gl1', 'No'],
+    ['', 'Not set']
+  ]) {
+    const page = mountUnifiedSearch({ primary });
+    await page.submit('helyx.gl1');
+    await flushSearch();
+    assert.match(page.result(), new RegExp('Primary Name\\s+' + expected));
+  }
+
+  const failed = mountUnifiedSearch({
+    reverse() { throw new Error('RPC unavailable'); }
+  });
+  await failed.submit('helyx.gl1');
+  await flushSearch();
+  assert.match(failed.result(), /Unable to verify/);
+  assert.match(failed.result(), /Active/);
+});
+
+test('unified search skips reverse lookups for available names', async () => {
+  const page = mountUnifiedSearch({ available: true });
+  await page.submit('helyx.gl1');
+  await flushSearch();
+  assert.match(page.result(), /Available/);
+  assert.deepEqual(page.calls, ['registry']);
+  assert.doesNotMatch(page.result(), /Primary Name/);
+});
+
+test('unified search ignores a delayed reverse result after switching modes', async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+
+  const page = mountUnifiedSearch({
+    available: true,
+    reverse: () => pending
+  });
+
+  page.select('evm');
+  const request = page.submit(searchAddressFixture);
+  await flushSearch();
+
+  page.select('name');
+  await page.submit('another.gl1');
+
+  finish('helyx.gl1');
+  await request;
+
+  assert.match(page.result(), /another[.]gl1/);
+  assert.doesNotMatch(page.result(), /Primary name found/);
+  assert.equal(page.mode.value, 'name');
+});
+
+test('unified search restores address links and rejects ambiguous links', async () => {
+  const page = mountUnifiedSearch({
+    initialUrl: '?address=' + searchAddressFixture
+  });
+  await flushSearch();
+
+  assert.equal(page.mode.value, 'evm');
+  assert.match(page.result(), /helyx[.]gl1/);
+
+  for (const query of [
+    '?address=0x123',
+    '?address=' + searchAddressFixture + '&name=helyx.gl1',
+    '?address=' + searchAddressFixture + '&address=' + searchAddressFixture
+  ]) {
+    const invalid = mountUnifiedSearch({ initialUrl: query });
+    await flushSearch();
+    assert.match(invalid.result(), /invalid address search/);
+    assert.deepEqual(invalid.calls, []);
   }
 });

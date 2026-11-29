@@ -14,6 +14,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchForm = document.getElementById('search-form');
   const searchInput = document.getElementById('search-input');
   const searchStatus = document.getElementById('search-status');
+  const searchMode = document.getElementById('search-mode');
+  const searchRules = document.getElementById('search-rules');
+  const searchModeHint = document.getElementById('search-mode-hint');
   const searchResultArea = document.getElementById('search-result-area');
   const mobileToggle = document.getElementById('mobile-toggle');
   const navLinks = document.querySelector('.nav-links');
@@ -42,6 +45,9 @@ document.addEventListener('DOMContentLoaded', () => {
   let updateRegistrationControls = () => {};
   let searchVersion = 0;
   let renderedLabel = '';
+  let selectedMode = 'name';
+  const reverseSupported = Boolean(deployment &&
+    (!local || localRegistry.abiVersion === '5.1'));
   bindMobileNavigation();
 
   if (readOnly || !deployment) {
@@ -267,7 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkTransfer.hidden = !transferPending;
     transferVerification.show(transferPending ? 'Transfer' : null);
     if (transferPending) transferTimer = setTimeout(checkTransferProgress, settlementDelay);
-    if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
+    if (selectedMode === 'name' && progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
     }
@@ -331,7 +337,7 @@ document.addEventListener('DOMContentLoaded', () => {
       + (progress.detail ? ' ' + progress.detail : '') + (progress.hash ? ' Transaction: ' + progress.hash : ''),
       progress.state === 'success');
     if (renewalPending) renewalTimer = setTimeout(checkRenewalProgress, settlementDelay);
-    if (progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
+    if (selectedMode === 'name' && progress.state === 'success' && (!searchInput.value || normalizeInput(searchInput.value) === progress.label)) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
     }
@@ -384,7 +390,7 @@ document.addEventListener('DOMContentLoaded', () => {
     addressVerification.show(addressPending ? 'Set Address' : null);
     clearTimeout(addressTimer);
     if (addressPending) addressTimer = setTimeout(checkAddressProgress, settlementDelay);
-    if (progress.state === 'success' || progress.state === 'reverted') {
+    if (selectedMode === 'name' && (progress.state === 'success' || progress.state === 'reverted')) {
       searchInput.value = progress.label + '.gl1';
       search('replace');
     }
@@ -542,8 +548,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (progress.state === 'registered') {
       refreshPrimaryName();
-      searchInput.value = progress.label + '.gl1';
-      search('replace');
+      if (selectedMode === 'name') {
+        searchInput.value = progress.label + '.gl1';
+        search('replace');
+      }
     }
   }
 
@@ -721,7 +729,7 @@ document.addEventListener('DOMContentLoaded', () => {
       addressTimer = setTimeout(checkAddressProgress, 100);
       renewalTimer = setTimeout(checkRenewalProgress, 100);
       transferTimer = setTimeout(checkTransferProgress, 100);
-      if (renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
+      if (selectedMode === 'name' && renderedLabel && normalizeInput(searchInput.value) === renderedLabel) search('replace');
     }
   });
   if (local ? getWalletSession().account : isCurrentTransactionSession(getWalletSession())) refreshCommitment();
@@ -761,12 +769,12 @@ document.addEventListener('DOMContentLoaded', () => {
     return node;
   }
 
-  function resultCard(label, message) {
+  function resultCard(label, message, heading = 'Name search') {
     managementForms.clear();
     updateRegistrationControls = () => {};
     const card = element('div', 'search-result-card', '');
     const header = element('div', 'result-card-header', '');
-    header.append(element('span', 'result-name', label ? label + '.gl1' : 'Name search'));
+    header.append(element('span', 'result-name', label ? label + '.gl1' : heading));
     header.append(element('span', 'status-badge', readOnly ? networkName + ' · Read-only'
       : paused ? networkName + ' · Transactions paused' : privateGenesis ? networkName + ' · Private test' : networkName));
     card.append(header);
@@ -813,7 +821,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return parts.length ? parts.join(', ') + ' remaining' : 'Less than 1 hour remaining';
   }
 
-  function renderResult(label, state, registry) {
+  function renderResult(label, state, registry, snapshot, version) {
     renderedLabel = label;
     const expired = state.owner !== null && state.timestamp > state.expiry;
     const inGrace = expired && !state.available;
@@ -858,6 +866,29 @@ document.addEventListener('DOMContentLoaded', () => {
       row.append(wrap);
       rows.append(row);
     }
+    if (reverseSupported && !state.available && !expired &&
+      state.owner && state.resolved !== zeroAddress &&
+      typeof snapshot.reverseResolve === 'function') {
+      const row = element('div', 'address-row', '');
+      const wrap = element('div', 'address-value-wrap', '');
+      const primaryStatus = element('span', 'address-val', 'Checking…');
+
+      wrap.append(primaryStatus);
+      row.append(element('span', 'address-type-tag', 'Primary Name'), wrap);
+      rows.append(row);
+
+      Promise.resolve()
+        .then(() => snapshot.reverseResolve(state.resolved))
+        .then(primary => {
+          if (version !== searchVersion) return;
+          primaryStatus.textContent = primary === label + '.gl1'
+            ? 'Yes' : primary ? 'No' : 'Not set';
+        }, () => {
+          if (version !== searchVersion) return;
+          primaryStatus.textContent = 'Unable to verify';
+        });
+    }
+
     card.insertBefore(rows, card.lastElementChild);
     if (!canSign) return;
     const wallet = getWalletSession();
@@ -1276,7 +1307,152 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function readSearchRegistry() {
+    if (local) validateLocalConfig();
+    const registry = await createRegistry(!local ? {
+      address: deployment.address,
+      rpcUrl: genesisRegistry.rpcUrl,
+      expectedChainId: genesisRegistry.chainId,
+      abiVersion: '5.1'
+    } : {
+      address: localRegistry.address,
+      rpcUrl: localRegistry.rpcUrl,
+      expectedChainId: 31337n,
+      abiVersion: localRegistry.abiVersion
+    });
+    const snapshot = await registry.snapshot();
+    if (!local && snapshot.blockNumber < deployment.blockNumber) {
+      throw new Error('The current RPC block precedes the registry deployment.');
+    }
+    return { registry, snapshot };
+  }
+
+  function setSearchMode(mode) {
+    selectedMode = mode === 'evm' && reverseSupported ? 'evm' : 'name';
+
+    if (searchMode) searchMode.value = selectedMode;
+    if (searchModeHint) {
+      searchModeHint.hidden = !reverseSupported || selectedMode !== 'name';
+    }
+
+    searchInput.placeholder = selectedMode === 'evm'
+      ? 'Enter an EVM address'
+      : readOnly ? 'Search for a .gl1 name'
+        : 'Search or register your .gl1 name';
+
+    if (searchRules) {
+      searchRules.textContent = selectedMode === 'evm'
+        ? 'Enter an EVM address to discover its primary .gl1 name.'
+        : '1–63 characters before .gl1 · a–z, 0–9, hyphens · No leading or trailing hyphen.';
+    }
+  }
+
+  function updateSearchUrl(key, value, historyMode) {
+    if (historyMode === 'none') return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('name');
+    url.searchParams.delete('address');
+    if (key) url.searchParams.set(key, value);
+    if (url.href !== window.location.href) {
+      window.history[historyMode === 'replace' ? 'replaceState' : 'pushState'](
+        null, '', url.href
+      );
+    }
+  }
+
+  function renderAddressResult(address, primary, snapshot) {
+    const card = resultCard('', primary
+      ? 'Primary name found.'
+      : 'No primary name found for this address.', 'Address search');
+
+    const rows = element('div', 'address-mappings', '');
+    const addressRow = element('div', 'address-row', '');
+    addressRow.append(
+      element('span', 'address-type-tag', 'EVM Address'),
+      element('span', 'address-val', address)
+    );
+    rows.append(addressRow);
+
+    if (primary) {
+      const nameRow = element('div', 'address-row', '');
+      const link = element('a', 'result-name', primary);
+      const url = new URL(window.location.href);
+      url.searchParams.delete('address');
+      url.searchParams.set('name', primary);
+      link.href = url.href;
+
+      link.addEventListener('click', event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey ||
+          event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        searchInput.value = primary;
+        search();
+      });
+
+      nameRow.append(
+        element('span', 'address-type-tag', 'Primary Name'),
+        link
+      );
+      rows.append(nameRow);
+    }
+
+    const block = element('div', 'address-row', '');
+    block.append(
+      element('span', 'address-type-tag', 'Block'),
+      element('span', 'address-val', snapshot.blockNumber.toString())
+    );
+    rows.append(block);
+
+    card.insertBefore(rows, card.lastElementChild);
+
+    searchStatus.textContent = primary
+      ? 'Primary name: ' + primary + '.'
+      : 'No primary name found for this address.';
+  }
+
+  async function searchAddress(historyMode = 'push') {
+    if (!reverseSupported) return;
+    setSearchMode('evm');
+    const version = ++searchVersion;
+    renderedLabel = '';
+    searchStatus.textContent = '';
+    searchResultArea.removeAttribute('aria-busy');
+
+    const address = searchInput.value;
+
+    if (address.length !== 42 || !/^0x[0-9a-f]{40}$/i.test(address)) {
+      searchInput.setAttribute('aria-invalid', 'true');
+      resultCard('', 'Invalid EVM address. Enter 0x followed by 40 hexadecimal digits.', 'Address search');
+      searchStatus.textContent = 'Invalid EVM address.';
+      searchInput.focus();
+      return;
+    }
+
+    searchInput.removeAttribute('aria-invalid');
+    updateSearchUrl('address', address, historyMode);
+    resultCard('', 'Checking primary name…', 'Address search');
+    searchResultArea.setAttribute('aria-busy', 'true');
+    searchStatus.textContent = 'Checking primary name.';
+
+    try {
+      const { snapshot } = await readSearchRegistry();
+      if (version !== searchVersion) return;
+
+      const primary = await snapshot.reverseResolve(address);
+      if (version !== searchVersion) return;
+
+      renderAddressResult(address, primary, snapshot);
+    } catch {
+      if (version !== searchVersion) return;
+      resultCard('', networkName + ' registry unavailable. Try again later.', 'Address search');
+      searchStatus.textContent = 'Primary name lookup failed.';
+    } finally {
+      if (version === searchVersion) searchResultArea.removeAttribute('aria-busy');
+    }
+  }
+
   async function search(historyMode = 'push') {
+    setSearchMode('name');
     const version = ++searchVersion;
     searchResultArea.removeAttribute('aria-busy');
     searchStatus.textContent = '';
@@ -1289,33 +1465,12 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     searchInput.removeAttribute('aria-invalid');
-    if (historyMode !== 'none') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('name', label + '.gl1');
-      if (url.href !== window.location.href) {
-        window.history[historyMode === 'replace' ? 'replaceState' : 'pushState'](null, '', url.href);
-      }
-    }
+    updateSearchUrl('name', label + '.gl1', historyMode);
     resultCard(label, local ? 'Reading the local registry…' : 'Reading the Genesis L1 registry…');
     searchStatus.textContent = 'Searching for ' + label + '.gl1.';
     searchResultArea.setAttribute('aria-busy', 'true');
     try {
-      if (local) validateLocalConfig();
-      const registry = await createRegistry(!local ? {
-        address: deployment.address,
-        rpcUrl: genesisRegistry.rpcUrl,
-        expectedChainId: genesisRegistry.chainId,
-        abiVersion: '5.1'
-      } : {
-        address: localRegistry.address,
-        rpcUrl: localRegistry.rpcUrl,
-        expectedChainId: 31337n,
-        abiVersion: localRegistry.abiVersion
-      });
-      const snapshot = await registry.snapshot();
-      if (!local && snapshot.blockNumber < deployment.blockNumber) {
-        throw new Error('The current RPC block precedes the registry deployment.');
-      }
+      const { registry, snapshot } = await readSearchRegistry();
       if (await isShortNameReserved(snapshot, label)) {
         if (version !== searchVersion) return;
         renderedLabel = label;
@@ -1330,7 +1485,7 @@ document.addEventListener('DOMContentLoaded', () => {
       ]);
       if (version !== searchVersion) return;
       renderResult(label, { available, price, owner, resolved, expiry,
-        timestamp: snapshot.timestamp, blockNumber: snapshot.blockNumber }, registry);
+        timestamp: snapshot.timestamp, blockNumber: snapshot.blockNumber }, registry, snapshot, version);
     } catch (error) {
       if (version !== searchVersion) return;
       // Adapter errors contain controlled messages, never raw RPC/provider messages.
@@ -1344,16 +1499,37 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function bindSearch() {
+    if (searchMode) {
+      searchMode.disabled = !reverseSupported;
+      searchMode.addEventListener('change', () => {
+        ++searchVersion;
+        renderedLabel = '';
+        setSearchMode(searchMode.value);
+        searchInput.value = '';
+        searchInput.removeAttribute('aria-invalid');
+        searchResultArea.removeAttribute('aria-busy');
+        searchStatus.textContent = '';
+        updateSearchUrl(null, '', 'replace');
+        resultCard('', selectedMode === 'evm'
+          ? 'Enter an EVM address to check its primary name.'
+          : searchPrompt, selectedMode === 'evm' ? 'Address search' : 'Name search');
+        searchInput.focus();
+      });
+    }
+
     searchForm.addEventListener('submit', event => {
       event.preventDefault();
-      return search();
+      return selectedMode === 'evm' ? searchAddress() : search();
     });
     searchInput.addEventListener('input', () => {
       ++searchVersion;
       searchStatus.textContent = '';
       searchResultArea.removeAttribute('aria-busy');
       searchInput.removeAttribute('aria-invalid');
-      resultCard('', searchPrompt);
+      renderedLabel = '';
+      resultCard('', selectedMode === 'evm'
+        ? 'Enter an EVM address to check its primary name.'
+        : searchPrompt, selectedMode === 'evm' ? 'Address search' : 'Name search');
     });
     window.addEventListener('popstate', restoreSearch);
     restoreSearch();
@@ -1364,8 +1540,26 @@ document.addEventListener('DOMContentLoaded', () => {
     searchStatus.textContent = '';
     searchResultArea.removeAttribute('aria-busy');
     searchInput.removeAttribute('aria-invalid');
-    const names = new URL(window.location.href).searchParams.getAll('name');
+    renderedLabel = '';
+    const params = new URL(window.location.href).searchParams;
+    const names = params.getAll('name');
+    const addresses = params.getAll('address');
     searchInput.value = '';
+
+    if (addresses.length) {
+      if (!reverseSupported || addresses.length !== 1 || names.length ||
+        addresses[0].length !== 42 || !/^0x[0-9a-f]{40}$/i.test(addresses[0])) {
+        setSearchMode('name');
+        resultCard('', 'This link contains an unsupported or invalid address search.');
+        searchStatus.textContent = 'Invalid address search link.';
+        return;
+      }
+      setSearchMode('evm');
+      searchInput.value = addresses[0];
+      return searchAddress('replace');
+    }
+
+    setSearchMode('name');
     if (!names.length) {
       resultCard('', searchPrompt);
       return;
@@ -1416,6 +1610,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const name = details.label + '.gl1';
       const link = element('a', 'result-name', name);
       const url = new URL(window.location.href);
+      url.searchParams.delete('address');
       url.searchParams.set('name', name);
       link.href = url.href;
       link.addEventListener('click', event => {

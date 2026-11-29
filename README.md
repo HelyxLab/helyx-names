@@ -11,7 +11,19 @@ Helyx Names is an independent on-chain naming service built for the Genesis L1 E
 - Register expiring names through Commit–Reveal and hold them as ERC-721 tokens.
 - Renew and transfer names, and set or clear their forward-resolution address.
 - Set or clear a primary name. A name can be selected by the address it resolves to.
-- Look up names and addresses with the read-only resolver SDK, without a connected wallet.
+- Search for .gl1 names or discover the primary name of an EVM address using the integrated search selector, without connecting a wallet.
+- Look up names and addresses programmatically with the read-only resolver SDK.
+
+## Unified Search
+
+The search selector switches between two lookup modes:
+
+- **.gl1:** Check name availability, registration details, forward resolution, and primary-name status when applicable.
+- **EVM:** Look up the primary .gl1 name associated with a Genesis L1 EVM address.
+
+Both modes work without a connected wallet. Existing name validation and registration restrictions remain unchanged. Address lookups distinguish an unset primary name from a registry communication failure.
+
+Reverse lookup requires a compatible GL1Names 5.1 deployment. Local development with GL1Names 5.0 retains name-only search.
 
 ## Architecture and security
 
@@ -40,7 +52,7 @@ Open [localhost:8000](http://127.0.0.1:8000). Name operations require a local An
 
 ## Validation
 
-The latest recorded validation includes 409 passing JavaScript tests and 83 passing Solidity tests. Private mainnet operations, browser-based lookups, and the public paused frontend have been validated. Public transaction signing and settlement have been validated with Rabby through a successful primary-name update.
+The latest recorded validation includes 417 passing JavaScript tests and 83 previously passing Solidity tests. Unified Search has been validated through automated tests and browser-based lookups on Genesis L1. Private mainnet operations, browser-based lookups, and the public paused frontend have been validated. Public transaction signing and settlement have been validated with Rabby through a successful primary-name update.
 
 Automated tests and private mainnet validation do not constitute an independent security audit. See the [validation record and remaining release requirements](contracts/README.md#mainnet-validation--2026-11-24).
 
@@ -55,7 +67,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 | M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
 | M6 · Release readiness | Complete | Production activation, public transaction validation, documented residual risks, and recovery-capable maintenance configuration. |
 | M7 · Launch & Community Feedback | Pending | Public launch, ecosystem outreach, developer integration, and initial community feedback. |
-| M8 · Wallet Integration & Interoperability | Planned | MetaMask Snap for forward and reverse .gl1 resolution, security validation, wallet integration, and ecosystem interoperability. |
+| M8 · Wallet Integration & Interoperability | In progress | MetaMask Snap for forward and reverse .gl1 resolution, security validation, wallet integration, and ecosystem interoperability. |
 
 ## Documentation
 

@@ -101,7 +101,10 @@
               >
             </div>
 
-            <div class="tld-badge">.gl1</div>
+            <select id="search-mode" class="tld-badge" aria-label="Search mode" disabled>
+              <option value="name">.gl1</option>
+              <option value="evm">EVM</option>
+            </select>
 
             <button type="submit" class="btn btn-primary search-btn">
               <span>Search</span>
@@ -112,6 +115,7 @@
             </button>
           </form>
           <p id="search-rules" class="search-helper">1–63 characters before .gl1 · a–z, 0–9, hyphens · No leading or trailing hyphen.</p>
+          <p id="search-mode-hint" class="search-helper search-mode-hint" hidden>Switch from .gl1 to EVM in the selector to find an address's primary name.</p>
         </div>
 
         <!-- Dynamic Search Result Area -->

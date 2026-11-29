@@ -338,6 +338,11 @@ body {
   line-height: 1.6;
 }
 
+.search-mode-hint {
+  margin-top: 4px;
+  font-weight: 600;
+}
+
 .search-box {
   display: flex;
   align-items: center;
@@ -397,6 +402,27 @@ body {
   margin: 0 12px;
   user-select: none;
   flex-shrink: 0;
+}
+
+#search-mode {
+  color-scheme: dark;
+  cursor: pointer;
+  appearance: auto;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+#search-mode:not(:disabled):hover {
+  border-color: var(--accent-cyan);
+  background-color: rgba(56, 189, 248, 0.16);
+}
+
+#search-mode option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.search-box .search-input-wrap {
+  min-width: 0;
 }
 
 .search-btn {
