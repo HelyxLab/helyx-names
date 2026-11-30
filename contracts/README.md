@@ -46,14 +46,16 @@ For a static read-only build, stage the HTML, `src/`, `assets/`, and `public/` f
 
 Public signing is off by default. At the top-level secure origin `https://helyxnames.helyxlab.workers.dev`, the production build keeps status checks and verified reconciliation available while signing is paused. Recovery requires the original browser profile, origin, and wallet account. Keep the browser's site data, including the locally stored registration secret. After separate activation approval, public signing at that origin requires a valid Genesis L1 wallet session and the same preflight and settlement checks as private testing. The private account allowlist applies only to the isolated loopback build.
 
-Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Public frontend signing has been approved and enabled in the production package. The repository defaults remain disabled. See the [roadmap](../README.md#roadmap) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
+Before release, validate CORS and read behavior from the intended frontend origin. Validate settlement and recovery against the deployed registry under separate authorization, including rejection, replacement, cancellation, slow or conflicting responses, reload, and a second tab. Public frontend signing has been approved and enabled in the production package. The repository defaults remain disabled. See the [mainnet validation record](#mainnet-validation--2026-11-24) for release approvals. The [Foundry deployment script](script/Deploy.s.sol) remains available as a reference for constructor and signer checks.
 
-## M5.3 private mainnet testing
+<a id="m53-private-mainnet-testing"></a>
+
+## Private mainnet testing
 
 After review, prepare a fresh static staging directory inside the isolated test environment. Run these commands from the reviewed Helyx Names checkout.
 
 ```sh
-stage="/path/to/isolated-test-environment/m5.3"
+stage="/path/to/isolated-test-environment/private-mainnet"
 mkdir "$stage" &&
   cp -R index.html about.html developers.html legal.html licenses.html src assets public "$stage/"
 ```
@@ -107,7 +109,7 @@ FirstTensor and Vicky agreed on final name ownership, forward resolution, expiry
 
 Subsequent security and SDK validation introduced additional regression tests and corrective changes. The resolver SDK was tested against FirstTensor and Vicky using Node.js and a local browser origin.
 
-The latest recorded automated validation includes 409 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Commit `0a6a474` introduced public transaction authorization and a recovery-capable pause. Private Rabby testing of this version confirmed a primary-name update and successful Commit–Reveal registration of `helyxlab.gl1`. The paused frontend was deployed to the public HTTPS origin, all 31 published assets matched the staged package, and both settlement RPCs returned chain ID 29 from the browser. Not all transaction operations were repeated with real wallets on this revision.
+The automated validation recorded at this stage includes 409 passing JavaScript tests and 83 passing Solidity tests, including fuzz and invariant testing. Commit `0a6a474` introduced public transaction authorization and a recovery-capable pause. Private Rabby testing of this version confirmed a primary-name update and successful Commit–Reveal registration of `helyxlab.gl1`. The paused frontend was deployed to the public HTTPS origin, all 31 published assets matched the staged package, and both settlement RPCs returned chain ID 29 from the browser. Not all transaction operations were repeated with real wallets on this revision.
 
 ### Release validation and remaining limitations
 
@@ -121,6 +123,18 @@ The latest recorded automated validation includes 409 passing JavaScript tests a
 - Preserve fail-closed recovery behavior and document remaining untested scenarios.
 
 Successful private mainnet tests do not constitute an independent security audit or cryptographically authenticated consensus finality. Live rejection, replacement, cancellation, and deliberately induced provider conflicts have not been established by this validation record.
+
+## Frontend maintenance — 2026-11-30
+
+Commit `44a6726` unified the Helyx Names visual identity across the public website and repository using the official SVG shared with Helyx Names Snap.
+
+- All 417 JavaScript tests passed.
+- All 31 published assets matched the staged `44a6726-active` package through SHA-256 verification.
+- The updated website was visually checked and approved by the maintainer in Brave.
+- The production configuration, JavaScript implementation and registry contracts were unchanged.
+- The preceding `2a7e133-active` package was retained for rollback.
+
+This maintenance update does not constitute new live transaction or contract validation.
 
 ## Registry and administrator behavior
 

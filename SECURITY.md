@@ -1,8 +1,8 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+Helyx maintains Helyx Names and welcomes responsible vulnerability reports.
 
-Security is a priority for Helyx Names.
+## Reporting a vulnerability
 
 If you discover a potential vulnerability in the smart
 contracts, frontend, resolver SDK, or transaction recovery
@@ -21,8 +21,8 @@ Please include, where applicable:
 Never include private keys, seed phrases, registration secrets,
 or sensitive wallet credentials.
 
-Please avoid publicly disclosing unresolved vulnerabilities
-or exploiting them against live contracts or user assets.
+Please do not publicly disclose unresolved vulnerabilities
+or exploit them against live contracts or user assets.
 
 ## Scope
 
@@ -36,7 +36,7 @@ Third-party wallets, RPC providers, and external services
 are maintained independently and may have their own
 security reporting policies.
 
-## Security Model
+## Security model
 
 Helyx Names uses transaction verification, multiple RPC
 providers, account-scoped pending records, and fail-closed
@@ -61,7 +61,7 @@ or disable previously loaded active frontend versions.
 See the [contract and deployment guide](contracts/README.md)
 for technical details, trust assumptions, and known limitations.
 
-## Responsible Disclosure
+## Responsible disclosure
 
 We encourage good-faith security research and coordinated
 disclosure.
@@ -73,7 +73,11 @@ operations, or perform unauthorized transactions.
 Helyx Names does not currently operate a formal bug bounty
 program.
 
-## Project Status
+## Maintenance and disclosure
 
 Helyx Names is independently maintained by Helyx.
 Security reports are reviewed on a best-effort basis.
+
+## Related project
+
+For vulnerabilities specific to Helyx Names Snap, see its [security policy](https://github.com/HelyxLab/helyx-names-snap/blob/main/SECURITY.md).

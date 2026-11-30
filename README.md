@@ -1,12 +1,26 @@
-<img src="public/helyx-names-icon.svg" width="80" height="80" alt="Helyx Names">
+<p align="center">
+  <img src="public/helyx-names-icon.svg" alt="Helyx Names" width="80">
+</p>
 
-# Helyx Names
+<h1 align="center">Helyx Names</h1>
 
-Helyx Names is an independent on-chain naming service built for the Genesis L1 EVM. It maps human-readable `.gl1` names to EVM addresses and lets an address choose a primary name for reverse resolution.
+<p align="center">
+  Your identity on Genesis L1.
+</p>
 
-**Status:** Live on Genesis L1 mainnet. GL1Names 5.1 is deployed on Genesis L1 EVM at `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF`. Private mainnet testing has validated registration, renewal, transfers, address management, and primary names. The [public frontend](https://helyxnames.helyxlab.workers.dev) supports public transactions on Genesis L1.
+<p align="center">
+  <a href="https://helyxnames.helyxlab.workers.dev">Website</a> ·
+  <a href="https://helyxnames.helyxlab.workers.dev/developers.html">Developers</a> ·
+  <a href="https://github.com/HelyxLab/helyx-names-snap">MetaMask Snap</a>
+</p>
 
-## MVP
+Helyx Names is an on-chain naming service for Genesis L1, connecting human-readable `.gl1` names with EVM addresses through forward and reverse resolution.
+
+The service includes a web interface, an ERC-721 registry and a resolver SDK. [Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap) extends name resolution to MetaMask.
+
+An independent, open-source project by Helyx.
+
+## Name ownership and resolution
 
 - Register expiring names through Commit–Reveal and hold them as ERC-721 tokens.
 - Renew and transfer names, and set or clear their forward-resolution address.
@@ -14,7 +28,7 @@ Helyx Names is an independent on-chain naming service built for the Genesis L1 E
 - Search for .gl1 names or discover the primary name of an EVM address using the integrated search selector, without connecting a wallet.
 - Look up names and addresses programmatically with the read-only resolver SDK.
 
-## Unified Search
+## Unified search
 
 The search selector switches between two lookup modes:
 
@@ -24,6 +38,36 @@ The search selector switches between two lookup modes:
 Both modes work without a connected wallet. Existing name validation and registration restrictions remain unchanged. Address lookups distinguish an unset primary name from a registry communication failure.
 
 Reverse lookup requires a compatible GL1Names 5.1 deployment. Local development with GL1Names 5.0 retains name-only search.
+
+<p align="center">
+  <img src="docs/media/readme-forward-resolution.png" alt="Forward resolution of helyx.gl1 on Genesis L1" width="680">
+</p>
+
+<p align="center">
+  <sub>Forward resolution and name details.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/media/readme-reverse-resolution.png" alt="Reverse resolution returning helyx.gl1 as the primary name" width="680">
+</p>
+
+<p align="center">
+  <sub>Reverse resolution to a primary name.</sub>
+</p>
+
+Both screenshots were captured on Genesis L1 mainnet on November 30, 2026, without a connected wallet.
+
+## Availability
+
+Helyx Names is live on Genesis L1 mainnet, with public transactions enabled.
+
+| Registry | Details |
+| --- | --- |
+| Network | Genesis L1 EVM |
+| Chain ID | 29 |
+| Contract | GL1Names 5.1 |
+| Address | `0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF` |
+| Name extension | `.gl1` |
 
 ## Architecture and security
 
@@ -36,6 +80,18 @@ For Genesis, the settlement policy requires agreement between FirstTensor and Vi
 Use `createGl1Resolver()` from [`src/js/resolver-sdk.js`](src/js/resolver-sdk.js) for forward and reverse lookups. Supply the registry address and a Genesis L1 RPC URL that supports block-hash-pinned reads, or inject a trusted provider. Remote URLs require HTTPS. HTTP is allowed for `localhost`, `127.0.0.1`, and `[::1]` for development.
 
 The SDK uses one RPC source. Block pinning and runtime verification still depend on that source to report accurate, current chain state. The SDK performs read-only lookups. Transaction settlement separately requires agreement from FirstTensor and Vicky. See the [developer guide](developers.html) and [settlement policy](contracts/README.md#genesis-transaction-settlement).
+
+## MetaMask integration
+
+Helyx Names Snap brings native forward and reverse `.gl1` resolution to MetaMask using the existing GL1Names registry.
+
+The Snap is read-only and verifies resolution through two RPC endpoints at a recent common canonical block. Reverse results are verified through same-block forward resolution. Provider agreement is not cryptographic proof of consensus finality. It does not register names, manage accounts, sign or submit transactions.
+
+Version `0.1.0` is published on npm and has been validated in MetaMask Flask. MetaMask allowlisting remains pending.
+
+Public website integration is deferred until allowlisting and standard extension validation.
+
+See the [Snap repository](https://github.com/HelyxLab/helyx-names-snap) for its architecture, validation evidence and release status.
 
 ## Local development
 
@@ -58,16 +114,7 @@ Automated tests and private mainnet validation do not constitute an independent 
 
 ## Roadmap
 
-| Milestone | Status | Scope |
-| --- | --- | --- |
-| M1 · MVP and compatibility | Complete | Local registry and wallet validation, SDK, and read-only Genesis L1 compatibility review. |
-| M2 · Multi-RPC settlement | Complete | M2.1 policy, M2.2 paired evidence, M2.3 shared recovery, M2.4 operation settlement, and M2.5 automated validation and documentation. |
-| M3 · Deployment preparation | Complete | Rehearse and review the approved build, signer, constructor settings, fees, and wallet flow. |
-| M4 · Deployment and verification | Complete | Verify the creation receipt, address, runtime fingerprint, administrator, and registry settings on Genesis L1. |
-| M5 · Deployed registry validation | Complete | Private mainnet operations, SDK validation, security review, corrective changes, and integrated read-only validation. Remaining release risks are documented. |
-| M6 · Release readiness | Complete | Production activation, public transaction validation, documented residual risks, and recovery-capable maintenance configuration. |
-| M7 · Launch & Community Feedback | Pending | Public launch, ecosystem outreach, developer integration, and initial community feedback. |
-| M8 · Wallet Integration & Interoperability | In progress | MetaMask Snap for forward and reverse .gl1 resolution, security validation, wallet integration, and ecosystem interoperability. |
+See the [project roadmap](ROADMAP.md) for current progress and future development.
 
 ## Documentation
 
@@ -75,8 +122,12 @@ Automated tests and private mainnet validation do not constitute an independent 
 - [Developer guide](developers.html)
 - [About Helyx Names](about.html)
 - [Legal & Transparency](legal.html)
-- [Security policy](SECURITY.md)
+- [Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap)
+
+## Security
+
+Please report vulnerabilities responsibly through our [security policy](SECURITY.md).
 
 ## License
 
-Helyx Names is released under the [MIT License](LICENSE). Third-party components retain their respective [license notices](licenses.html).
+Released under the [MIT License](LICENSE). Third-party components retain their respective [license notices](licenses.html).
