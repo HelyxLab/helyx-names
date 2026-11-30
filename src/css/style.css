@@ -139,13 +139,15 @@ body {
 .brand-icon {
   width: 36px;
   height: 36px;
-  border-radius: var(--radius-sm);
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(99, 102, 241, 0.2));
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
+  flex-shrink: 0;
+  border-radius: 8px;
   box-shadow: var(--glow-cyan);
+}
+
+.brand-icon--small {
+  width: 30px;
+  height: 30px;
 }
 
 .brand-name {

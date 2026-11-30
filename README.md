@@ -1,4 +1,4 @@
-<img src="assets/images/helyx-avatar.svg" width="72" height="72" alt="Helyx Names logo">
+<img src="public/helyx-names-icon.svg" width="80" height="80" alt="Helyx Names">
 
 # Helyx Names
 
