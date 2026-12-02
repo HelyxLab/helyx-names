@@ -11,12 +11,14 @@
 <p align="center">
   <a href="https://helyxnames.helyxlab.workers.dev">Website</a> ·
   <a href="https://helyxnames.helyxlab.workers.dev/developers.html">Developers</a> ·
-  <a href="https://github.com/HelyxLab/helyx-names-snap">MetaMask Snap</a>
+  <a href="https://github.com/HelyxLab/helyx-names-snap">MetaMask Snap (pending)</a>
 </p>
 
-Helyx Names is an on-chain naming service for Genesis L1, connecting human-readable `.gl1` names with EVM addresses through forward and reverse resolution.
+Helyx Names is an on-chain naming service live on Genesis L1 mainnet, connecting human-readable `.gl1` names with EVM addresses through forward and reverse resolution.
 
-The service includes a web interface, an ERC-721 registry and a resolver SDK. [Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap) extends name resolution to MetaMask.
+The service includes a web interface, an ERC-721 registry and a resolver SDK.
+
+**MetaMask Snap status:** Version `0.1.0` has been submitted for review. Allowlisting remains pending. Helyx Names operates independently of the Snap.
 
 An independent, open-source project by Helyx.
 
@@ -83,11 +85,11 @@ The SDK uses one RPC source. Block pinning and runtime verification still depend
 
 ## MetaMask integration
 
-Helyx Names Snap brings native forward and reverse `.gl1` resolution to MetaMask using the existing GL1Names registry.
+Helyx Names Snap is designed to bring native forward and reverse `.gl1` resolution to MetaMask using the existing GL1Names registry.
 
 The Snap is read-only and verifies resolution through two RPC endpoints at a recent common canonical block. Reverse results are verified through same-block forward resolution. Provider agreement is not cryptographic proof of consensus finality. It does not register names, manage accounts, sign or submit transactions.
 
-Version `0.1.0` is published on npm and has been validated in MetaMask Flask. MetaMask allowlisting remains pending.
+Version `0.1.0` is published on npm and has been validated in MetaMask Flask. It has been submitted for review but is not yet available in standard MetaMask.
 
 Public website integration is deferred until allowlisting and standard extension validation.
 
@@ -123,6 +125,12 @@ See the [project roadmap](ROADMAP.md) for current progress and future developmen
 - [About Helyx Names](about.html)
 - [Legal & Transparency](legal.html)
 - [Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap)
+
+## Community
+
+Community feedback, suggestions and contributions are welcome.
+
+[Helyx on X](https://x.com/_Helyx_) · [GitHub Issues](https://github.com/HelyxLab/helyx-names/issues)
 
 ## Security
 

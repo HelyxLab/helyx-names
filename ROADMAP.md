@@ -26,15 +26,19 @@ The [settlement and deployment guide](contracts/README.md) documents the validat
 
 ## Ecosystem adoption
 
-- Public communication and community feedback.
+Helyx Names was publicly introduced to the Genesis L1 community on December 2, 2026.
+
+- Gather community feedback and suggestions.
 - Developer outreach and resolver SDK integration.
 - Evaluate improvements based on actual usage.
 
 ## Wallet integration
 
-[Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap) extends the naming service to MetaMask without introducing another registry.
+[Helyx Names Snap](https://github.com/HelyxLab/helyx-names-snap) is designed to extend the naming service to MetaMask without introducing another registry.
 
-Version `0.1.0` is published on npm, validated in MetaMask Flask and awaiting MetaMask allowlisting.
+Version `0.1.0` is published on npm, validated in MetaMask Flask and submitted for allowlisting.
+
+MetaMask paused new third-party Snap submissions on November 30, 2026. The Helyx Names Snap submission preceded the pause, but its review status remains unconfirmed. See the [official MetaMask documentation](https://docs.metamask.com/snaps/how-to/get-allowlisted/).
 
 - Address reviewer feedback and required changes.
 - Validate installation and resolution in standard MetaMask.
