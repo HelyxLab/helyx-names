@@ -21,7 +21,8 @@ class Element {
 }
 
 async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rpcChains = [wanted],
-  remembered = false, initialAccounts = [account], accountRead, isUnlocked } = {}) {
+  remembered = false, autoConnect = true, initialAccounts = [account], requestAccounts, accountRead,
+  isUnlocked } = {}) {
   const nodes = new Map();
   const window = new Element();
   const calls = [];
@@ -39,7 +40,7 @@ async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rp
       calls.push(request);
       steps.push(request.method);
       switch (request.method) {
-        case 'eth_requestAccounts':
+        case 'eth_requestAccounts': return requestAccounts ? requestAccounts() : accounts;
         case 'eth_accounts': return accountRead ? accountRead(accounts) : accounts;
         case 'eth_chainId': return chainRead ? chainRead(chain, listeners) : chain;
         case 'wallet_switchEthereumChain':
@@ -88,7 +89,7 @@ async function openWallet({ mode = 'local', switchChain, addChain, chainRead, rp
   const connect = () => nodes.get('wallet-options').children[0].handlers.click();
   const flush = () => new Promise(resolve => setImmediate(resolve));
   if (remembered) await flush();
-  else {
+  else if (autoConnect) {
     await connect();
     assert.equal(button.hidden, false);
     calls.length = steps.length = 0;
@@ -204,12 +205,75 @@ test('production retains the Genesis L1 switch and explicit add actions', async 
   assert.deepEqual(view.steps, ['wallet_switchEthereumChain', 'wallet_addEthereumChain', 'eth_accounts', 'eth_chainId']);
 });
 
+test('first connection uses current account access despite a stale locked flag', async () => {
+  const view = await openWallet({
+    mode: 'production', autoConnect: false, initialAccounts: [], isUnlocked: async () => false,
+    requestAccounts() {
+      view.changeAccounts([account]);
+      return [account];
+    }
+  });
+  assert.equal(view.storage.has('helyx.wallet.selection'), false);
+  assert.deepEqual(view.steps, []);
+
+  await view.connect();
+  assert.equal(view.getWalletSession().account, account);
+  assert.match(view.label.textContent, /^0xaaaa/);
+  assert.deepEqual(JSON.parse(view.storage.get('helyx.wallet.selection')), { rdns: 'io.rabby', name: 'Rabby' });
+  assert.deepEqual(view.steps, ['eth_requestAccounts', 'eth_accounts', 'eth_chainId']);
+
+  const next = '0x' + 'b'.repeat(40);
+  view.changeAccounts([next]);
+  await view.flush();
+  assert.equal(view.getWalletSession().account, next);
+  assert.deepEqual(view.steps.slice(3), ['eth_accounts', 'eth_chainId']);
+});
+
+test('first connection requires a valid current account read after the approval and account event', async () => {
+  for (const [unlocked, accounts, message] of [
+    [false, [], /Wallet is locked/],
+    [true, [], /authorization is unavailable/],
+    [true, ['invalid address'], /authorization is unavailable/]
+  ]) {
+    const view = await openWallet({
+      autoConnect: false, initialAccounts: [], isUnlocked: async () => unlocked,
+      requestAccounts() {
+        view.changeAccounts(accounts, [account]);
+        return [account];
+      }
+    });
+    await view.connect();
+    assert.equal(view.getWalletSession().account, '');
+    assert.equal(view.label.textContent, 'Reconnect Wallet');
+    assert.match(view.status.textContent, message);
+    assert.equal(view.storage.has('helyx.wallet.selection'), false);
+
+    view.changeAccounts(accounts, [account]);
+    await view.flush();
+    assert.equal(view.getWalletSession().account, '');
+    assert.match(view.status.textContent, message);
+    assert.equal(view.steps.filter(method => method === 'eth_requestAccounts').length, 1);
+  }
+});
+
+test('declining first connection does not read or publish an account', async () => {
+  const view = await openWallet({
+    autoConnect: false,
+    requestAccounts() { throw { code: 4001 }; }
+  });
+  await view.connect();
+  assert.deepEqual(view.steps, ['eth_requestAccounts']);
+  assert.equal(view.getWalletSession().account, '');
+  assert.equal(view.storage.has('helyx.wallet.selection'), false);
+  assert.match(view.status.textContent, /Request declined/);
+});
+
 test('remembered selection silently verifies authorization and handles locked or unavailable accounts', async () => {
   const connected = await openWallet({ remembered: true });
   assert.equal(connected.getWalletSession().account, account);
   assert.deepEqual(connected.steps, ['eth_accounts', 'eth_chainId']);
 
-  const locked = await openWallet({ remembered: true, isUnlocked: async () => false });
+  const locked = await openWallet({ remembered: true, initialAccounts: [], isUnlocked: async () => false });
   assert.equal(locked.getWalletSession().account, '');
   assert.equal(locked.label.textContent, 'Reconnect Wallet');
   assert.match(locked.status.textContent, /Wallet is locked/);
@@ -256,7 +320,8 @@ test('a signing error preserves a readable account on the original chain', async
 });
 
 test('a signing error requires explicit reconnect after verified loss of access', async () => {
-  const view = await openWallet({ remembered: true });
+  let unlocked = true;
+  const view = await openWallet({ remembered: true, isUnlocked: async () => unlocked });
   const previous = view.getWalletSession();
   view.changeChain(wanted);
   await view.flush();
@@ -267,9 +332,11 @@ test('a signing error requires explicit reconnect after verified loss of access'
   assert.equal(view.getWalletSession().account, '');
   assert.equal(view.label.textContent, 'Reconnect Wallet');
   assert.match(view.status.textContent, /authorization is unavailable/);
+  unlocked = false;
   view.changeAccounts([account]);
   await view.flush();
   assert.equal(view.getWalletSession().account, '');
+  assert.match(view.status.textContent, /authorization is unavailable/);
   const next = '0x' + 'b'.repeat(40);
   view.changeAccounts([next]);
   await view.flush();

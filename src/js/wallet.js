@@ -272,8 +272,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (snapshot !== revision) continue;
       const parsed = parseChain(chainId);
       if (!parsed || !Array.isArray(accounts)) throw new Error('Invalid wallet response');
-      locked = walletLocked;
-      setAccounts(locked ? [] : accounts);
+      setAccounts(accounts);
+      // The optional lock probe can lag behind the provider's account authorization.
+      locked = !account && walletLocked;
       if (accountsRequiringReconnect.has(account.toLowerCase())) account = '';
       verified = Boolean(account);
       chain = parsed;
