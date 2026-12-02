@@ -12,7 +12,7 @@ const vickyRpcUrl = 'https://evm.vicky.gl1infra.online';
 export const genesisRegistry = Object.freeze({
   chainId: 29n,
   rpcUrl: vickyRpcUrl,
-  walletRpcUrl: firstTensorRpcUrl,
+  walletRpcUrl: 'https://rpc.genesisl1.org',
   writesEnabled: false,
   deployment
 });

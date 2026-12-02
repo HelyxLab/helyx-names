@@ -357,7 +357,7 @@ test('production mode rejects every write entry point before contacting even an 
 
 test('read RPC priority does not change settlement or wallet RPC order', async t => {
   assert.equal(genesisRegistry.rpcUrl + '/', primary);
-  assert.equal(genesisRegistry.walletRpcUrl + '/', firstFallback);
+  assert.equal(genesisRegistry.walletRpcUrl + '/', 'https://rpc.genesisl1.org/');
   const calls = mockConnectivity(t, (_, method, id) => rpcReply(id, '0x1d'));
   const clients = createGenesisSettlementClients();
   assert.equal(clients.length, 2);
