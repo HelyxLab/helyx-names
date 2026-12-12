@@ -4,12 +4,29 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Helyx Names — Your identity on Genesis L1</title>
-  <meta name="description" content="Human-readable names for the Genesis blockchain. Replace complex addresses with simple .gl1 names.">
+  <meta name="description" content="Look up human-readable .gl1 names and their linked addresses with an independent naming service for Genesis L1.">
   <link rel="icon" type="image/svg+xml" href="./public/helyx-names-icon.svg">
   <link rel="stylesheet" href="./src/css/style.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="canonical" href="https://helyxnames.helyxlab.workers.dev/">
+  <meta property="og:title" content="Helyx Names | .gl1 on Genesis L1">
+  <meta property="og:description" content="Look up human-readable .gl1 names and their linked addresses with an independent naming service for Genesis L1.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://helyxnames.helyxlab.workers.dev/">
+  <meta property="og:site_name" content="Helyx Names">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:image" content="https://helyxnames.helyxlab.workers.dev/assets/social/helyx-names-og.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Helyx Names interface shows a forward lookup for helyx.gl1.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Helyx Names | .gl1 on Genesis L1">
+  <meta name="twitter:description" content="Look up human-readable .gl1 names and their linked addresses with an independent naming service for Genesis L1.">
+  <meta name="twitter:image" content="https://helyxnames.helyxlab.workers.dev/assets/social/helyx-names-og.jpg">
+  <meta name="twitter:image:alt" content="The Helyx Names interface shows a forward lookup for helyx.gl1.">
 </head>
 <body>
   <div class="ambient-grid"></div>
@@ -366,7 +383,7 @@
   </div>
 
   <!-- Footer -->
-  <footer class="site-footer">
+  <footer class="site-footer home-footer">
     <div class="container">
       <div class="footer-top">
         <div class="footer-brand-col">
@@ -379,42 +396,45 @@
           </p>
         </div>
 
-        <div>
-          <h4 class="footer-col-title">Protocol</h4>
+        <nav aria-labelledby="footer-protocol">
+          <h4 id="footer-protocol" class="footer-col-title">Protocol</h4>
           <ul class="footer-links-list">
             <li><a href="#how-it-works" class="footer-link">How it works</a></li>
             <li><a href="#features" class="footer-link">Features</a></li>
             <li><a href="#architecture" class="footer-link">Architecture</a></li>
           </ul>
-        </div>
+        </nav>
 
-        <div>
-          <h4 class="footer-col-title">Ecosystem</h4>
+        <nav aria-labelledby="footer-ecosystem">
+          <h4 id="footer-ecosystem" class="footer-col-title">Ecosystem</h4>
           <ul class="footer-links-list">
             <li><a href="https://genesisl1.com" target="_blank" rel="noopener" class="footer-link">Genesis L1</a></li>
             <li><a href="https://gl1x.com" target="_blank" rel="noopener" class="footer-link">GL1X Explorer</a></li>
             <li><a href="https://rpc.genesisl1.org" target="_blank" rel="noopener" class="footer-link">Public RPC</a></li>
           </ul>
-        </div>
+        </nav>
 
-        <div>
-          <h4 class="footer-col-title">Project</h4>
+        <nav aria-labelledby="footer-project">
+          <h4 id="footer-project" class="footer-col-title">Project</h4>
           <ul class="footer-links-list">
-            <li><a href="./about.html" class="footer-link">About Helyx</a></li>
+            <li><a href="https://helyx.helyxlab.workers.dev/#identity-title" class="footer-link">About Helyx</a></li>
             <li><a href="./developers.html" class="footer-link">Developers</a></li>
             <li><a href="./legal.html" class="footer-link">Legal &amp; Transparency</a></li>
             <li><a href="./licenses.html" class="footer-link">Open Source Licenses</a></li>
             <li><a href="#" class="footer-link btn-connect-wallet">Connect Wallet</a></li>
           </ul>
-        </div>
+        </nav>
       </div>
 
-      <div class="footer-bottom">
-        <span>&copy; 2026 Helyx Names. Independent naming protocol for Genesis L1.</span>
-        <div class="dev-indicator">
-          <span class="dot"></span>
-          <span>Experimental software</span>
+      <div class="footer-bottom footer-attribution">
+        <div class="footer-notices">
+          <span>&copy; 2026 Helyx Names. Independent naming protocol for Genesis L1.</span>
+          <div class="dev-indicator">
+            <span class="dot"></span>
+            <span>Experimental software</span>
+          </div>
         </div>
+        <span class="lab-signature">© 2026 <a href="https://helyx.helyxlab.workers.dev/">HelyxLab</a></span>
       </div>
     </div>
   </footer>
