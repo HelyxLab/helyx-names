@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.1-rc.1 (private candidate; not released)
+## v1.1.1
 
 - Show a read-only annual price reference below the search with block and check time, explicit unavailability, and separate network gas fees.
 - Link the verified Genesis L1 registry address to GL1X; retain the short-name reservation policy without publishing future prices.
