@@ -1,3 +1,4 @@
+import { bindPriceOverview, contractExplorerUrl, formatL1 } from './price-overview.js';
 import { createRegistry, isShortNameReserved, normalizeName as normalizeInput } from './registry.js';
 import { readMyNames } from './my-names.js';
 import { genesisTransactionMode, isGenesisTransactionSession, localRegistry, walletNetworkMode } from './registry.local.js';
@@ -49,6 +50,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const reverseSupported = Boolean(deployment &&
     (!local || localRegistry.abiVersion === '5.1'));
   bindMobileNavigation();
+
+  const priceOverviewRoot = !local && deployment && document.getElementById('price-overview');
+  const priceOverview = priceOverviewRoot ? bindPriceOverview({
+    root: priceOverviewRoot, page: document,
+    readSnapshot: async () => (await readSearchRegistry()).snapshot,
+    source: 'Genesis L1 registry · ' + new URL(genesisRegistry.rpcUrl).hostname
+  }) : null;
 
   if (readOnly || !deployment) {
     document.getElementById('my-names-network').textContent = networkName;
@@ -782,18 +790,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const footer = element('div', 'result-card-footer', '');
     footer.append(element('span', 'result-meta-note',
       networkName + ' · Chain ID ' + chainNumber));
-    footer.append(element('span', 'result-meta-note registry-address',
-      'Contract: ' + (deployment?.address || 'not configured')));
+    const contract = element('span', 'result-meta-note registry-address', 'Contract: ');
+    const explorer = contractExplorerUrl(chainNumber, deployment?.address);
+    if (explorer) {
+      const link = element('a', 'contract-link', deployment.address);
+      link.href = explorer;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.setAttribute('aria-label', deployment.address + ' · View contract on GL1X (opens in new tab)');
+      contract.append(link);
+    } else {
+      contract.textContent += deployment?.address || 'not configured';
+    }
+    footer.append(contract);
     card.append(footer);
     searchResultArea.replaceChildren(card);
     searchResultArea.style.display = 'block';
     return card;
-  }
-
-  function formatL1(wei) {
-    const unit = 10n ** 18n;
-    const fraction = (wei % unit).toString().padStart(18, '0').replace(/0+$/, '');
-    return (wei / unit).toString() + (fraction ? '.' + fraction : '') + ' L1';
   }
 
   function formatYears(years) {
@@ -1442,10 +1455,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version !== searchVersion) return;
 
       renderAddressResult(address, primary, snapshot);
+      priceOverview?.refresh(snapshot);
     } catch {
       if (version !== searchVersion) return;
       resultCard('', networkName + ' registry unavailable. Try again later.', 'Address search');
       searchStatus.textContent = 'Primary name lookup failed.';
+      priceOverview?.invalidate();
     } finally {
       if (version === searchVersion) searchResultArea.removeAttribute('aria-busy');
     }
@@ -1476,6 +1491,7 @@ document.addEventListener('DOMContentLoaded', () => {
         renderedLabel = label;
         resultCard(label, 'Reserved · Registration opens after the on-chain release.');
         searchStatus.textContent = label + '.gl1. Reserved.';
+        priceOverview?.refresh(snapshot, { reserved: true });
         return;
       }
       const id = await snapshot.idOf(label);
@@ -1486,8 +1502,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (version !== searchVersion) return;
       renderResult(label, { available, price, owner, resolved, expiry,
         timestamp: snapshot.timestamp, blockNumber: snapshot.blockNumber }, registry, snapshot, version);
+      priceOverview?.refresh(snapshot, { quote: { label, price }, ...(label.length < 3 ? { reserved: false } : {}) });
     } catch (error) {
       if (version !== searchVersion) return;
+      priceOverview?.invalidate();
       // Adapter errors contain controlled messages, never raw RPC/provider messages.
       resultCard(label, (local ? 'Local registry unavailable. ' : 'Genesis L1 registry unavailable. ') + error.message
         + (local ? ' Check Anvil and the configured deployment address, then retry.' : ' Try again later.'));
@@ -1532,7 +1550,8 @@ document.addEventListener('DOMContentLoaded', () => {
         : searchPrompt, selectedMode === 'evm' ? 'Address search' : 'Name search');
     });
     window.addEventListener('popstate', restoreSearch);
-    restoreSearch();
+    const initialSearch = restoreSearch();
+    if (!initialSearch) priceOverview?.refresh();
   }
 
   function restoreSearch() {
@@ -1571,7 +1590,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     searchInput.value = normalizeInput(names[0]) + '.gl1';
-    search('replace');
+    return search('replace');
   }
   bindSearch();
 

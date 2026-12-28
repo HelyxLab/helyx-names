@@ -1483,3 +1483,21 @@ button.wallet-option-item {
 @media (max-width: 360px) {
   .home-footer .footer-top { grid-template-columns: minmax(0, 1fr); }
 }
+
+
+/* Annual price reference: secondary to the existing search form. */
+.price-overview {
+  margin-top: 16px; padding: 16px; text-align: left;
+  background: var(--bg-card); border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+}
+.price-overview[hidden] { display: none; }
+.price-overview-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.price-overview-header h2 { font-size: .875rem; font-weight: 600; color: var(--text-primary); }
+.price-overview-header button { min-height: 44px; font-size: .8rem; }
+.price-overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 12px; margin: 12px 0; }
+.price-overview-grid dt, .price-overview-note { font-size: .8rem; color: var(--text-secondary); line-height: 1.5; }
+.price-overview-grid dd { margin: 4px 0 0; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.price-overview-note { margin-top: 6px; overflow-wrap: anywhere; }
+.contract-link { color: var(--accent-cyan); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.contract-link:focus-visible, .price-overview button:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 3px; }

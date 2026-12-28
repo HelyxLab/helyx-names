@@ -1,3 +1,4 @@
+import { bindPriceOverview, contractExplorerUrl, formatL1 } from '../src/js/price-overview.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -39,6 +40,7 @@ test('Set address displays preflight failures and preserves pending submission l
   let confirmation;
   let accept = true;
   runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
+    bindPriceOverview, contractExplorerUrl, formatL1,
     document: {
       getElementById: id => ({ 'search-form': searchForm, 'search-input': searchInput, 'search-result-area': results, 'search-status': searchStatus })[id],
       querySelector: () => null, querySelectorAll: () => [], createElement: () => new Element(),
@@ -145,6 +147,7 @@ test('management recovery preserves pending status on lock contention and drops 
     return { state: 'candidateConfirmed' };
   };
   runInNewContext(readFileSync(new URL('../src/js/app.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, ''), {
+    bindPriceOverview, contractExplorerUrl, formatL1,
     document: {
       getElementById: id => id === 'search-result-area' ? results : new Element(),
       querySelector: () => null, querySelectorAll: () => [], createElement: () => new Element(),

@@ -128,6 +128,21 @@
           </form>
           <p id="search-rules" class="search-helper">1–63 characters before .gl1 · a–z, 0–9, hyphens · No leading or trailing hyphen.</p>
           <p id="search-mode-hint" class="search-helper search-mode-hint" hidden>Switch from .gl1 to EVM in the selector to find an address's primary name.</p>
+          <section id="price-overview" class="price-overview" aria-labelledby="price-overview-heading" hidden>
+            <div class="price-overview-header">
+              <h2 id="price-overview-heading">Annual registration prices</h2>
+              <button type="button" class="btn registration-secondary" data-price-refresh>Refresh prices</button>
+            </div>
+            <dl class="price-overview-grid">
+              <div><dt>3 characters</dt><dd data-price="3">Unavailable</dd></div>
+              <div><dt>4 characters</dt><dd data-price="4">Unavailable</dd></div>
+              <div><dt>5–63 characters</dt><dd data-price="5+">Unavailable</dd></div>
+              <div><dt>1–2 characters</dt><dd data-short-status>Status unavailable</dd></div>
+            </dl>
+            <p class="price-overview-note">Network gas fees are additional. Availability and final price are checked for each name.</p>
+            <p class="price-overview-note" data-price-status role="status">Prices not checked yet.</p>
+            <p class="price-overview-note registry-address">Registry: <a class="contract-link" href="https://gl1x.com/address/0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF" target="_blank" rel="noopener"><code>0x37fC8a647Ef9b366ee9c9181Ca739439c9d292DF</code></a> (GL1X, opens in new tab)</p>
+          </section>
         </div>
 
         <!-- Dynamic Search Result Area -->

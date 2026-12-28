@@ -1,3 +1,4 @@
+import { bindPriceOverview, contractExplorerUrl, formatL1 } from '../src/js/price-overview.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -77,6 +78,7 @@ test('registration duration and pending status stay in sync', async t => {
     toggle.focus = () => { document.activeElement = toggle; };
     firstLink.focus = () => { document.activeElement = firstLink; };
     runInNewContext(source, {
+      bindPriceOverview, contractExplorerUrl, formatL1,
       document,
       window: { confirm: () => true, addEventListener: windowEvents.addEventListener.bind(windowEvents),
         localStorage: storage, matchMedia: () => media,
@@ -588,6 +590,7 @@ test('My Names is on demand, clears stale rows on session changes and links to n
   const result = { target: { blockNumber: 4n }, balance: 2n, owned: new Set([1n]), canContinue: true,
     details: new Map([[1n, { label: 'a', expiry: 90n, resolved: address, status: 'Active' }]]) };
   runInNewContext(source, {
+    bindPriceOverview, contractExplorerUrl, formatL1,
     document: {
       getElementById: id => nodes[id], querySelector: selector => selector === '#my-names' ? new Element() : null,
       querySelectorAll: () => [], createElement: () => new Element(), addEventListener: (_name, handler) => handler()

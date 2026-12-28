@@ -1,3 +1,4 @@
+import { bindPriceOverview, contractExplorerUrl, formatL1 } from '../src/js/price-overview.js';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -181,7 +182,7 @@ test('a provider timeout can fall back but the total deadline cancels the remain
   ]);
 });
 
-function mountGenesisUi(registryConfig, options) {
+function mountGenesisUi(registryConfig, options, priceRoot = null) {
   const forbidden = () => assert.fail('Production UI entered a local registry or wallet flow');
   class Element {
     handlers = {};
@@ -198,6 +199,7 @@ function mountGenesisUi(registryConfig, options) {
   }
   const nodes = new Map();
   const getElementById = id => {
+    if (id === 'price-overview') return priceRoot;
     if (id === 'mobile-toggle') return null;
     if (!nodes.has(id)) nodes.set(id, new Element());
     return nodes.get(id);
@@ -205,6 +207,7 @@ function mountGenesisUi(registryConfig, options) {
   const submit = new Element();
   getElementById('search-form').querySelector = () => submit;
   runInNewContext(readFileSync(new URL('app.js', src), 'utf8').replace(/^import .*;$/gm, ''), {
+    bindPriceOverview, contractExplorerUrl, formatL1,
     document: {
       getElementById,
       addEventListener: (_, ready) => ready(),
@@ -629,4 +632,39 @@ test('unified search restores address links and rejects ambiguous links', async 
     assert.match(invalid.result(), /invalid address search/);
     assert.deepEqual(invalid.calls, []);
   }
+});
+
+test('integrated name lookup and price box share annual quote and block, no redundant category read', async () => {
+  const unit = 10n ** 18n, now = Date.now(), timestamp = BigInt(Math.floor(now / 1000));
+  const inputs = new Map();
+  for (const selector of ['[data-price-status]', '[data-short-status]', '[data-price-refresh]', '[data-price="3"]', '[data-price="4"]', '[data-price="5+"]']) {
+    inputs.set(selector, {textContent:'', addEventListener() {}});
+  }
+  const root = { querySelector: selector => inputs.get(selector), setAttribute() {}, removeAttribute() {} };
+  const calls = [];
+  const browser = { location: new URL('http://localhost:8000/?name=a-1.gl1'),
+    history: { replaceState() {}, pushState() {} }, addEventListener() {} };
+  const snapshot = { blockNumber: genesisRegistry.deployment.blockNumber + 1n, timestamp,
+    async shortNamesReleaseAt() { return 0n; },
+    async rentPrice(label, years) {
+      calls.push([label,years]);return label.length===3?750n*unit:label.length===4?150n*unit:15n*unit;
+    },
+    async idOf(){ return 1n; }, async available(){ return true; },
+    async ownerOf(){ return null; }, async resolve(){ return '0x'+'0'.repeat(40); },
+    async expiries(){ return 0n; }
+  };
+  let snapshots=0;
+  const { nodes } = mountGenesisUi(genesisRegistry,{
+    window:browser,
+    bindPriceOverview: args => bindPriceOverview({...args, now:()=>now, schedule:()=>1, cancel:()=>{}}),
+    async createRegistry() { return { async snapshot() { snapshots++; return snapshot; } }; }
+  },root);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(snapshots,1,'deep link uses one shared snapshot');
+  assert.deepEqual(calls,[['a-1',1],['abcd',1],['abcde',1]]);
+  assert.equal(inputs.get('[data-price="3"]').textContent,'750 L1');
+  assert.match(inputs.get('[data-price-status]').textContent,new RegExp('Block '+snapshot.blockNumber));
+  const flatten = node => [node.textContent, ...node.children.flatMap(flatten)];
+  assert.match(flatten(nodes.get('search-result-area')).join(' '),/Annual price\s+750 L1/);
+  assert.equal(inputs.get('[data-short-status]').textContent,'Not launched');
 });
