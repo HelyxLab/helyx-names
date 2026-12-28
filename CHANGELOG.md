@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.0-rc.1 (private candidate)
+
+- Add an independent, read-only recent registration panel based on verified NameRegistered events, with explicit source coverage, UTC timestamps, transaction links and unavailability/stale states.
+- No contract, wallet, transaction or production deployment changes.
+
 ## v1.1.1
 
 - Show a read-only annual price reference below the search with block and check time, explicit unavailability, and separate network gas fees.

@@ -1501,3 +1501,14 @@ button.wallet-option-item {
 .price-overview-note { margin-top: 6px; overflow-wrap: anywhere; }
 .contract-link { color: var(--accent-cyan); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .contract-link:focus-visible, .price-overview button:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 3px; }
+
+/* Recent registrations: a compact supplementary panel, not an explorer. */
+.recent-registrations { width: 100%; max-width: 720px; margin: 16px auto 0; text-align: left; }
+.recent-registrations-list { list-style: none; margin: 10px 0; padding: 0; }
+.recent-registrations-list[hidden] { display: none; }
+.recent-registrations-list li { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,auto) auto; align-items: center; gap: 8px 12px; border-top: 1px solid var(--border-subtle); padding: 4px 0; }
+.recent-name { font-weight: 600; overflow-wrap: anywhere; }
+.recent-registrations-list time { font-size: .78rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.recent-registrations-list a { color: var(--accent-cyan); min-height: 44px; display: inline-flex; align-items: center; font-size: .8rem; text-decoration: underline; }
+.recent-registrations-list a:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 3px; }
+@media (max-width: 540px) { .recent-registrations-list li { grid-template-columns: minmax(0,1fr) auto; gap: 0 8px; } .recent-registrations-list time { grid-row: 2; grid-column: 1; padding-bottom: 6px; } .recent-registrations-list a { grid-column: 2; grid-row: 1 / span 2; } }

@@ -180,6 +180,15 @@
             <p id="primary-name-status" class="result-meta-note registry-address" role="status"></p>
           </section>
         </section>
+
+        <section id="recent-registrations" class="price-overview recent-registrations" aria-labelledby="recent-registrations-heading" hidden>
+          <div class="price-overview-header">
+            <h2 id="recent-registrations-heading">Recently registered names</h2>
+            <button type="button" class="btn registration-secondary" data-recent-refresh>Refresh registrations</button>
+          </div>
+          <ul class="recent-registrations-list" data-recent-list hidden></ul>
+          <p class="price-overview-note" data-recent-status role="status" aria-live="polite">Registration history not checked yet.</p>
+        </section>
       </div>
     </section>
 
@@ -456,5 +465,6 @@
 
   <script type="module" src="./src/js/wallet.js"></script>
   <script type="module" src="./src/js/app.js"></script>
+  <script type="module" src="./src/js/recent-registrations.js"></script>
 </body>
 </html>
