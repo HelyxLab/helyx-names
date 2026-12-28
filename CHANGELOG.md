@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2.0-rc.1 (private candidate)
+## v1.2.0
 
 - Add an independent, read-only recent registration panel based on verified NameRegistered events, with explicit source coverage, UTC timestamps, transaction links and unavailability/stale states.
 - No contract, wallet, transaction or production deployment changes.
